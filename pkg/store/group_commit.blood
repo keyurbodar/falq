@@ -156,27 +156,27 @@ pub fn LiveStoreHub.replay_from(hub: LiveStoreHub, cursor: live.Cursor) -> Vec<l
 // & Declarative Plugin Tables / Preferences (`ext_plugin_rows`, `ext_plugin_prefs`)
 // ---------------------------------------------------------------------------
 
-pub fn ensure_reform_tables(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec(
+pub fn ensure_reform_tables() needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let _ = db_exec(
         "CREATE TABLE IF NOT EXISTS durable_v2_tasks (task_id TEXT PRIMARY KEY, workflow_name TEXT NOT NULL, phase TEXT NOT NULL, phase_index INTEGER NOT NULL DEFAULT 0, wake_at_ms INTEGER NOT NULL DEFAULT 0, waiting_signal TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL DEFAULT 0)",
     )?
-    let _ = db.exec(
+    let _ = db_exec(
         "CREATE INDEX IF NOT EXISTS idx_durable_v2_wake ON durable_v2_tasks(phase, wake_at_ms)",
     )?
-    let _ = db.exec(
+    let _ = db_exec(
         "CREATE TABLE IF NOT EXISTS ext_plugin_rows (plugin_id TEXT NOT NULL, table_name TEXT NOT NULL, row_id TEXT NOT NULL, sort_key INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL DEFAULT '{}', updated_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (plugin_id, table_name, row_id))",
     )?
-    let _ = db.exec(
+    let _ = db_exec(
         "CREATE INDEX IF NOT EXISTS idx_ext_plugin_rows_sort ON ext_plugin_rows(plugin_id, table_name, sort_key DESC)",
     )?
-    let _ = db.exec(
+    let _ = db_exec(
         "CREATE TABLE IF NOT EXISTS ext_plugin_prefs (plugin_id TEXT NOT NULL, pref_key TEXT NOT NULL, value_json TEXT NOT NULL DEFAULT 'null', updated_at_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (plugin_id, pref_key))",
     )?
 }
 
-pub fn Store.upsert_phased_task(mut s: Store, task: durable.PhasedTask, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.upsert_phased_task(mut s: Store, task: durable.PhasedTask, now_ms: i64) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let payload = std.json.encode(task)
-    let params: Vec<bsqlite.OwnedVal> = [
+    let params: Vec<sql.Val> = [
         sql_text(task.task_id),
         sql_text(task.workflow_name),
         sql_text(task.phase.as_str()),
@@ -186,25 +186,25 @@ pub fn Store.upsert_phased_task(mut s: Store, task: durable.PhasedTask, now_ms: 
         sql_text(payload),
         .Int(now_ms),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT INTO durable_v2_tasks (task_id, workflow_name, phase, phase_index, wake_at_ms, waiting_signal, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET workflow_name = excluded.workflow_name, phase = excluded.phase, phase_index = excluded.phase_index, wake_at_ms = excluded.wake_at_ms, waiting_signal = excluded.waiting_signal, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms",
         params.view_of(),
     )?
 }
 
-pub fn Store.get_phased_task(mut s: Store, task_id: str) -> Option<durable.PhasedTask> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(task_id)]
-    let rs = s.db.query_params("SELECT payload_json FROM durable_v2_tasks WHERE task_id = ? LIMIT 1", params.view_of())?
-    if rs.rows.is_empty() { return .None }
-    let raw = val_text(rs.rows[0u64].vals[0u64])
+pub fn Store.get_phased_task(mut s: Store, task_id: str) -> Option<durable.PhasedTask> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(task_id)]
+    let rs = db_query("SELECT payload_json FROM durable_v2_tasks WHERE task_id = ? LIMIT 1", params.view_of())?
+    if rs.items.is_empty() { return .None }
+    let raw = val_text(rs.items[0u64].vals[0u64])
     (try std.json.decode<durable.PhasedTask>(raw)).ok()
 }
 
-pub fn Store.list_phased_tasks(mut s: Store, limit: i64 = 100i64) -> Vec<durable.PhasedTask> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [.Int(if limit <= 0i64 { 100i64 } else { limit })]
-    let rs = s.db.query_params("SELECT payload_json FROM durable_v2_tasks ORDER BY updated_at_ms DESC LIMIT ?", params.view_of())?
+pub fn Store.list_phased_tasks(mut s: Store, limit: i64 = 100i64) -> Vec<durable.PhasedTask> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [.Int(if limit <= 0i64 { 100i64 } else { limit })]
+    let rs = db_query("SELECT payload_json FROM durable_v2_tasks ORDER BY updated_at_ms DESC LIMIT ?", params.view_of())?
     let out: Vec<durable.PhasedTask> = []
-    for r in rs.rows {
+    for r in rs.items {
         let raw = val_text(r.vals[0u64])
         if (try std.json.decode<durable.PhasedTask>(raw)) is .Ok(t) {
             out.push(t)
@@ -213,22 +213,23 @@ pub fn Store.list_phased_tasks(mut s: Store, limit: i64 = 100i64) -> Vec<durable
     out
 }
 
+
 /// Zero-RAM sleep sweep: queries ONLY sleeping tasks whose `wake_at_ms <= now_ms` via index
 /// (`idx_durable_v2_wake`), wakes them to `.Ready`, and persists ALL woken rows in ONE atomic `BEGIN IMMEDIATE` transaction.
-pub fn Store.tick_sleeping_phased_tasks(mut s: Store, now_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.tick_sleeping_phased_tasks(mut s: Store, now_ms: i64) -> Vec<str> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let woken: Vec<str> = []
-    s.db.transaction_immediate { mut tx =>
-        let params: Vec<bsqlite.OwnedVal> = [.Int(now_ms)]
-        let rs = tx.query_params(
+    db_tx { _ =>
+        let params: Vec<sql.Val> = [.Int(now_ms)]
+        let rs = db_query(
             "SELECT payload_json FROM durable_v2_tasks WHERE phase = 'sleeping' AND wake_at_ms <= ? ORDER BY wake_at_ms ASC LIMIT 200",
             params.view_of(),
         )?
-        for r in rs.rows {
+        for r in rs.items {
             let raw = val_text(r.vals[0u64])
             if (try std.json.decode<durable.PhasedTask>(raw)) is .Ok(t) {
                 let next = t.clone()
                 if next.tick_clock(now_ms) {
-                    let up_params: Vec<bsqlite.OwnedVal> = [
+                    let up_params: Vec<sql.Val> = [
                         sql_text(next.task_id),
                         sql_text(next.workflow_name),
                         sql_text(next.phase.as_str()),
@@ -238,7 +239,7 @@ pub fn Store.tick_sleeping_phased_tasks(mut s: Store, now_ms: i64) -> Vec<str> n
                         sql_text(std.json.encode(next)),
                         .Int(now_ms),
                     ]
-                    let _ = tx.exec_params(
+                    let _ = db_exec(
                         "INSERT INTO durable_v2_tasks (task_id, workflow_name, phase, phase_index, wake_at_ms, waiting_signal, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET workflow_name = excluded.workflow_name, phase = excluded.phase, phase_index = excluded.phase_index, wake_at_ms = excluded.wake_at_ms, waiting_signal = excluded.waiting_signal, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms",
                         up_params.view_of(),
                     )?
@@ -265,19 +266,19 @@ pub fn Store.apply_ext_plugin_mutations_tx(
     plugin_id: str,
     mutations: [ExtPluginMutation],
     now_ms: i64,
-) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> u64 needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let applied: u64 = 0u64
-    s.db.transaction_immediate { mut tx =>
+    db_tx { _ =>
         for m in mutations {
             if m.op == "delete" {
-                let p: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(m.table_name), sql_text(m.row_id)]
-                let _ = tx.exec_params(
+                let p: Vec<sql.Val> = [sql_text(plugin_id), sql_text(m.table_name), sql_text(m.row_id)]
+                let _ = db_exec(
                     "DELETE FROM ext_plugin_rows WHERE plugin_id = ? AND table_name = ? AND row_id = ?",
                     p.view_of(),
                 )?
             } else {
                 let sk = if m.sort_key == 0i64 { now_ms } else { m.sort_key }
-                let p: Vec<bsqlite.OwnedVal> = [
+                let p: Vec<sql.Val> = [
                     sql_text(plugin_id),
                     sql_text(m.table_name),
                     sql_text(m.row_id),
@@ -285,7 +286,7 @@ pub fn Store.apply_ext_plugin_mutations_tx(
                     sql_text(m.payload_json),
                     .Int(now_ms),
                 ]
-                let _ = tx.exec_params(
+                let _ = db_exec(
                     "INSERT INTO ext_plugin_rows (plugin_id, table_name, row_id, sort_key, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(plugin_id, table_name, row_id) DO UPDATE SET sort_key = excluded.sort_key, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms",
                     p.view_of(),
                 )?
@@ -306,8 +307,8 @@ pub struct ExtPluginRow {
     pub updated_at_ms: i64 = 0i64
 }
 
-pub fn Store.upsert_ext_plugin_row(mut s: Store, row: ExtPluginRow) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+pub fn Store.upsert_ext_plugin_row(mut s: Store, row: ExtPluginRow) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         sql_text(row.plugin_id),
         sql_text(row.table_name),
         sql_text(row.row_id),
@@ -315,33 +316,33 @@ pub fn Store.upsert_ext_plugin_row(mut s: Store, row: ExtPluginRow) needs { std.
         sql_text(row.payload_json),
         .Int(row.updated_at_ms),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT INTO ext_plugin_rows (plugin_id, table_name, row_id, sort_key, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(plugin_id, table_name, row_id) DO UPDATE SET sort_key = excluded.sort_key, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms",
         params.view_of(),
     )?
 }
 
-pub fn Store.delete_ext_plugin_row(mut s: Store, plugin_id: str, table_name: str, row_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(table_name), sql_text(row_id)]
-    let changed = s.db.exec_params(
+pub fn Store.delete_ext_plugin_row(mut s: Store, plugin_id: str, table_name: str, row_id: str) -> bool needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(plugin_id), sql_text(table_name), sql_text(row_id)]
+    let changed = db_exec(
         "DELETE FROM ext_plugin_rows WHERE plugin_id = ? AND table_name = ? AND row_id = ?",
         params.view_of(),
     )?
     changed > 0i64
 }
 
-pub fn Store.list_ext_plugin_rows(mut s: Store, plugin_id: str, table_name: str, limit: i64 = 200i64) -> Vec<ExtPluginRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+pub fn Store.list_ext_plugin_rows(mut s: Store, plugin_id: str, table_name: str, limit: i64 = 200i64) -> Vec<ExtPluginRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         sql_text(plugin_id),
         sql_text(table_name),
         .Int(if limit <= 0i64 { 200i64 } else { limit }),
     ]
-    let rs = s.db.query_params(
+    let rs = db_query(
         "SELECT plugin_id, table_name, row_id, sort_key, payload_json, updated_at_ms FROM ext_plugin_rows WHERE plugin_id = ? AND table_name = ? ORDER BY sort_key DESC, row_id ASC LIMIT ?",
         params.view_of(),
     )?
     let out: Vec<ExtPluginRow> = []
-    for r in rs.rows {
+    for r in rs.items {
         out.push(ExtPluginRow {
             plugin_id: val_text(r.vals[0u64]),
             table_name: val_text(r.vals[1u64]),
@@ -354,6 +355,7 @@ pub fn Store.list_ext_plugin_rows(mut s: Store, plugin_id: str, table_name: str,
     out
 }
 
+
 @derive(std.Json, Eq, Show)
 pub struct ExtPluginPrefRow {
     pub pref_key: str
@@ -361,22 +363,22 @@ pub struct ExtPluginPrefRow {
     pub updated_at_ms: i64 = 0i64
 }
 
-pub fn Store.set_ext_plugin_pref(mut s: Store, plugin_id: str, pref_key: str, value_json: str, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id), sql_text(pref_key), sql_text(value_json), .Int(now_ms)]
-    let _ = s.db.exec_params(
+pub fn Store.set_ext_plugin_pref(mut s: Store, plugin_id: str, pref_key: str, value_json: str, now_ms: i64) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(plugin_id), sql_text(pref_key), sql_text(value_json), .Int(now_ms)]
+    let _ = db_exec(
         "INSERT INTO ext_plugin_prefs (plugin_id, pref_key, value_json, updated_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(plugin_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
         params.view_of(),
     )?
 }
 
-pub fn Store.list_ext_plugin_prefs(mut s: Store, plugin_id: str) -> Vec<ExtPluginPrefRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(plugin_id)]
-    let rs = s.db.query_params(
+pub fn Store.list_ext_plugin_prefs(mut s: Store, plugin_id: str) -> Vec<ExtPluginPrefRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(plugin_id)]
+    let rs = db_query(
         "SELECT pref_key, value_json, updated_at_ms FROM ext_plugin_prefs WHERE plugin_id = ? ORDER BY pref_key ASC",
         params.view_of(),
     )?
     let out: Vec<ExtPluginPrefRow> = []
-    for r in rs.rows {
+    for r in rs.items {
         out.push(ExtPluginPrefRow {
             pref_key: val_text(r.vals[0u64]),
             value_json: val_text(r.vals[1u64]),
@@ -384,4 +386,186 @@ pub fn Store.list_ext_plugin_prefs(mut s: Store, plugin_id: str) -> Vec<ExtPlugi
         })
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Single-Writer `Channel<CommitOp>` Group-Commit Actor (`sql.batch()` + Post-Commit LiveGrid)
+// ---------------------------------------------------------------------------
+
+/// A typed write operation submitted to the single-writer `GroupCommitActor`.
+@derive(Eq, Show)
+pub enum GroupCommitOp {
+    PluginMutations {
+        plugin_id: str
+        mutations: Vec<ExtPluginMutation>
+        now_ms: i64
+    }
+    SetMeta {
+        key: str
+        value: str
+    }
+}
+
+/// Result returned to each caller once the single-writer `sql.batch()` transaction commits.
+@derive(Eq, Show)
+pub struct GroupCommitAck {
+    pub ok: bool
+    pub ops_applied: u64 = 0u64
+    pub splices: Vec<live.RowSplice> = []
+    pub error: str = ""
+}
+
+/// Linear request envelope carrying a one-shot reply channel for the caller.
+pub linear struct GroupCommitEnvelope {
+    pub op: GroupCommitOp
+    pub reply: std.sync.Channel<GroupCommitAck>
+}
+
+/// Bounded MPMC single-writer group-commit actor handle (`Channel<GroupCommitEnvelope>`).
+/// Concurrent writers enqueue mutations; the actor drains up to `max_batch` pending ops into ONE
+/// atomic `sql.batch().run()` transaction and emits `live.CommitRecord` splices strictly post-commit.
+pub linear struct GroupCommitActor {
+    pub inbox: std.sync.Channel<GroupCommitEnvelope>
+    pub max_batch: u64
+}
+
+pub fn GroupCommitActor.new(capacity: u64 = 256u64, max_batch: u64 = 64u64) -> GroupCommitActor {
+    GroupCommitActor {
+        inbox: std.sync.Channel.new<GroupCommitEnvelope>(if capacity == 0u64 { 256u64 } else { capacity }),
+        max_batch: if max_batch == 0u64 { 64u64 } else { max_batch },
+    }
+}
+
+/// Drains up to `actor.max_batch` queued write envelopes (blocking for the first, non-blocking for
+/// the rest), executes them in ONE atomic `sql.batch().run()`, records post-commit `live.CommitRecord`
+/// entries on `hub`, and resolves every caller's reply channel. Returns `false` when the inbox closes.
+pub fn GroupCommitActor.pump_once(
+    actor: GroupCommitActor,
+    hub: std.sync.Shared<std.sync.Mutex<LiveStoreHub>>,
+) -> bool needs { FalqDb } {
+    let first = match try actor.inbox.recv() {
+        .Ok(env) => env
+        .Err(_) => return false
+    }
+    let batch_envs: Vec<GroupCommitEnvelope> = [move first]
+    while batch_envs.len() < actor.max_batch {
+        match actor.inbox.try_recv() {
+            .Ok(more) => batch_envs.push(move more)
+            .Err(_) => break
+        }
+    }
+    let b = sql.batch()
+    let pending_commits: Vec<(u64, live.CommitRecord)> = []
+    let op_counts: Vec<u64> = []
+    for i in 0u64..batch_envs.len() {
+        match batch_envs[i].op {
+            .PluginMutations { plugin_id, mutations, now_ms } => {
+                op_counts.push(mutations.len())
+                for m in mutations {
+                    let sk = if m.sort_key == 0i64 { now_ms } else { m.sort_key }
+                    if m.op == "delete" {
+                        let qb = sql.begin(3u64, 96u64)
+                        qb.lit("DELETE FROM ext_plugin_rows WHERE plugin_id = ")
+                        qb.val(plugin_id)
+                        qb.lit(" AND table_name = ")
+                        qb.val(m.table_name)
+                        qb.lit(" AND row_id = ")
+                        qb.val(m.row_id)
+                        let _ = b.exec(qb.finish())
+                        pending_commits.push((i, live.CommitRecord {
+                            epoch: 0u64,
+                            seq: 0u64,
+                            table: live.plugin_table_id(plugin_id, m.table_name),
+                            scope: "${plugin_id}:${m.table_name}",
+                            op: .Delete,
+                            row_id: m.row_id.clone(),
+                            changed_cols: live.COL_ALL,
+                            sort_key: sk,
+                            payload_json: "{}",
+                        }))
+                    } else {
+                        let qb = sql.begin(6u64, 240u64)
+                        qb.lit("INSERT INTO ext_plugin_rows (plugin_id, table_name, row_id, sort_key, payload_json, updated_at_ms) VALUES (")
+                        qb.val(plugin_id)
+                        qb.lit(", ")
+                        qb.val(m.table_name)
+                        qb.lit(", ")
+                        qb.val(m.row_id)
+                        qb.lit(", ")
+                        qb.val(sk)
+                        qb.lit(", ")
+                        qb.val(m.payload_json)
+                        qb.lit(", ")
+                        qb.val(now_ms)
+                        qb.lit(") ON CONFLICT(plugin_id, table_name, row_id) DO UPDATE SET sort_key = excluded.sort_key, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms")
+                        let _ = b.exec(qb.finish())
+                        pending_commits.push((i, live.CommitRecord {
+                            epoch: 0u64,
+                            seq: 0u64,
+                            table: live.plugin_table_id(plugin_id, m.table_name),
+                            scope: "${plugin_id}:${m.table_name}",
+                            op: .Upsert,
+                            row_id: m.row_id.clone(),
+                            changed_cols: live.COL_ALL,
+                            sort_key: sk,
+                            payload_json: m.payload_json.clone(),
+                        }))
+                    }
+                }
+            }
+            .SetMeta { key, value } => {
+                op_counts.push(1u64)
+                let qb = sql.begin(2u64, 128u64)
+                qb.lit("INSERT INTO falq_meta (key, value) VALUES (")
+                qb.val(key)
+                qb.lit(", ")
+                qb.val(value)
+                qb.lit(") ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+                let _ = b.exec(qb.finish())
+            }
+        }
+    }
+    let commit_res = provide { DbViaFalq } { try b.run() }
+    let per_caller_splices: Vec<Vec<live.RowSplice>> = []
+    for _ in 0u64..batch_envs.len() {
+        per_caller_splices.push([])
+    }
+    let err_msg = match commit_res {
+        .Ok(_) => {
+            if !pending_commits.is_empty() {
+                std.sync.Shared.with_mutex<LiveStoreHub, ()>(hub) { mut lh =>
+                    for (idx, rec) in pending_commits {
+                        let sp = lh.record_commit(rec)
+                        for s in sp {
+                            per_caller_splices[idx].push(s.clone())
+                        }
+                    }
+                }
+            }
+            ""
+        }
+        .Err(e) => std.text.show(e)
+    }
+    let idx: u64 = 0u64
+    for env in move batch_envs {
+        let GroupCommitEnvelope { op: _, reply } = move env
+        let ack = if err_msg.is_empty() {
+            GroupCommitAck { ok: true, ops_applied: op_counts[idx], splices: per_caller_splices[idx].clone() }
+        } else {
+            GroupCommitAck { ok: false, error: err_msg.clone() }
+        }
+        let _ = reply.send(ack)
+        std.sync.Channel.release<GroupCommitAck>(move reply)
+        idx += 1u64
+    }
+    true
+}
+
+pub fn GroupCommitActor.close(move actor: GroupCommitActor) {
+    let GroupCommitActor { inbox, .. } = move actor
+    std.sync.Channel.close_drain<GroupCommitEnvelope>(move inbox) { move env =>
+        let GroupCommitEnvelope { op: _, reply } = move env
+        let _ = reply.try_send(GroupCommitAck { ok: false, error: "group_commit_closed" })
+        std.sync.Channel.release<GroupCommitAck>(move reply)
+    }
 }

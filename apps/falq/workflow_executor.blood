@@ -765,8 +765,8 @@ pub fn wf_write_counts_json(mut w: std.json.Writer, c: store.WfRunCounts) {
 priv fn wf_broadcast_runs_changed(
     fx: FalqRuntime,
     run_id: str,
-) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let (run_opt, steps, counts, open_questions) = std.sync.Shared.with_mutex<store.Store, (Option<store.WfRunRow>, Vec<store.WfStepRow>, store.WfRunCounts, Vec<store.WfDeferredRow>)>(fx.db) { mut s =>
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let (run_opt, steps, counts, open_questions) = store.run_store< (Option<store.WfRunRow>, Vec<store.WfStepRow>, store.WfRunCounts, Vec<store.WfDeferredRow>)>(fx.db) { mut s =>
         let r = (try s.wf_get_run(run_id)).ok() ?? .None
         let st = if r.is_some() { (try s.wf_list_steps(run_id)).ok() ?? [] } else { [] }
         let c = (try s.wf_counts()).ok() ?? store.WfRunCounts {}
@@ -800,8 +800,8 @@ priv fn wf_broadcast_runs_changed(
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, WORKFLOW_RUNS_CHANGED_EVENT, w.finish())
 }
 
-priv fn wf_save_run(fx: FalqRuntime, row: store.WfRunRow) -> Result<(), str> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
+priv fn wf_save_run(fx: FalqRuntime, row: store.WfRunRow) -> Result<(), str> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Result<(), str>>(fx.db) { mut s =>
         try {
             s.wf_upsert_run(row)?
             .Ok(())
@@ -811,8 +811,8 @@ priv fn wf_save_run(fx: FalqRuntime, row: store.WfRunRow) -> Result<(), str> nee
     }
 }
 
-priv fn wf_save_step(fx: FalqRuntime, row: store.WfStepRow) -> Result<(), str> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
+priv fn wf_save_step(fx: FalqRuntime, row: store.WfStepRow) -> Result<(), str> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Result<(), str>>(fx.db) { mut s =>
         try {
             s.wf_upsert_step(row)?
             .Ok(())
@@ -822,8 +822,8 @@ priv fn wf_save_step(fx: FalqRuntime, row: store.WfStepRow) -> Result<(), str> n
     }
 }
 
-priv fn wf_load_run(fx: FalqRuntime, run_id: str) -> Result<Option<store.WfRunRow>, str> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Result<Option<store.WfRunRow>, str>>(fx.db) { mut s =>
+priv fn wf_load_run(fx: FalqRuntime, run_id: str) -> Result<Option<store.WfRunRow>, str> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Result<Option<store.WfRunRow>, str>>(fx.db) { mut s =>
         try {
             .Ok(s.wf_get_run(run_id)?)
         } catch {
@@ -832,8 +832,8 @@ priv fn wf_load_run(fx: FalqRuntime, run_id: str) -> Result<Option<store.WfRunRo
     }
 }
 
-priv fn wf_load_step(fx: FalqRuntime, run_id: str, step_name: str) -> Result<Option<store.WfStepRow>, str> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Result<Option<store.WfStepRow>, str>>(fx.db) { mut s =>
+priv fn wf_load_step(fx: FalqRuntime, run_id: str, step_name: str) -> Result<Option<store.WfStepRow>, str> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Result<Option<store.WfStepRow>, str>>(fx.db) { mut s =>
         try {
             .Ok(s.wf_get_step(run_id, step_name)?)
         } catch {
@@ -887,8 +887,8 @@ priv fn wf_exec_command(
 priv fn wf_unwind_compensations(
     fx: FalqRuntime,
     run_id: str,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let pending = std.sync.Shared.with_mutex<store.Store, Vec<store.WfCompensationRow>>(fx.db) { mut s =>
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pending = store.run_store< Vec<store.WfCompensationRow>>(fx.db) { mut s =>
         (try s.wf_list_pending_compensations_lifo(run_id)).ok() ?? []
     }
     for comp in pending {
@@ -906,11 +906,11 @@ priv fn wf_unwind_compensations(
                     .Err(e) => ("failed", e)
                 }
             }
-            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            let _ = store.run_store< bool>(fx.db) { mut s =>
                 (try s.wf_mark_compensation(comp.id, status, err_msg, now_ms)).ok() ?? false
             }
         } else {
-            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            let _ = store.run_store< bool>(fx.db) { mut s =>
                 (try s.wf_mark_compensation(comp.id, "completed", "", now_ms)).ok() ?? false
             }
         }
@@ -922,18 +922,18 @@ priv fn wf_release_all_pools_for_run(
     fx: FalqRuntime,
     run_id: str,
     now_ms: i64,
-) -> Vec<str> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+) -> Vec<str> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Vec<str>>(fx.db) { mut s =>
         let woken: Vec<str> = []
         let _ = (try s.ensure_workflow_engine_schema()).is_ok()
-        let params: Vec<bsqlite.OwnedVal> = [wf_sql_text(run_id)]
-        let rs_res = try s.db.query_params(
+        let params: Vec<sql.Val> = [wf_sql_text(run_id)]
+        let rs_res = try store.db_query(
             "SELECT pool_name, step_name FROM wf_pool_waiters WHERE run_id = ? ORDER BY id ASC",
             params.view_of(),
         )
         if rs_res is .Ok(rs) {
             let pairs: Vec<(str, str)> = []
-            for r in rs.rows {
+            for r in rs.items {
                 pairs.push((wf_val_text(r.vals[0]), wf_val_text(r.vals[1])))
             }
             for (pool_name, step_name) in pairs {
@@ -951,7 +951,7 @@ priv fn wf_release_all_pools_for_run(
 priv fn wf_wake_runs(
     fx: FalqRuntime,
     woken_run_ids: Vec<str>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     for next_id in woken_run_ids {
         let _ = wf_advance_run(fx, next_id)
     }
@@ -962,7 +962,7 @@ priv fn wf_finalize_failed_run(
     run: store.WfRunRow,
     terminal_status: str,
     detail: str,
-) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> Result<store.WfRunRow, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let comp_run = store.WfRunRow {
         status: "compensating",
         detail: detail.clone(),
@@ -1001,8 +1001,8 @@ priv fn wf_ensure_agent_thread(
     fx: FalqRuntime,
     spec: WfAgentThreadSpec,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Clock } {
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    let _ = store.run_store< bool>(fx.db) { mut s =>
         let exists = (try s.get_thread(spec.thread_id)).ok() ?? .None
         if exists is .None {
             (try s.upsert_thread(store.ThreadRow {
@@ -1036,13 +1036,13 @@ pub fn wf_start_durable_run(
     payload_json: str,
     idempotency_key: str,
     opts: WfStartOptions = WfStartOptions {},
-) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> Result<store.WfRunRow, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let problems = validate_workflow_def_spec(spec, "")
     if !problems.is_empty() {
         return .Err("invalid workflow spec: ${problems[0u64].message}")
     }
     if !idempotency_key.is_empty() {
-        let existing_res = std.sync.Shared.with_mutex<store.Store, Result<Option<store.WfRunRow>, str>>(fx.db) { mut s =>
+        let existing_res = store.run_store< Result<Option<store.WfRunRow>, str>>(fx.db) { mut s =>
             try {
                 .Ok(s.wf_find_run_by_idempotency(spec.name, spec.version, idempotency_key)?)
             } catch {
@@ -1099,7 +1099,7 @@ pub fn wf_start_durable_run(
 pub fn wf_advance_run(
     fx: FalqRuntime,
     run_id: str,
-) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> Result<store.WfRunRow, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let run = match wf_load_run(fx, run_id) {
         .Err(e) => return .Err(e)
         .Ok(.None) => return .Err("workflow run not found: ${run_id}")
@@ -1198,7 +1198,7 @@ pub fn wf_advance_run(
                             args: step.compensate_args.clone(),
                             cwd: step.cwd.clone(),
                         })
-                        let _ = std.sync.Shared.with_mutex<store.Store, i64>(fx.db) { mut s =>
+                        let _ = store.run_store< i64>(fx.db) { mut s =>
                             (try s.wf_push_compensation(store.WfCompensationRow {
                                 run_id: run_id.clone(),
                                 seq: 0i64,
@@ -1246,7 +1246,7 @@ pub fn wf_advance_run(
                         let delay_ms = durable.compute_retry_delay_ms(policy, attempt.to_u64(), seed)
                         let wake_at_ms = fail_ms + delay_ms
                         let clock_name = "retry:${step.name}:${attempt}"
-                        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                        let _ = store.run_store< bool>(fx.db) { mut s =>
                             (try s.wf_schedule_clock(store.WfClockRow {
                                 run_id: run_id.clone(),
                                 clock_name: clock_name.clone(),
@@ -1275,7 +1275,7 @@ pub fn wf_advance_run(
                         let next_pauses = run.pauses + 1i64
                         let resumes_at = if spec.auto_resume_delay_ms > 0i64 { fail_ms + spec.auto_resume_delay_ms } else { 0i64 }
                         if resumes_at > 0i64 {
-                            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                            let _ = store.run_store< bool>(fx.db) { mut s =>
                                 (try s.wf_schedule_clock(store.WfClockRow {
                                     run_id: run_id.clone(),
                                     clock_name: "pause:${step.name}:${next_pauses}",
@@ -1330,7 +1330,7 @@ pub fn wf_advance_run(
             let clock_name = "sleep:${step.name}"
             let wake_at_ms = now_ms + step.duration_ms
             let iso = wf_format_iso_ms(wake_at_ms)
-            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            let _ = store.run_store< bool>(fx.db) { mut s =>
                 (try s.wf_schedule_clock(store.WfClockRow {
                     run_id: run_id.clone(),
                     clock_name: clock_name.clone(),
@@ -1370,7 +1370,7 @@ pub fn wf_advance_run(
             return .Ok(waiting_run)
         } else if step.kind == "ask" || step.kind == "wait" {
             let deferred_name = if !step.signal_name.is_empty() { step.signal_name.clone() } else { step.name.clone() }
-            let existing_def = std.sync.Shared.with_mutex<store.Store, Option<store.WfDeferredRow>>(fx.db) { mut s =>
+            let existing_def = store.run_store< Option<store.WfDeferredRow>>(fx.db) { mut s =>
                 (try s.wf_get_deferred(run_id, deferred_name)).ok() ?? .None
             }
             match existing_def {
@@ -1432,7 +1432,7 @@ pub fn wf_advance_run(
                     }
                     let def_kind = if !step.ask_kind.is_empty() { step.ask_kind.clone() } else { step.kind.clone() }
                     let req_json = if step.request_json.trim().is_empty() { "{}" } else { step.request_json.clone() }
-                    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                    let _ = store.run_store< bool>(fx.db) { mut s =>
                         (try s.wf_create_deferred(store.WfDeferredRow {
                             run_id: run_id.clone(),
                             deferred_name: deferred_name.clone(),
@@ -1478,7 +1478,7 @@ pub fn wf_advance_run(
         } else if step.kind == "queue" {
             let pool_name = if step.pool.trim().is_empty() { "default" } else { step.pool.clone() }
             let max_conc = if step.max_concurrency < 1i64 { 1i64 } else { step.max_concurrency }
-            let acq_res = std.sync.Shared.with_mutex<store.Store, Result<(bool, i64), str>>(fx.db) { mut s =>
+            let acq_res = store.run_store< Result<(bool, i64), str>>(fx.db) { mut s =>
                 try {
                     .Ok(s.wf_pool_acquire(pool_name, max_conc, run_id, step.name, now_ms)?)
                 } catch {
@@ -1543,7 +1543,7 @@ pub fn wf_advance_run(
         } else if step.kind == "agent" {
             let thread_id = "wf:${run_id}:${step.name}"
             let deferred_name = "agent:${step.name}"
-            let existing_def = std.sync.Shared.with_mutex<store.Store, Option<store.WfDeferredRow>>(fx.db) { mut s =>
+            let existing_def = store.run_store< Option<store.WfDeferredRow>>(fx.db) { mut s =>
                 (try s.wf_get_deferred(run_id, deferred_name)).ok() ?? .None
             }
             match existing_def {
@@ -1597,7 +1597,7 @@ pub fn wf_advance_run(
                         cwd: step.cwd.clone(),
                         harness: step.harness.clone(),
                     }, now_ms)
-                    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                    let _ = store.run_store< bool>(fx.db) { mut s =>
                         (try s.wf_create_deferred(store.WfDeferredRow {
                             run_id: run_id.clone(),
                             deferred_name: deferred_name.clone(),
@@ -1652,7 +1652,7 @@ pub fn wf_advance_run(
                 }
             }
         } else if step.kind == "subworkflow" {
-            let children = std.sync.Shared.with_mutex<store.Store, Vec<store.WfRunRow>>(fx.db) { mut s =>
+            let children = store.run_store< Vec<store.WfRunRow>>(fx.db) { mut s =>
                 (try s.wf_list_child_runs(run_id)).ok() ?? []
             }
             let found: Option<store.WfRunRow> = .None
@@ -1779,9 +1779,9 @@ pub fn wf_resolve_signal_and_advance(
     run_id: str,
     deferred_name: str,
     resolution: WfSignalResolution,
-) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> Result<store.WfRunRow, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let now_ms = wall_ms()
-    let resolved = std.sync.Shared.with_mutex<store.Store, Result<bool, str>>(fx.db) { mut s =>
+    let resolved = store.run_store< Result<bool, str>>(fx.db) { mut s =>
         try {
             .Ok(s.wf_resolve_deferred(run_id, deferred_name, store.WfDeferredResolution {
                 exit_status: resolution.exit_status.clone(),
@@ -1806,8 +1806,8 @@ pub fn wf_resolve_token_and_advance(
     fx: FalqRuntime,
     token: str,
     resolution: WfSignalResolution,
-) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
-    let found = std.sync.Shared.with_mutex<store.Store, Result<Option<store.WfDeferredRow>, str>>(fx.db) { mut s =>
+) -> Result<store.WfRunRow, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+    let found = store.run_store< Result<Option<store.WfDeferredRow>, str>>(fx.db) { mut s =>
         try {
             .Ok(s.wf_get_deferred_by_token(token)?)
         } catch {
@@ -1825,7 +1825,7 @@ pub fn wf_resolve_token_and_advance(
 pub fn wf_fire_due_clock_and_advance(
     fx: FalqRuntime,
     clock: store.WfClockRow,
-) -> Result<Option<store.WfRunRow>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> Result<Option<store.WfRunRow>, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let run = match wf_load_run(fx, clock.run_id) {
         .Err(e) => return .Err(e)
         .Ok(.None) => return .Ok(.None)
@@ -1878,8 +1878,8 @@ pub fn wf_fire_due_clock_and_advance(
     }
 }
 
-priv fn wf_bump_failed_steps_for_resume(fx: FalqRuntime, run_id: str) -> bool needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+priv fn wf_bump_failed_steps_for_resume(fx: FalqRuntime, run_id: str) -> bool needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< bool>(fx.db) { mut s =>
         let steps = (try s.wf_list_steps(run_id)).ok() ?? []
         for st in steps {
             if st.status == "failed" && st.attempts >= st.max_attempts {
@@ -1900,7 +1900,7 @@ pub fn wf_cancel_run(
     fx: FalqRuntime,
     run_id: str,
     unsafe_skip_comp: bool = false,
-) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> Result<store.WfRunRow, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let run = match wf_load_run(fx, run_id) {
         .Err(e) => return .Err(e)
         .Ok(.None) => return .Err("workflow run not found: ${run_id}")
@@ -1911,7 +1911,7 @@ pub fn wf_cancel_run(
     }
 
     // Cascade cancellation to linked (non-detached) child runs.
-    let children = std.sync.Shared.with_mutex<store.Store, Vec<store.WfRunRow>>(fx.db) { mut s =>
+    let children = store.run_store< Vec<store.WfRunRow>>(fx.db) { mut s =>
         (try s.wf_list_child_runs(run_id)).ok() ?? []
     }
     for child in children {
@@ -1953,7 +1953,7 @@ pub fn wf_cancel_run(
 pub fn wf_resume_paused_run(
     fx: FalqRuntime,
     run_id: str,
-) -> Result<store.WfRunRow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> Result<store.WfRunRow, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let run = match wf_load_run(fx, run_id) {
         .Err(e) => return .Err(e)
         .Ok(.None) => return .Err("workflow run not found: ${run_id}")

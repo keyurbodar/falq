@@ -216,9 +216,9 @@ priv enum SideOpening {
 }
 
 /// Stores the question as running, in a topic that is made when there is none.
-priv fn open_side_turn(fx: FalqRuntime, turn: store.BtwTurnRow, abort: std.sync.Shared<std.sync.WaitFlag>) -> SideOpening needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn open_side_turn(fx: FalqRuntime, turn: store.BtwTurnRow, abort: std.sync.Shared<std.sync.WaitFlag>) -> SideOpening needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let name = topic_title(turn.question)
-    std.sync.Shared.with_mutex<store.Store, Result<SideOpening, bsqlite.Error>>(fx.db) { mut s =>
+    store.run_store< Result<SideOpening, sql.Error>>(fx.db) { mut s =>
         // Whoever deletes a topic sets the flag first, so a question that is not stopped here is deleted with it.
         if flag_is_set(abort) {
             return .Ok(.Cancelled)
@@ -252,7 +252,7 @@ priv fn answer_side_question(
     prior: Vec<agent.BtwTurnRecord>,
     options: agent.BtwOptions,
     abort: std.sync.Shared<std.sync.WaitFlag>,
-) -> agent.BtwResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+) -> agent.BtwResult needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     let view = view_thread(fx, t)
     // Its id, not that of the thread's turn, holds what the tools read.
     let job = agent.TurnJob {
@@ -293,9 +293,9 @@ priv fn answer_side_question(
 }
 
 /// Keeps what came of `turn` and frees its topic, then tells the thread's followers, who may ask on at once.
-priv fn finish_side_turn(fx: FalqRuntime, turn: store.BtwTurnRow, result: agent.BtwResult) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn finish_side_turn(fx: FalqRuntime, turn: store.BtwTurnRow, result: agent.BtwResult) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let patch = store.BtwTurnPatch { answer: result.answer.clone(), status: result.status.clone(), error: result.error.clone(), inject_text: result.inject_text.clone() }
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => s.update_btw_turn(turn.id, patch, wall_ms()) ?? false }
+    let _ = store.run_store< bool>(fx.db) { mut s => s.update_btw_turn(turn.id, patch, wall_ms()) ?? false }
     end_side_run(fx, turn.topic_id)
     agent.publish_live(fx.hub, agent.thread_topic(turn.thread_id), "btw_done", std.json.encode(BtwDoneEvent {
         thread_id: turn.thread_id.clone(), topic_id: turn.topic_id.clone(), turn_id: turn.id.clone(),
@@ -306,7 +306,7 @@ priv fn finish_side_turn(fx: FalqRuntime, turn: store.BtwTurnRow, result: agent.
 priv fn cancelled_answer() -> agent.BtwResult { agent.BtwResult { answer: "", inject_text: "", status: "cancelled" } }
 
 /// Answers background questions until [[stop_side_questions]]; those still waiting then end as cancelled.
-priv fn side_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+priv fn side_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     loop {
@@ -320,13 +320,13 @@ priv fn side_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { 
     }
 }
 
-priv fn side_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+priv fn side_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     std.tasks.parallel_for(SIDE_WORKERS) { _ => side_worker(cell) }
 }
 
 /// Asks `body` about thread `id`, streams the answer to the thread's followers, and keeps it. With `async_run` a
 /// [[side_worker]] does so after the reply.
-priv fn ask_side_question(fx: FalqRuntime, id: str, body: BtwRequest) -> BtwReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } fails { http.Answered } {
+priv fn ask_side_question(fx: FalqRuntime, id: str, body: BtwRequest) -> BtwReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } fails { http.Answered } {
     let t = existing_thread(fx, id)?
     let question = body.question.trim().clone()
     if question.is_empty() {
@@ -371,8 +371,8 @@ priv fn ask_side_question(fx: FalqRuntime, id: str, body: BtwRequest) -> BtwRepl
     BtwReply { ok: result.status == "complete", topic_id: topic_id.clone(), turn_id: turn.id.clone(), result: result }
 }
 
-priv fn list_side_topics(fx: FalqRuntime, id: str) -> BtwTopicsReply needs { std.sys.Fs } fails { bsqlite.Error } {
-    std.sync.Shared.with_mutex<store.Store, Result<BtwTopicsReply, bsqlite.Error>>(fx.db) { mut s =>
+priv fn list_side_topics(fx: FalqRuntime, id: str) -> BtwTopicsReply needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.run_store< Result<BtwTopicsReply, sql.Error>>(fx.db) { mut s =>
         try {
             let out: Vec<BtwTopicWithTurns> = []
             for topic in s.list_btw_topics(id)? {
@@ -386,14 +386,14 @@ priv fn list_side_topics(fx: FalqRuntime, id: str) -> BtwTopicsReply needs { std
 }
 
 /// Stops what is being answered in the topic and forgets the topic.
-priv fn delete_side_topic(fx: FalqRuntime, id: str, topic_id: str) -> BtwDeleteReply needs { std.sys.Fs } fails { bsqlite.Error } {
-    let owned = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (s.list_btw_topics(id) ?? []).any({ t => t.id == topic_id }) }
+priv fn delete_side_topic(fx: FalqRuntime, id: str, topic_id: str) -> BtwDeleteReply needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let owned = store.run_store< bool>(fx.db) { mut s => (s.list_btw_topics(id) ?? []).any({ t => t.id == topic_id }) }
     if !owned {
         return BtwDeleteReply { ok: false, cancelled: false, deleted: false }
     }
     // In this order; see [[open_side_turn]].
     let cancelled = cancel_side_run(fx, topic_id)
-    let deleted = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s => try s.delete_btw_topic(id, topic_id) }?
+    let deleted = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s => try s.delete_btw_topic(id, topic_id) }?
     BtwDeleteReply { ok: cancelled || deleted, cancelled: cancelled, deleted: deleted }
 }
 
@@ -403,7 +403,7 @@ pub fn promote_side_chat_to_thread(
     id: str,
     side_id: str,
     body: SideChatPromoteRequest,
-) -> SideChatPromoteReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+) -> SideChatPromoteReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     let parent = existing_thread(fx, id)?
     let now_ms = wall_ms()
     let new_thread_id = fresh_op_id("thr")
@@ -412,7 +412,7 @@ pub fn promote_side_chat_to_thread(
     } else {
         parent.cwd.clone()
     }
-    let res = std.sync.Shared.with_mutex<store.Store, Result<Option<(str, u64)>, bsqlite.Error>>(fx.db) { mut s =>
+    let res = store.run_store< Result<Option<(str, u64)>, sql.Error>>(fx.db) { mut s =>
         try {
             let topics = s.list_btw_topics(id)?
             let matched: Option<store.BtwTopicRow> = .None

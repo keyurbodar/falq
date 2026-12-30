@@ -18,7 +18,16 @@ priv fn cookie_status(srv: http.TestServer, method: str, token: str, origin: str
 }
 
 test "a session cookie works for the server's own pages alone, on requests and on both kinds of sockets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         // Both of these pages may use the API, with a token of their own.
@@ -81,10 +90,21 @@ test "a session cookie works for the server's own pages alone, on requests and o
             }
         }
     }
+        }
+    }
 }
 
 test "X-Forwarded-Host makes a page the server's own only when a trusted proxy says so" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let token = f.sessions.open_session(wall_ms()) ?? ""
@@ -106,6 +126,8 @@ test "X-Forwarded-Host makes a page the server's own only when a trusted proxy s
                 let read = srv.call(http.TestReq.get("/api/v1/health").header("Origin", "https://evil.example").header("X-Forwarded-Host", "evil.example"))
                 assert (read.header("Access-Control-Allow-Origin") is .Some(_)) == admits
             }
+        }
+    }
         }
     }
 }

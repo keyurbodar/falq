@@ -29,7 +29,16 @@ test "should_notify_routine evaluates always, on_change, and condition_met polic
 }
 
 test "routine_state and routine_runs persist state across runs and cap history" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let s = Store.open_memory()?
         defer { s.close() }
 
@@ -76,5 +85,7 @@ test "routine_state and routine_runs persist state across runs and cap history" 
         assert runs.len() == 2u64
         assert runs[0].summary == "Unchanged" && !runs[0].notified
         assert runs[1].summary == "Dropped $60!" && runs[1].notified
+    }
+        }
     }
 }

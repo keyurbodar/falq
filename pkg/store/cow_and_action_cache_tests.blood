@@ -34,7 +34,16 @@ test "compute_action_key is deterministic across file and env reordering and sen
 }
 
 test "action_cache_put, get hit increment, LRU eviction, and tree invalidation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
     let s = Store.open_memory()?
     defer { s.close() }
     let d1 = sha256_hex(std.bytes.of_str("alpha"))
@@ -94,6 +103,8 @@ test "action_cache_put, get hit increment, LRU eviction, and tree invalidation" 
     assert removed == 1i64
     assert (s.action_cache_get(k1, 600i64)?).is_none()
     assert (s.action_cache_get(k3, 600i64)?).is_some()
+    }
+        }
     }
 }
 

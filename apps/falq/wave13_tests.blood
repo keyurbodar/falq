@@ -27,7 +27,16 @@ priv layer SettleWatch(repo: str, seen: std.sync.Shared<std.sync.Mutex<Vec<str>>
 }
 
 test "both topics hear a turn start and settle, with when it ended, which is what the thread's row says too" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t")
@@ -38,20 +47,31 @@ test "both topics hear a turn start and settle, with when it ended, which is wha
             let settled = names.find_index({ n => n == "turn_settled" }) ?? 0u64
             assert started < settled
             let end = last_event(fx, channel, "turn_settled")
-            let row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("t") ?? .None }
+            let row = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("t") ?? .None }
             assert dig_str(end, "phase") == "done" && dig(end, "has_proposed_plan") is .Some(p) && p.as_bool() == .Some(false)
             assert row is .Some(r) && dig_int(end, "completed_at") > 0i64 && dig_int(end, "completed_at") == r.last_run_completed_at_ms
+        }
+    }
         }
     }
 }
 
 test "the answer of a turn in plan mode is a proposed plan, and the next plain turn ends it" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t")
         assert queue_mode(fx, "t", "one", "think", "plan") && drain(fx) == 1u64
-        let planned = std.sync.Shared.with_mutex<store.Store, (bool, Vec<str>)>(fx.db) { mut s =>
+        let planned = store.run_store< (bool, Vec<str>)>(fx.db) { mut s =>
             let row = s.get_thread("t") ?? .None
             let items = s.list_turn_items("t") ?? []
             (row is .Some(r) && r.has_proposed_plan, [i.content.clone() for i in items if i.kind == "proposed_plan"])
@@ -59,17 +79,28 @@ test "the answer of a turn in plan mode is a proposed plan, and the next plain t
         assert planned.0 && planned.1.len() == 1u64 && planned.1[0].contains("think")
         assert dig_bool(last_event(fx, agent.APP_EVENTS_TOPIC, "turn_settled"), "has_proposed_plan")
         assert queue_mode(fx, "t", "two", "go", "default") && drain(fx) == 1u64
-        assert std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (s.get_thread("t") ?? .None) is .Some(r) && !r.has_proposed_plan }
+        assert store.run_store< bool>(fx.db) { mut s => (s.get_thread("t") ?? .None) is .Some(r) && !r.has_proposed_plan }
         assert !dig_bool(last_event(fx, agent.APP_EVENTS_TOPIC, "turn_settled"), "has_proposed_plan")
         // One in plan mode that fails proposes nothing.
         assert queue_mode(fx, "t", "three", "fail", "plan") && drain(fx) == 1u64
         assert !dig_bool(last_event(fx, "thread:t", "turn_settled"), "has_proposed_plan") && phase_of(fx, "three") == "failed"
         assert proposed_plan_of("ExitPlanMode", "{\"plan\":\" # Do it \"}") == "# Do it" && proposed_plan_of("Bash", "{\"plan\":\"x\"}") == "" && proposed_plan_of("ExitPlanMode", "{") == ""
     }
+        }
+    }
 }
 
 test "a turn has settled before the state of its worktree is recorded, and the next turn waits for the record" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-settle")?
         defer { let _ = try td.close() }
         let repo = std.path.resolve(td.path())?
@@ -95,6 +126,8 @@ test "a turn has settled before the state of its worktree is recorded, and the n
         assert git_in(repo, ["show", "${rows[1].baseline_ref}:a.txt"])? == "two" && git_in(repo, ["show", "${rows[1].post_ref}:a.txt"])? == "three"
         assert phase_of(fx, "one") == "done" && phase_of(fx, "two") == "done"
     }
+        }
+    }
 }
 
 priv fn started_wait(fx: FalqRuntime, call: CallWait) -> u64 needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
@@ -117,7 +150,16 @@ priv fn waits_are_told(fx: FalqRuntime) -> bool needs { std.sys.Clock, http.SseH
 }
 
 test "a request that a person answered, and a wait for another thread, are over for every client" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -138,10 +180,21 @@ test "a request that a person answered, and a wait for another thread, are over 
             assert last_event(fx, channel, "request_resolved").encode() == "{\"thread_id\":\"t\",\"turn_id\":\"turn:t\",\"call_id\":\"c1\",\"kind\":\"approval\"}"
         }
     }
+        }
+    }
 }
 
 test "one bootstrap answers what a client needed a request each for, and an older page of a thread only its items" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave13")?
@@ -193,7 +246,7 @@ test "one bootstrap answers what a client needed a request each for, and an olde
             let patched = srv.call(http.TestReq.patch("/api/v1/threads/t").json(ThreadPatchRequest { last_visited_at_ms: .Some(77i64), has_proposed_plan: .Some(true) }).bearer(EDGE_KEY)).json<ThreadPatchReply>()?
             assert patched.thread.last_visited_at_ms == 77i64 && patched.thread.has_proposed_plan
 
-            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+            store.run_store< ()>(f.db) { mut s =>
                 for n in 0u64..6u64 { let _ = (try s.append_turn_item(store.TurnItemRow { thread_id: "t", ..bare_item("u", "k${n}", "say ${n}") })).is_ok() }
             }
             let latest = srv.call(http.TestReq.get("/api/v1/threads/t/snapshot?tail=2").bearer(EDGE_KEY)).json<ThreadSnapshotReply>()?
@@ -202,10 +255,21 @@ test "one bootstrap answers what a client needed a request each for, and an olde
             assert older.thread is .None && older.pending_turns.is_empty() && older.items.len() == 2u64 && older.has_more && older.oldest_seq < latest.oldest_seq
         }
     }
+        }
+    }
 }
 
 test "a server is ended only when it listens there, and never along with falq or a terminal" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.from_cell(f.cell)
@@ -222,10 +286,21 @@ test "a server is ended only when it listens there, and never along with falq or
         fx.processes.unregister(424243u32)
         assert recent_servers(fx, f.terms).scanned_at_ms > 0i64
     }
+        }
+    }
 }
 
 test "a thread without a project works in a folder of its own, which goes with it or becomes a project" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave13")?
@@ -250,7 +325,7 @@ test "a thread without a project works in a folder of its own, which goes with i
             for id in ["one", "two"] {
                 assert srv.call(ask_post("/api/v1/threads", std.json.encode(store.ThreadRow { id: id.clone(), title: "My Tool: ${id}!", cwd: root.clone(), model: "", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64 }))).status == 200u16
             }
-            let row = std.sync.Shared.with_mutex<store.Store, str>(f.db) { mut s => if (s.get_thread("one") ?? .None) is .Some(t) { t.cwd.clone() } else { "" } }
+            let row = store.run_store< str>(f.db) { mut s => if (s.get_thread("one") ?? .None) is .Some(t) { t.cwd.clone() } else { "" } }
             assert row == "${root}/one" && std.sys.Fs.stat("${root}/one")?.kind == .Dir && lineage_of(fx, "one").worktree_path == "${root}/one"
             std.sys.write_text("${root}/one/note.txt", "kept")?
             std.sys.write_text("${root}/two/note.txt", "dropped")?
@@ -263,11 +338,11 @@ test "a thread without a project works in a folder of its own, which goes with i
             // Untrusted PR hosts are rejected at pr_target (SSRF guard), while unlinking a previously stored untrusted PR still succeeds.
             let untrusted = srv.call(ask_post("/api/v1/pull-requests/summary", "{\"host\":\"127.0.0.1:8080\",\"repository\":\"o/r\",\"number\":1}")).json<OkReply>()?
             assert !untrusted.ok && untrusted.error.contains("trusted")
-            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+            store.run_store< ()>(f.db) { mut s =>
                 let _ = (try s.link_thread_pr(store.ThreadPrLink { thread_id: "one", host: "127.0.0.1:8080", repository: "o/r", number: 1i64, url: "https://127.0.0.1:8080/o/r/pull/1", source: "manual", linked_at_ms: 1i64 }, false)).is_ok()
             }
             assert srv.call(ask_post("/api/v1/threads/one/pull-requests/unlink", "{\"host\":\"127.0.0.1:8080\",\"repository\":\"o/r\",\"number\":1}")).json<OkReply>()?.ok
-            assert std.sync.Shared.with_mutex<store.Store, bool>(f.db) { mut s => (s.list_thread_prs("one") ?? []).is_empty() }
+            assert store.run_store< bool>(f.db) { mut s => (s.list_thread_prs("one") ?? []).is_empty() }
             assert srv.call(http.TestReq.delete("/api/v1/threads/two").bearer(EDGE_KEY)).status == 200u16
             assert !std.sys.Fs.exists("${root}/two")? && std.sys.Fs.exists("${root}/one/note.txt")? && std.sys.Fs.exists(root)?
 
@@ -279,12 +354,14 @@ test "a thread without a project works in a folder of its own, which goes with i
             let made = srv.call(ask_post("/api/v1/projects/from-thread", "{\"thread_id\":\"one\"}")).json<ProjectReply>()?
             assert made.ok && made.project.name == "My Tool: one!" && made.project.cwd == "${home}/Projects/my-tool-one"
             assert std.sys.Fs.read_text("${made.project.cwd}/note.txt")? == "kept" && std.sys.Fs.exists("${made.project.cwd}/.git")? && !std.sys.Fs.exists("${root}/one")?
-            assert std.sync.Shared.with_mutex<store.Store, bool>(f.db) { mut s => (s.get_thread("one") ?? .None) is .Some(t) && t.cwd == "${home}/Projects/my-tool-one" }
-            assert std.sync.Shared.with_mutex<store.Store, bool>(f.db) { mut s => (s.get_thread("sym") ?? .None) is .Some(t) && t.cwd == "${home}/Projects/my-tool-one" }
+            assert store.run_store< bool>(f.db) { mut s => (s.get_thread("one") ?? .None) is .Some(t) && t.cwd == "${home}/Projects/my-tool-one" }
+            assert store.run_store< bool>(f.db) { mut s => (s.get_thread("sym") ?? .None) is .Some(t) && t.cwd == "${home}/Projects/my-tool-one" }
             assert lineage_of(fx, "one").worktree_path == "" && names_on(fx, agent.APP_EVENTS_TOPIC).contains("project_updated")
             // It has a project now, and deleting the thread leaves that alone.
             assert srv.call(ask_post("/api/v1/projects/from-thread", "{\"thread_id\":\"one\"}")).status == 409u16
             assert srv.call(http.TestReq.delete("/api/v1/threads/one").bearer(EDGE_KEY)).status == 200u16 && std.sys.Fs.exists("${made.project.cwd}/note.txt")?
+        }
+    }
         }
     }
 }

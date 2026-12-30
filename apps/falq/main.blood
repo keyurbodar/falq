@@ -68,51 +68,63 @@ priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
     }
     let .Some(cfg) = cli_load_config() else { return 1u8 }
     run_status(try {
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open(db_path)?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared) { move s => s.close() } }
-        let settings = falq_settings(port, cfg, db_path)
-        let boot_key = boot.access_key.expose().trim()
-        if !boot_key.is_empty() { settings.access_key = boot_key.clone() }
-        settings.web_dir = web_dir_setting(args)
-        settings.cors_origin = cors_origin_setting(args)
-        let _ = write_hook_endpoint_env(cli_home(), "http://127.0.0.1:${port}", settings.access_key)
-        let quic_stop = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic<bool>(move quic_stop)
-        let served = false
-        if transport == .Quic {
-            let quic_port: u16 = if boot.quic_port > 0u16 { boot.quic_port } else { port }
-            let qcfg = QuicTunnelServerConfig {
-                bind_addr: std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8]), port: quic_port },
-                jwt_secret: settings.jwt_secret.clone(),
-            }
-            let qreg = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
-            defer { std.sync.Shared.release_mutex<TunnelRegistry>(move qreg) }
-            let qterms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
-            defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move qterms) }
-            let qhub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("quic-tunnel")?)
-            defer { std.sync.Shared.release_mutex<agent.EventHubState>(move qhub) }
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions { readers: 4u64, busy_ms: 5_000u64, trusted: true }) } {
+            let db_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move db_pool)
             scope {
-                let qt = fork {
-                    provide { http.SseHub.None, agent.LiveFanout.None } {
-                        try {
-                            serve_quic_tunnels(qcfg, qreg, qterms, shared, qhub, quic_stop)?
-                        } catch {
-                            std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("falq quic tunnel io error (${path})")
-                        }
-                    }
-                }
+                let t_db = fork { store.serve_falq_db(db_pool, 4u64) }
                 defer {
-                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(quic_stop, { s => s.store(true, std.sync.Ordering.Release) })
-                    std.tasks.Task.join_ok(move qt)
+                    store.falq_db_pool_stop(db_pool)
+                    std.tasks.Task.join_ok(move t_db)
                 }
-                serve_falq(settings, shared)?
+                provide { store.FalqDbLive(db_pool) } {
+                    let shared = store.Store.open(db_path)?
+                    let settings = falq_settings(port, cfg, db_path)
+                    let boot_key = boot.access_key.expose().trim()
+                    if !boot_key.is_empty() { settings.access_key = boot_key.clone() }
+                    settings.web_dir = web_dir_setting(args)
+                    settings.cors_origin = cors_origin_setting(args)
+                    let _ = write_hook_endpoint_env(cli_home(), "http://127.0.0.1:${port}", settings.access_key)
+                    let quic_stop = std.sync.Shared.new_atomic<bool>(false)
+                    defer std.sync.Shared.release_atomic<bool>(move quic_stop)
+                    let served = false
+                    if transport == .Quic {
+                        let quic_port: u16 = if boot.quic_port > 0u16 { boot.quic_port } else { port }
+                        let qcfg = QuicTunnelServerConfig {
+                            bind_addr: std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([0u8, 0u8, 0u8, 0u8]), port: quic_port },
+                            jwt_secret: settings.jwt_secret.clone(),
+                        }
+                        let qreg = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
+                        defer { std.sync.Shared.release_mutex<TunnelRegistry>(move qreg) }
+                        let qterms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
+                        defer { std.sync.Shared.release_mutex<agent.TerminalHubState>(move qterms) }
+                        let qhub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("quic-tunnel")?)
+                        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move qhub) }
+                        scope {
+                            let qt = fork {
+                                provide { http.SseHub.None, agent.LiveFanout.None } {
+                                    try {
+                                        serve_quic_tunnels(qcfg, qreg, qterms, shared, qhub, quic_stop)?
+                                    } catch {
+                                        std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("falq quic tunnel io error (${path})")
+                                    }
+                                }
+                            }
+                            defer {
+                                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(quic_stop, { s => s.store(true, std.sync.Ordering.Release) })
+                                std.tasks.Task.join_ok(move qt)
+                            }
+                            serve_falq(settings, shared)?
+                        }
+                        served = true
+                    }
+                    if !served {
+                        serve_falq(settings, shared)?
+                    }
+                    .Ok(true)
+                }
             }
-            served = true
         }
-        if !served {
-            serve_falq(settings, shared)?
-        }
-        .Ok(true)
     } catch {
         std.sys.IoError { path, .. } => .Err("cannot serve (${path})")
         http.WorkerLimitExceeded { requested, limit } => .Err("not enough worker threads: need ${requested}, have ${limit}")

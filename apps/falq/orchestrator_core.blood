@@ -58,7 +58,7 @@ priv struct TaskLabel {
 }
 
 /// Of the thread of a task, which keeps its title, else of its record.
-priv fn task_label(fx: FalqRuntime, task_id: str) -> TaskLabel needs { std.sys.Fs } {
+priv fn task_label(fx: FalqRuntime, task_id: str) -> TaskLabel needs { store.FalqDb, std.sys.Fs } {
     if load_thread(fx, task_id) is .Some(t) {
         return TaskLabel { harness: if t.harness.is_empty() { "adk" } else { t.harness.clone() }, model: t.model.clone(), title: t.title.clone() }
     }
@@ -77,13 +77,13 @@ priv const NOTE_AWAITED: str = "note:awaited"
 priv const NOTE_SETUP_DUE: str = "note:setup_due"
 
 /// Keeps something about a turn, or a task, that its record has no place for. Call it before the turn is queued.
-priv fn note_turn(fx: FalqRuntime, turn_id: str, note: str, value: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn note_turn(fx: FalqRuntime, turn_id: str, note: str, value: str) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
-    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.send_workflow_mail(turn_id, note, value, now_ms)).is_ok() }
+    store.run_store< bool>(fx.db) { mut s => (try s.send_workflow_mail(turn_id, note, value, now_ms)).is_ok() }
 }
 
-priv fn turn_note(fx: FalqRuntime, turn_id: str, note: str) -> Option<str> needs { std.sys.Fs } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.MailRow>>(fx.db) { mut s => s.pending_workflow_mail(turn_id, note) ?? [] }
+priv fn turn_note(fx: FalqRuntime, turn_id: str, note: str) -> Option<str> needs { store.FalqDb, std.sys.Fs } {
+    let rows = store.run_store< Vec<store.MailRow>>(fx.db) { mut s => s.pending_workflow_mail(turn_id, note) ?? [] }
     if rows.is_empty() { .None } else { .Some(rows[rows.len() - 1u64].payload_json.clone()) }
 }
 
@@ -299,17 +299,17 @@ priv fn join_cohort(fx: FalqRuntime, seat: CohortSeat) {
 
 /// Forgets every cohort of `parent`: what its tasks still report wakes nobody. Those that still run are settled as
 /// suppressed when they end.
-priv fn suppress_cohorts(fx: FalqRuntime, parent: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn suppress_cohorts(fx: FalqRuntime, parent: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let pref = cohort_prefix(parent)
     let now_ms = wall_ms()
-    let undelivered: Vec<bsqlite.OwnedVal> = [.Int(now_ms), db_text(parent)]
+    let undelivered: Vec<sql.Val> = [.Int(now_ms), db_text(parent)]
     // Under one lock, which [[deliver_results]] holds too: a result is either on its way before this or never.
     std.sync.Shared.with_mutex<Map<str, CohortEntry>, ()>(fx.cohorts) { mut all =>
         for key in all.keys() {
             if key.starts_with(pref) { let _ = all.remove(key) }
         }
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
-            let _ = (try s.db.exec_params("UPDATE subagents SET delivery_state = 'suppressed', updated_at = ? WHERE parent_thread_id = ? AND delivery_state = 'pending'", undelivered.view_of())).is_ok()
+        store.run_store< ()>(fx.db) { mut _s =>
+            let _ = (try store.db_exec("UPDATE subagents SET delivery_state = 'suppressed', updated_at = ? WHERE parent_thread_id = ? AND delivery_state = 'pending'", undelivered.view_of())).is_ok()
         }
     }
 }
@@ -353,20 +353,20 @@ priv fn forget_awaited(fx: FalqRuntime, parent: str) {
 }
 
 /// The parent has read the result of `task_id`, so nothing needs to bring it.
-priv fn acknowledge_task(fx: FalqRuntime, row: store.SubagentRow) needs { std.sys.Fs, std.sys.Clock } {
+priv fn acknowledge_task(fx: FalqRuntime, row: store.SubagentRow) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     std.sync.Shared.with_mutex<Map<str, CohortEntry>, ()>(fx.cohorts) { mut all =>
         let e = take_cohort(mut all, row.parent_thread_id, row.cohort_id)
         if e.slot_of(row.task_id) is .Some(i) { let _ = e.state.acknowledge(i) }
         keep_cohort(mut all, row.parent_thread_id, row.cohort_id, move e)
     }
     let now_ms = wall_ms()
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.update_subagent_delivery(row.task_id, "acked", now_ms)).is_ok() }
+    store.run_store< ()>(fx.db) { mut s => let _ = (try s.update_subagent_delivery(row.task_id, "acked", now_ms)).is_ok() }
 }
 
 // ---- tasks ----
 
-pub fn load_subagent(fx: FalqRuntime, task_id: str) -> Option<store.SubagentRow> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Option<store.SubagentRow>>(fx.db) { mut s => s.get_subagent(task_id) ?? .None }
+pub fn load_subagent(fx: FalqRuntime, task_id: str) -> Option<store.SubagentRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<store.SubagentRow>>(fx.db) { mut s => s.get_subagent(task_id) ?? .None }
 }
 
 priv fn subagent_status(phase: str) -> str {
@@ -382,8 +382,8 @@ priv fn subagent_status(phase: str) -> str {
 }
 
 /// What a task and everything below it used.
-priv fn task_usage(fx: FalqRuntime, task_id: str) -> store.UsageSummary needs { std.sys.Fs } {
-    let used = std.sync.Shared.with_mutex<store.Store, Option<store.SubtreeUsageSummary>>(fx.db) { mut s => (try s.usage_summary_subtree(task_id)).ok() }
+priv fn task_usage(fx: FalqRuntime, task_id: str) -> store.UsageSummary needs { store.FalqDb, std.sys.Fs } {
+    let used = store.run_store< Option<store.SubtreeUsageSummary>>(fx.db) { mut s => (try s.usage_summary_subtree(task_id)).ok() }
     if used is .Some(u) { u.total.clone() } else { no_usage() }
 }
 
@@ -391,7 +391,7 @@ priv fn task_usage(fx: FalqRuntime, task_id: str) -> store.UsageSummary needs { 
 priv fn micro_usd(cost_usd: str) -> i64 { std.num.parse_i64(cost_usd.replace(".", "")) ?? 0i64 }
 
 /// A stored task as the live records have it.
-pub fn subagent_record(fx: FalqRuntime, row: store.SubagentRow) -> agent.SubagentTaskRecord needs { std.sys.Fs } {
+pub fn subagent_record(fx: FalqRuntime, row: store.SubagentRow) -> agent.SubagentTaskRecord needs { store.FalqDb, std.sys.Fs } {
     let used = task_usage(fx, row.task_id)
     agent.SubagentTaskRecord {
         task_id: row.task_id.clone(),
@@ -450,7 +450,7 @@ priv fn task_turn_options(origin: agent.TurnOptions, parent: str, interaction_mo
 }
 
 /// The thread and the record of a new task. The thread works where its parent does.
-priv fn create_task_rows(fx: FalqRuntime, inp: agent.DelegateInput, options: agent.TurnOptions, extra: TaskOptions) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn create_task_rows(fx: FalqRuntime, inp: agent.DelegateInput, options: agent.TurnOptions, extra: TaskOptions) -> Result<(), str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
     let titles: (str, str) = if !extra.title.trim().is_empty() {
         (extra.title.trim(), extra.title.trim())
@@ -460,7 +460,7 @@ priv fn create_task_rows(fx: FalqRuntime, inp: agent.DelegateInput, options: age
         ("Task ${inp.task_id}", "Task ${inp.task_id}")
     }
     let isolated = inp.machine_id == WORKTREE_MACHINE
-    std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
+    store.run_store< Result<(), str>>(fx.db) { mut s =>
         try {
             if s.get_thread(inp.task_id)? is .Some(_) {
                 return .Err("task_id '${inp.task_id}' is already in use")
@@ -538,7 +538,7 @@ priv fn release_task_slot(fx: FalqRuntime, task_id: str) {
 
 /// Refuses a harness and model that a task could not run on, before anything is made for it. Harnesses of another machine
 /// cannot be looked for from here.
-pub fn validate_runnable_target(fx: FalqRuntime, harness: str, model: str, is_remote: bool = false) needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+pub fn validate_runnable_target(fx: FalqRuntime, harness: str, model: str, is_remote: bool = false) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let cfg = fx.current_config()
     if !harness.is_empty() && harness != "adk" {
         if !is_remote { require_installed(fx, cfg, harness)? }
@@ -563,7 +563,7 @@ pub fn validate_runnable_target(fx: FalqRuntime, harness: str, model: str, is_re
 
 priv fn is_other_machine(machine_id: str) -> bool { !machine_id.is_empty() && machine_id != "local" && machine_id != WORKTREE_MACHINE }
 
-priv fn require_installed(fx: FalqRuntime, cfg: store.Config, harness: str) needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn require_installed(fx: FalqRuntime, cfg: store.Config, harness: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let found = look_for_harnesses(fx)
     if cfg.resolve_harness(harness) is .Some(_) && found.any({ h => h.id == harness && h.installed }) {
         return
@@ -613,7 +613,7 @@ pub fn start_subagent(
     harness: str = "",
     interaction_mode: str = "default",
     extra: TaskOptions = TaskOptions {},
-) -> agent.SubagentTaskRecord needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> agent.SubagentTaskRecord needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     if agent.thread_hop_error(origin, inp.parent_thread_id, inp.task_id) is .Some(why) {
         fail agent.ToolError { tool: "delegate_task", message: why }
     }
@@ -655,7 +655,7 @@ pub fn start_subagent(
     announce_task(fx, inp)
     if launch_task(fx, job, extra) is .Some(why) {
         let label = task_label(fx, inp.task_id)
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.delete_thread(inp.task_id)).is_ok() }
+        let _ = store.run_store< bool>(fx.db) { mut s => (try s.delete_thread(inp.task_id)).is_ok() }
         announce_task_end(fx, inp.task_id, inp.parent_thread_id, "failed", ThreadReply { turn_id: op_id, phase: "failed", error: why.clone() }, label)
         agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "thread_removed", std.json.encode(ThreadRemovedEvent { thread_id: inp.task_id.clone() }))
         fail agent.ToolError { tool: "delegate_task", message: why }
@@ -664,7 +664,7 @@ pub fn start_subagent(
 }
 
 /// Tells every client of a task that is about to run, and of its thread.
-priv fn announce_task(fx: FalqRuntime, inp: agent.DelegateInput) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn announce_task(fx: FalqRuntime, inp: agent.DelegateInput) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if load_thread(fx, inp.task_id) is .Some(t) { publish_thread_row(fx.hub, t) }
     let label = task_label(fx, inp.task_id)
     let frame = std.json.encode(SubagentStartedWire { task_id: inp.task_id.clone(), parent_thread_id: inp.parent_thread_id.clone(), prompt: inp.prompt.clone(), harness: label.harness.clone(), model: label.model.clone(), title: label.title.clone() })
@@ -685,7 +685,7 @@ priv fn announce_task_end(fx: FalqRuntime, task_id: str, parent: str, status: st
 }
 
 /// Queues the turn of a task that has its rows and its slot. On failure it gives up the slot and says why.
-priv fn launch_task(fx: FalqRuntime, job: agent.TurnJob, extra: TaskOptions) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn launch_task(fx: FalqRuntime, job: agent.TurnJob, extra: TaskOptions) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let o = job.options.clone()
     let noted = (extra.merge_back.is_empty() || note_turn(fx, job.thread_id, NOTE_MERGE_BACK, extra.merge_back))
         && (extra.awaited_by.is_empty() || note_turn(fx, job.turn_id, NOTE_AWAITED, extra.awaited_by))
@@ -707,20 +707,20 @@ priv fn launch_task(fx: FalqRuntime, job: agent.TurnJob, extra: TaskOptions) -> 
 }
 
 /// The options of the thread's latest turn, which say what a turn that carries on its work may do.
-priv fn last_turn_options(fx: FalqRuntime, thread_id: str) -> Option<agent.TurnOptions> needs { std.sys.Fs } {
-    let find: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(thread_id))]
-    std.sync.Shared.with_mutex<store.Store, Option<agent.TurnOptions>>(fx.db) { mut s =>
-        let found = s.db.query_params("SELECT options_json FROM durable_turns WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", find.view_of()) ?? return .None
-        if found.rows.is_empty() {
+priv fn last_turn_options(fx: FalqRuntime, thread_id: str) -> Option<agent.TurnOptions> needs { store.FalqDb, std.sys.Fs } {
+    let find: Vec<sql.Val> = [.Text(thread_id.clone())]
+    store.run_store< Option<agent.TurnOptions>>(fx.db) { mut _s =>
+        let found = store.db_query("SELECT options_json FROM durable_turns WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", find.view_of()) ?? return .None
+        if found.items.is_empty() {
             return .None
         }
-        if found.rows[0].vals[0] is .Text(raw) { .Some(decode_options(std.text.from_utf8_lossy(raw.view_of()))) } else { .None }
+        if found.items[0].vals[0] is .Text(raw) { .Some(decode_options(raw.clone())) } else { .None }
     }
 }
 
 /// Continues the task `row`, which has ended, with more to do. It keeps its thread, its history, its limits and the way
 /// its files go back.
-priv fn resume_subagent(fx: FalqRuntime, job: agent.TurnJob, row: store.SubagentRow, wanted: agent.DelegateInput, extra: TaskOptions, seed: str) -> store.SubagentRow needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn resume_subagent(fx: FalqRuntime, job: agent.TurnJob, row: store.SubagentRow, wanted: agent.DelegateInput, extra: TaskOptions, seed: str) -> store.SubagentRow needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let task_id = row.task_id.clone()
     let prompt = wanted.prompt.clone()
     let op_id = "resume:${agent.hash_watch_content(seed)}"
@@ -764,13 +764,13 @@ priv fn resume_subagent(fx: FalqRuntime, job: agent.TurnJob, row: store.Subagent
     next
 }
 
-priv fn save_task(fx: FalqRuntime, row: store.SubagentRow) -> bool needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_subagent(row)).is_ok() }
+priv fn save_task(fx: FalqRuntime, row: store.SubagentRow) -> bool needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< bool>(fx.db) { mut s => (try s.upsert_subagent(row)).is_ok() }
 }
 
 /// A subagent that ended goes on, because one of its own tasks reported to it or a message came late. Counts it as
 /// running again, so that its parent hears how it ends this time. False when nobody is to hear of it.
-priv fn reopen_task(fx: FalqRuntime, task_id: str, o: agent.TurnOptions) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn reopen_task(fx: FalqRuntime, task_id: str, o: agent.TurnOptions) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let .Some(row) = load_subagent(fx, task_id) else { return false }
     if !o.notify_parent || row.status == "cancelled" {
         return false
@@ -792,7 +792,7 @@ priv fn reopen_task(fx: FalqRuntime, task_id: str, o: agent.TurnOptions) -> bool
 
 /// The options of a turn that carries on what one with `base` did: under the same limits, but owing nobody an answer
 /// that was given already.
-priv fn continued_options(fx: FalqRuntime, thread_id: str, base: agent.TurnOptions) -> agent.TurnOptions needs { std.sys.Fs, std.sys.Clock } {
+priv fn continued_options(fx: FalqRuntime, thread_id: str, base: agent.TurnOptions) -> agent.TurnOptions needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let o = agent.TurnOptions { reply_to_turn: "", reply_to_thread: "", routine_id: "", response_schema_json: "", attachment_ids: [], ..base.clone() }
     if !o.parent_thread_id.is_empty() { o.notify_parent = reopen_task(fx, thread_id, base) }
     o
@@ -800,8 +800,8 @@ priv fn continued_options(fx: FalqRuntime, thread_id: str, base: agent.TurnOptio
 
 /// Where a task works, once that is known, for its thread too: a message sent to it later runs in the same place. An empty
 /// path means its worktree is gone, and the thread is back where its parent works.
-priv fn record_task_worktree(fx: FalqRuntime, task_id: str, path: str, branch: str) needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+priv fn record_task_worktree(fx: FalqRuntime, task_id: str, path: str, branch: str) needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< ()>(fx.db) { mut s =>
         if (s.get_thread_lineage(task_id) ?? .None) is .Some(lin) {
             let _ = (try s.set_thread_lineage(store.ThreadLineage { worktree_path: path.clone(), worktree_branch: branch.clone(), ..lin.clone() })).is_ok()
             if lin.relationship == "subagent" {
@@ -841,7 +841,7 @@ priv fn leave_cohort(mut all: Map<str, CohortEntry>, job: agent.TurnJob, status:
 }
 
 /// Records how a task ended, tells who watches, and wakes the parent once there is something it should hear of.
-priv fn settle_subagent(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn settle_subagent(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let status = subagent_status(end.phase)
     std.sync.Shared.with_mutex<agent.SubagentHubState, ()>(fx.subagents) { mut st =>
         let _ = if status == "cancelled" {
@@ -855,7 +855,7 @@ priv fn settle_subagent(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) n
     // The cohort and the record change together, or an abort of the parent in between would miss the result.
     let (fresh, ready) = std.sync.Shared.with_mutex<Map<str, CohortEntry>, (bool, Vec<str>)>(fx.cohorts) { mut all =>
         let (delivery, ready): (str, Vec<str>) = if job.options.notify_parent { leave_cohort(mut all, job, status) } else { ("suppressed", []) }
-        let fresh = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let fresh = store.run_store< bool>(fx.db) { mut s =>
             s.settle_subagent_row(job.thread_id, store.SubagentSettlePatch {
                 status: status.clone(),
                 delivery_state: delivery.clone(),
@@ -872,7 +872,7 @@ priv fn settle_subagent(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply) n
 }
 
 /// Whether a message can still reach `thread_id`. The threads of routines and webhooks have no row.
-priv fn is_reachable(fx: FalqRuntime, thread_id: str) -> bool needs { std.sys.Fs } {
+priv fn is_reachable(fx: FalqRuntime, thread_id: str) -> bool needs { store.FalqDb, std.sys.Fs } {
     thread_id.starts_with("routine:") || thread_id.starts_with("webhook:") || fx.turns.active_turn(thread_id) is .Some(_) || load_thread(fx, thread_id) is .Some(_)
 }
 
@@ -888,7 +888,7 @@ priv enum Delivery {
 }
 
 /// Hands the results of `tasks` to the thread that delegated them, as one message.
-priv fn deliver_results(fx: FalqRuntime, parent: str, tasks: Vec<str>) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn deliver_results(fx: FalqRuntime, parent: str, tasks: Vec<str>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if tasks.is_empty() || !is_reachable(fx, parent) {
         return
     }
@@ -911,7 +911,7 @@ priv fn deliver_results(fx: FalqRuntime, parent: str, tasks: Vec<str>) needs { s
 }
 
 /// Puts the undelivered results among `tasks` into the running turn of `parent`, or into a new one with `options`.
-priv fn send_results(fx: FalqRuntime, parent: str, tasks: Vec<str>, options: agent.TurnOptions, expects_running: bool) -> Delivery needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn send_results(fx: FalqRuntime, parent: str, tasks: Vec<str>, options: agent.TurnOptions, expects_running: bool) -> Delivery needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let parts: Vec<str> = []
     let ids: Vec<str> = []
     let stamp = ""
@@ -943,7 +943,7 @@ priv fn send_results(fx: FalqRuntime, parent: str, tasks: Vec<str>, options: age
     }
     // A crash before this sends the same turn again, which the op id makes a duplicate.
     let now_ms = wall_ms()
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+    store.run_store< ()>(fx.db) { mut s =>
         for id in ids { let _ = (try s.update_subagent_delivery(id, "delivered", now_ms)).is_ok() }
     }
     .Sent
@@ -951,10 +951,10 @@ priv fn send_results(fx: FalqRuntime, parent: str, tasks: Vec<str>, options: age
 
 /// Adds the results of `ids` to a running turn. The message and the records that it was sent are saved together, so a
 /// crash neither loses nor repeats it. False when the turn has ended.
-priv fn steer_results(fx: FalqRuntime, parent: str, turn_id: str, text: str, ids: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn steer_results(fx: FalqRuntime, parent: str, turn_id: str, text: str, ids: Vec<str>) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let now_ms = wall_ms()
-    let mail: Vec<bsqlite.OwnedVal> = [db_text(turn_id), db_text(std.json.encode(text)), .Int(now_ms)]
-    let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let mail: Vec<sql.Val> = [db_text(turn_id), db_text(std.json.encode(text)), .Int(now_ms)]
+    let saved = store.run_store< bool>(fx.db) { mut s =>
         (try save_steered(mut s, "INSERT INTO workflow_mail (workflow_id, topic, payload_json, consumed, created_at) VALUES (?, 'steer', ?, 0, ?)", mail, ids, "delivered")).is_ok()
     }
     if !saved {
@@ -964,27 +964,27 @@ priv fn steer_results(fx: FalqRuntime, parent: str, turn_id: str, text: str, ids
         publish_thread_event(fx, parent, "turn_steered", std.json.encode(TurnSteeredWire { thread_id: parent.clone(), turn_id: turn_id.clone(), text: text.clone(), created_at: now_ms }))
         return true
     }
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+    store.run_store< ()>(fx.db) { mut s =>
         let _ = (try save_steered(mut s, "UPDATE workflow_mail SET consumed = 1 WHERE workflow_id = ? AND topic = 'steer' AND payload_json = ? AND created_at = ?", mail, ids, "pending")).is_ok()
     }
     false
 }
 
 /// Runs `change` on the mail of a turn and marks the results of `ids`, both or neither.
-priv fn save_steered(mut s: store.Store, change: str, mail: Vec<bsqlite.OwnedVal>, ids: Vec<str>, state: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    s.db.transaction_immediate { mut db =>
-        let _ = db.exec_params(change, mail.view_of())?
+priv fn save_steered(mut s: store.Store, change: str, mail: Vec<sql.Val>, ids: Vec<str>, state: str) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.db_tx { _ =>
+        let _ = store.db_exec(change, mail.view_of())?
         for id in ids {
-            let row: Vec<bsqlite.OwnedVal> = [db_text(state), db_text(id)]
-            let _ = db.exec_params("UPDATE subagents SET delivery_state = ? WHERE task_id = ?", row.view_of())?
+            let row: Vec<sql.Val> = [db_text(state), db_text(id)]
+            let _ = store.db_exec("UPDATE subagents SET delivery_state = ? WHERE task_id = ?", row.view_of())?
         }
     }?
 }
 
 /// The running tasks at any depth below a thread, also those only the database still knows of.
-priv fn running_tasks_below(fx: FalqRuntime, thread_id: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn running_tasks_below(fx: FalqRuntime, thread_id: str) -> Vec<str> needs { store.FalqDb, std.sys.Fs } {
     let out = std.sync.Shared.with_mutex<agent.SubagentHubState, Vec<str>>(fx.subagents) { mut st => st.running_subtree_of(thread_id) }
-    let stored = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s => s.list_running_descendant_tasks(thread_id) ?? [] }
+    let stored = store.run_store< Vec<str>>(fx.db) { mut s => s.list_running_descendant_tasks(thread_id) ?? [] }
     for id in stored {
         if id != thread_id && !out.contains(id) { out.push(id.clone()) }
     }
@@ -1004,7 +1004,7 @@ priv fn task_job(row: store.SubagentRow) -> agent.TurnJob {
 
 /// Cancels a task and its turn, without those below it. The agent kept warm for its next turn goes too, with all it
 /// started: what is cancelled gets none.
-priv fn cancel_task(fx: FalqRuntime, task_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv fn cancel_task(fx: FalqRuntime, task_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let _ = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(fx.subagents) { mut st => st.cancel(task_id) }
     let had_turn = cancel_turns(fx, task_id, CHILD_GRACE_MS)
     let _ = end_children(fx, warm_holder(task_id), CHILD_GRACE_MS)
@@ -1018,7 +1018,7 @@ priv fn cancel_task(fx: FalqRuntime, task_id: str) needs { std.sys.Fs, std.sys.C
 }
 
 /// Cancels a subagent, its live turn, and what it delegated. False when it is not running.
-pub fn stop_subagent(fx: FalqRuntime, task_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+pub fn stop_subagent(fx: FalqRuntime, task_id: str) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let live = std.sync.Shared.with_mutex<agent.SubagentHubState, bool>(fx.subagents) { mut st => st.cancel(task_id) }
     let known = live || (load_subagent(fx, task_id) is .Some(row) && row.status == "running")
     if known {
@@ -1033,20 +1033,20 @@ pub fn stop_subagent(fx: FalqRuntime, task_id: str) -> bool needs { std.sys.Fs, 
 
 /// Whether the call that waited for the task `job` is about to be made again: its turn goes on in Falq's own loop, whose
 /// journal has no answer of the call yet.
-priv fn is_awaited_again(fx: FalqRuntime, job: agent.TurnJob) -> bool needs { std.sys.Fs } {
+priv fn is_awaited_again(fx: FalqRuntime, job: agent.TurnJob) -> bool needs { store.FalqDb, std.sys.Fs } {
     let .Some(caller) = turn_note(fx, job.turn_id, NOTE_AWAITED) else { return false }
-    let answer: Vec<bsqlite.OwnedVal> = [db_text(caller), db_text("\"task_id\":${std.json.encode(job.thread_id)}")]
-    let (found, is_answered) = std.sync.Shared.with_mutex<store.Store, (Option<store.DurableTurnRow>, bool)>(fx.db) { mut s =>
+    let answer: Vec<sql.Val> = [db_text(caller), db_text("\"task_id\":${std.json.encode(job.thread_id)}")]
+    let (found, is_answered) = store.run_store< (Option<store.DurableTurnRow>, bool)>(fx.db) { mut s =>
         // A reply of the model names the task inside a string, where the quotes are escaped.
-        let seen = s.db.query_params("SELECT 1 FROM durable_steps WHERE workflow_id = ? AND instr(output_json, ?) > 0 LIMIT 1", answer.view_of()) ?? return (.None, true)
-        (s.get_durable_turn(caller) ?? .None, !seen.rows.is_empty())
+        let seen = store.db_query("SELECT 1 FROM durable_steps WHERE workflow_id = ? AND instr(output_json, ?) > 0 LIMIT 1", answer.view_of()) ?? return (.None, true)
+        (s.get_durable_turn(caller) ?? .None, !seen.items.is_empty())
     }
     let .Some(row) = found else { return false }
     !is_answered && turn_phase_live(row.phase) && resolved_harness(fx, row.thread_id, decode_options(row.options_json).harness) == "adk"
 }
 
 /// Counts the task of an unfinished turn as running again.
-priv fn readopt_task(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock } {
+priv fn readopt_task(fx: FalqRuntime, job: agent.TurnJob) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let o = job.options.clone()
     let inp = agent.DelegateInput {
         task_id: job.thread_id.clone(),
@@ -1065,8 +1065,8 @@ priv fn readopt_task(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, st
 }
 
 /// Puts the results that were waiting to be delivered back into their cohorts. Call it after every [[readopt_task]].
-priv fn readopt_results(fx: FalqRuntime) -> Vec<store.SubagentRow> needs { std.sys.Fs } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.SubagentRow>>(fx.db) { mut s => s.list_subagents() ?? [] }
+priv fn readopt_results(fx: FalqRuntime) -> Vec<store.SubagentRow> needs { store.FalqDb, std.sys.Fs } {
+    let rows = store.run_store< Vec<store.SubagentRow>>(fx.db) { mut s => s.list_subagents() ?? [] }
     let waiting = [r.clone() for r in rows if r.status != "running" && r.delivery_state == "pending"]
     for row in waiting {
         std.sync.Shared.with_mutex<Map<str, CohortEntry>, ()>(fx.cohorts) { mut all =>
@@ -1081,8 +1081,8 @@ priv fn readopt_results(fx: FalqRuntime) -> Vec<store.SubagentRow> needs { std.s
 
 /// Settles the tasks whose turn ended just before the server did, and delivers the results of `waiting` that nothing
 /// holds back.
-priv fn recover_deliveries(fx: FalqRuntime, waiting: Vec<store.SubagentRow>) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.SubagentRow>>(fx.db) { mut s => s.list_subagents() ?? [] }
+priv fn recover_deliveries(fx: FalqRuntime, waiting: Vec<store.SubagentRow>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let rows = store.run_store< Vec<store.SubagentRow>>(fx.db) { mut s => s.list_subagents() ?? [] }
     let live = std.sync.Shared.with_mutex<agent.SubagentHubState, Vec<str>>(fx.subagents) { mut st => [r.task_id.clone() for r in st.list() if r.status == "running"] }
     let lost = [r.clone() for r in rows if r.status == "running" && !live.contains(r.task_id)]
     for row in lost { join_cohort(fx, CohortSeat { parent: row.parent_thread_id.clone(), cohort_id: row.cohort_id.clone(), task_id: row.task_id.clone(), completion_wake: row.completion_wake.clone() }) }
@@ -1095,14 +1095,14 @@ priv fn recover_deliveries(fx: FalqRuntime, waiting: Vec<store.SubagentRow>) nee
 }
 
 /// How the latest turn of a thread ended, or that it did not.
-priv fn last_turn_end(fx: FalqRuntime, thread_id: str) -> ThreadReply needs { std.sys.Fs } {
-    let find: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(thread_id))]
-    let row = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(fx.db) { mut s =>
-        let found = s.db.query_params("SELECT id FROM durable_turns WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", find.view_of()) ?? return .None
-        if found.rows.is_empty() {
+priv fn last_turn_end(fx: FalqRuntime, thread_id: str) -> ThreadReply needs { store.FalqDb, std.sys.Fs } {
+    let find: Vec<sql.Val> = [.Text(thread_id.clone())]
+    let row = store.run_store< Option<store.DurableTurnRow>>(fx.db) { mut s =>
+        let found = store.db_query("SELECT id FROM durable_turns WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", find.view_of()) ?? return .None
+        if found.items.is_empty() {
             return .None
         }
-        if found.rows[0].vals[0] is .Text(id) { s.get_durable_turn(std.text.from_utf8_lossy(id.view_of())) ?? .None } else { .None }
+        if found.items[0].vals[0] is .Text(id) { s.get_durable_turn(id.clone()) ?? .None } else { .None }
     }
     if row is .Some(t) && !turn_phase_live(t.phase) {
         return ThreadReply { turn_id: t.id.clone(), phase: t.phase.clone(), text: t.result_text.clone(), error: t.error_msg.clone(), thread_id: thread_id.clone() }
@@ -1111,7 +1111,7 @@ priv fn last_turn_end(fx: FalqRuntime, thread_id: str) -> ThreadReply needs { st
 }
 
 /// The model that ran a turn, as far as the configuration tells.
-priv fn executed_model(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs } {
+priv fn executed_model(fx: FalqRuntime, job: agent.TurnJob) -> str needs { store.FalqDb, std.sys.Fs } {
     let model = job.options.model.clone()
     if resolved_harness(fx, job.thread_id, job.options.harness) != "adk" {
         return model
@@ -1124,7 +1124,7 @@ priv fn executed_model(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.s
 // ---- merging back ----
 
 /// The worktree of a task that had one to itself.
-priv fn task_worktree(fx: FalqRuntime, task_id: str, parent: str) -> Result<TurnWorktree, str> needs { std.sys.Fs, std.sys.Process } {
+priv fn task_worktree(fx: FalqRuntime, task_id: str, parent: str) -> Result<TurnWorktree, str> needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
     let job = agent.TurnJob { turn_id: "", thread_id: task_id.clone(), op_id: "", prompt: "" }
     isolated_worktree(job, load_thread(fx, parent), fx.base_child_env)
 }
@@ -1182,7 +1182,7 @@ priv fn commit_worktree(fx: FalqRuntime, wt: TurnWorktree, subject: str) -> Resu
 
 /// Does what `merge_back` asked for with the worktree of a task, a turn of which completed. Tasks below it share the
 /// worktree, so it waits for the turn that hears of the last of them. Returns what the parent should know.
-priv fn merge_back_turn(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn merge_back_turn(fx: FalqRuntime, job: agent.TurnJob) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if job.options.machine_id != WORKTREE_MACHINE {
         return ""
     }
@@ -1249,7 +1249,7 @@ priv struct TaskReply {
     pub note: str = ""
 }
 
-priv fn task_reply(fx: FalqRuntime, row: store.SubagentRow, note: str = "") -> TaskReply needs { std.sys.Fs } {
+priv fn task_reply(fx: FalqRuntime, row: store.SubagentRow, note: str = "") -> TaskReply needs { store.FalqDb, std.sys.Fs } {
     let total = task_usage(fx, row.task_id)
     TaskReply {
         task_id: row.task_id.clone(),
@@ -1269,7 +1269,7 @@ priv fn task_reply(fx: FalqRuntime, row: store.SubagentRow, note: str = "") -> T
 }
 
 /// The task `task_id`, if this turn's thread or one below it delegated it.
-priv fn own_task(fx: FalqRuntime, job: agent.TurnJob, tool: str, task_id: str) -> store.SubagentRow needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn own_task(fx: FalqRuntime, job: agent.TurnJob, tool: str, task_id: str) -> store.SubagentRow needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let .Some(row) = load_subagent(fx, task_id) else {
         fail tool_error(tool, "unknown task '${task_id}'")
     }
@@ -1315,14 +1315,14 @@ priv fn schema_arg(a: agent.ToolArgsCursor, key: str) -> str fails { agent.ToolE
 }
 
 /// The machine whose directory a task without a machine of its own shares.
-priv fn caller_machine(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs } {
+priv fn caller_machine(fx: FalqRuntime, job: agent.TurnJob) -> str needs { store.FalqDb, std.sys.Fs } {
     let own = if job.options.machine_id.is_empty() && load_thread(fx, job.thread_id) is .Some(t) { t.machine_id.clone() } else { job.options.machine_id.clone() }
     if own.is_empty() || own == WORKTREE_MACHINE { "local" } else { own }
 }
 
 /// Reads one task. It gets this turn's model unless it runs in another harness, whose model names differ. `seed` names
 /// the call: a replay of it gets the same task id. `known` is the task to resume.
-priv fn parse_task(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, seed: str, known: Option<store.SubagentRow> = .None) -> TaskCall needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn parse_task(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, seed: str, known: Option<store.SubagentRow> = .None) -> TaskCall needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let task = agent.arg_str(a, "task")?
     if task.is_empty() { task = agent.arg_str(a, "prompt")? }
     if task.trim().is_empty() {
@@ -1403,7 +1403,7 @@ priv fn parse_task(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor,
 /// Names a tool call the same whenever its turn is replayed, and apart from others that reuse its id.
 priv fn call_seed(job: agent.TurnJob, call: agent.ToolCall) -> str { "${job.turn_id}:${call.id}:${call.args_json}" }
 
-priv fn start_task(fx: FalqRuntime, job: agent.TurnJob, t: TaskCall) -> agent.SubagentTaskRecord needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn start_task(fx: FalqRuntime, job: agent.TurnJob, t: TaskCall) -> agent.SubagentTaskRecord needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     start_subagent(fx, t.input, job.options, t.model, true, t.harness, t.interaction_mode, t.extra)?
 }
 
@@ -1421,7 +1421,7 @@ priv fn wait_ms_arg(a: agent.ToolArgsCursor, most: u64) -> u64 fails { agent.Too
 
 /// Blocks until `task_id` has ended, and returns its row with what the caller should know. A task that takes longer goes
 /// on, and its result then arrives like that of any other.
-priv fn wait_for_task(fx: FalqRuntime, job: agent.TurnJob, task_id: str, timeout_ms: u64, over_mcp: bool) -> (store.SubagentRow, str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn wait_for_task(fx: FalqRuntime, job: agent.TurnJob, task_id: str, timeout_ms: u64, over_mcp: bool) -> (store.SubagentRow, str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let begun = begin_wait(fx, CallWait { owner: job.thread_id.clone(), target: task_id.clone(), key: task_wait_key(task_id), over_mcp: over_mcp })
     defer { if begun is .Ok(id) { end_wait(fx, id) } }
     if begun is .Ok(id) {
@@ -1454,7 +1454,7 @@ priv fn wait_for_task(fx: FalqRuntime, job: agent.TurnJob, task_id: str, timeout
     (last, note)
 }
 
-priv fn run_delegate_task(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, over_mcp: bool) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_delegate_task(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, over_mcp: bool) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let mode = agent.arg_str(a, "mode", "async")?
     check_choice(call.name, "mode", mode, ["async", "wait"])?
@@ -1481,7 +1481,7 @@ priv struct BatchReply {
     pub tasks: Vec<TaskReply>
 }
 
-priv fn run_delegate_batch(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_delegate_batch(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let context = agent.arg_str(a, "context")?
     let wake = agent.arg_str(a, "completion_wake", "settled_only")?
@@ -1529,13 +1529,13 @@ priv fn run_delegate_batch(fx: FalqRuntime, job: agent.TurnJob, call: agent.Tool
     std.json.encode(BatchReply { cohort_id: cohort_id, tasks: out })
 }
 
-priv fn run_task_status(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_task_status(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let row = own_task(fx, job, a.tool, agent.arg_req_str(a, "task_id")?)?
     if row.parent_thread_id == job.thread_id && row.status != "running" { acknowledge_task(fx, row) }
     std.json.encode(task_reply(fx, row))
 }
 
-priv fn run_task_cancel(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_task_cancel(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let row = own_task(fx, job, a.tool, agent.arg_req_str(a, "task_id")?)?
     if row.parent_thread_id == job.thread_id { dismiss_task(fx, row) }
     let stopped = stop_subagent(fx, row.task_id)
@@ -1559,25 +1559,25 @@ priv struct ThreadBriefs { pub threads: Vec<ThreadBrief> }
 
 /// The threads a task may look at and stop: those of its own family. `.None` for a turn a person started, which may see
 /// them all, as that person does.
-priv fn visible_threads(fx: FalqRuntime, job: agent.TurnJob) -> Option<Vec<store.ThreadFamilyNode>> needs { std.sys.Fs } {
+priv fn visible_threads(fx: FalqRuntime, job: agent.TurnJob) -> Option<Vec<store.ThreadFamilyNode>> needs { store.FalqDb, std.sys.Fs } {
     if job.options.parent_thread_id.is_empty() {
         return .None
     }
-    .Some(std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadFamilyNode>>(fx.db) { mut s => s.get_thread_family(job.thread_id) ?? [] })
+    .Some(store.run_store< Vec<store.ThreadFamilyNode>>(fx.db) { mut s => s.get_thread_family(job.thread_id) ?? [] })
 }
 
-priv fn check_visible(fx: FalqRuntime, job: agent.TurnJob, tool: str, thread_id: str) needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn check_visible(fx: FalqRuntime, job: agent.TurnJob, tool: str, thread_id: str) needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     if visible_threads(fx, job) is .Some(family) && !family.any({ n => n.thread.id == thread_id }) {
         fail tool_error(tool, "thread '${thread_id}' is not in the family of this task's thread")
     }
 }
 
-priv fn run_list_threads(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn run_list_threads(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let parent = agent.arg_str(a, "parent_thread_id")?
     let limit = std.num.min(std.num.max(agent.arg_u64(a, "limit", 50u64)?, 1u64), 200u64)
     if !parent.is_empty() { check_visible(fx, job, a.tool, parent)? }
     let family = visible_threads(fx, job)
-    let nodes = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadFamilyNode>>(fx.db) { mut s =>
+    let nodes = store.run_store< Vec<store.ThreadFamilyNode>>(fx.db) { mut s =>
         if parent.is_empty() && family is .Some(own) { return own.clone() }
         if parent.is_empty() {
             return [store.ThreadFamilyNode { thread: t.clone(), lineage: store.ThreadLineage { thread_id: t.id.clone() } } for t in s.list_top_level_threads(limit.to_i64()) ?? []]
@@ -1618,7 +1618,7 @@ priv struct ThreadPage {
 /// The most bytes of one message that `read_thread` returns.
 priv const READ_MESSAGE_BYTES: u64 = 16_384u64
 
-priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let raw_id = agent.arg_str(a, "thread_id")?
     let id = if !raw_id.trim().is_empty() {
         raw_id.trim()
@@ -1640,11 +1640,11 @@ priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCu
     let .Some(t) = load_thread(fx, id) else {
         fail tool_error(a.tool, "thread '${id}' does not exist")
     }
-    let read = std.sync.Shared.with_mutex<store.Store, Result<(u64, Vec<ThreadMessage>), bsqlite.Error>>(fx.db) { mut s =>
+    let read = store.run_store< Result<(u64, Vec<ThreadMessage>), sql.Error>>(fx.db) { mut _s =>
         try {
-            let find: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(id))]
-            let count = s.db.query_params("SELECT COUNT(*) FROM session_events WHERE thread_id = ?", find.view_of())?
-            let total = if count.rows[0].vals[0] is .Int(n) { n.to_u64() } else { 0u64 }
+            let find: Vec<sql.Val> = [.Text(id.clone())]
+            let count = store.db_query("SELECT COUNT(*) FROM session_events WHERE thread_id = ?", find.view_of())?
+            let total = if count.items[0].vals[0] is .Int(n) { n.to_u64() } else { 0u64 }
             let eff_offset = if before_pos > 0u64 {
                 if before_pos > limit { before_pos - limit } else { 0u64 }
             } else {
@@ -1653,13 +1653,13 @@ priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCu
             let eff_limit = if before_pos > 0u64 && before_pos < limit { before_pos } else { limit }
             find.push(.Int(eff_limit.to_i64()))
             find.push(.Int(eff_offset.to_i64()))
-            let page = s.db.query_params("SELECT author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?", find.view_of())?
-            let out: Vec<ThreadMessage> = Vec.with_capacity(page.rows.len())
-            for r in page.rows {
+            let page = store.db_query("SELECT author, text, created_at FROM session_events WHERE thread_id = ? ORDER BY seq ASC LIMIT ? OFFSET ?", find.view_of())?
+            let out: Vec<ThreadMessage> = Vec.with_capacity(page.items.len())
+            for r in page.items {
                 if r.vals[0] is .Text(author) && r.vals[1] is .Text(text) && r.vals[2] is .Int(at) {
-                    let whole = std.text.from_utf8_lossy(text.view_of())
+                    let whole = text.clone()
                     let shown = if whole.len() <= max_msg_bytes { whole } else { "${whole[0u64..whole.floor_char_boundary(max_msg_bytes)]}\n[Truncated: ${whole.len()} bytes in full.]" }
-                    out.push(ThreadMessage { author: std.text.from_utf8_lossy(author.view_of()), text: shown, created_at: at })
+                    out.push(ThreadMessage { author: author.clone(), text: shown, created_at: at })
                 }
             }
             (total, out)
@@ -1671,7 +1671,7 @@ priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCu
     std.json.encode(ThreadPage { thread_id: id, title: t.title.clone(), running: fx.turns.active_turn(t.id) is .Some(_), total: total, offset: offset, messages: messages })
 }
 
-priv fn run_send_to_thread(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, over_mcp: bool) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_send_to_thread(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, over_mcp: bool) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let target = agent.arg_req_str(a, "target_thread_id")?
     let message = agent.arg_req_str(a, "message")?
@@ -1694,14 +1694,14 @@ priv fn run_send_to_thread(fx: FalqRuntime, job: agent.TurnJob, call: agent.Tool
 
 /// Adds a message to the running turn of `target`. That turn keeps its own modes, so one that is freer than the caller
 /// is refused: the message must not do there what its sender may not do here.
-priv fn steer_other_thread(fx: FalqRuntime, job: agent.TurnJob, target: str, message: str) -> ThreadReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn steer_other_thread(fx: FalqRuntime, job: agent.TurnJob, target: str, message: str) -> ThreadReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     if agent.thread_hop_error(job.options, job.thread_id, target) is .Some(why) {
         fail tool_error("send_to_thread", why)
     }
     let .Some(turn_id) = fx.turns.active_turn(target) else {
         fail tool_error("send_to_thread", "thread '${target}' has no running turn to steer; use mode queue")
     }
-    let found = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_durable_turn(turn_id) ?? .None }
+    let found = store.run_store< Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_durable_turn(turn_id) ?? .None }
     let theirs = if found is .Some(row) { decode_options(row.options_json) } else { agent.TurnOptions {} }
     let own = job.options.clone()
     let freer = agent.is_runtime_mode_above(runtime_ceiling(theirs), runtime_ceiling(own))
@@ -1722,7 +1722,7 @@ priv fn steer_other_thread(fx: FalqRuntime, job: agent.TurnJob, target: str, mes
     ThreadReply { turn_id: sent.turn_id.clone(), phase: if sent.steered { "running" } else { "queued" }, thread_id: target.clone() }
 }
 
-priv fn run_thread_interrupt(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_thread_interrupt(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let id = agent.arg_req_str(a, "thread_id")?
     if id == job.thread_id || job.options.chain.contains(id) {
         fail tool_error(a.tool, "thread '${id}' is part of the chain that led to this turn, so interrupting it would end this turn too")
@@ -1764,9 +1764,9 @@ priv struct CapabilitiesReply {
 /// The most models `orchestrator_capabilities` lists.
 priv const CAPABILITY_MODELS: u64 = 100u64
 
-priv fn run_capabilities(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn run_capabilities(fx: FalqRuntime, job: agent.TurnJob) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let models = std.sync.Shared.with_mutex<ModelCatalogCache, Vec<str>>(fx.model_cache) { mut mc => [m.id.clone() for m in mc.catalog.merged()] }
-    let machines = std.sync.Shared.with_mutex<store.Store, Vec<store.MachineRow>>(fx.db) { mut s => s.list_machines() ?? [] }
+    let machines = store.run_store< Vec<store.MachineRow>>(fx.db) { mut s => s.list_machines() ?? [] }
     let cfg = fx.current_config()
     let running = std.sync.Shared.with_mutex<agent.SubagentHubState, u64>(fx.subagents) { mut st => st.pool.active }
     std.json.encode(CapabilitiesReply {
@@ -1784,7 +1784,7 @@ priv fn run_capabilities(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std
 }
 
 /// Runs the orchestrator tool `call` names for the turn `job`. The reply holds no secrets. A call `over_mcp` waits less long.
-pub fn run_orchestrator_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, over_mcp: bool = false) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+pub fn run_orchestrator_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, over_mcp: bool = false) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     check_plan_mode(job, call)?
     let out = match call.name {
         "delegate_task" => run_delegate_task(fx, job, call, over_mcp)?
@@ -1843,12 +1843,12 @@ priv fn orchestrator_access(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool
 }
 
 /// The running turn a token speaks for, with the limits that turn has now or those in the token, whichever are stricter.
-priv fn mcp_caller(fx: FalqRuntime, claims: OrchestratorClaims) -> Option<agent.TurnJob> needs { std.sys.Fs } {
+priv fn mcp_caller(fx: FalqRuntime, claims: OrchestratorClaims) -> Option<agent.TurnJob> needs { store.FalqDb, std.sys.Fs } {
     let .Some(turn_id) = fx.turns.active_turn(claims.caller_thread_id) else { return .None }
     if turn_id != claims.caller_run_id {
         return .None
     }
-    let found = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_durable_turn(turn_id) ?? .None }
+    let found = store.run_store< Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_durable_turn(turn_id) ?? .None }
     let .Some(row) = found else { return .None }
     let o = decode_options(row.options_json)
     o.interaction_mode = agent.inherit_mode(claims.interaction_mode, o.interaction_mode)
@@ -1877,7 +1877,7 @@ priv fn is_mutating_orchestrator_tool(name: str) -> bool {
 
 /// Asks a person about a call over MCP where Falq's own loop would ask about the same one. The client gives up on a call
 /// before a person may have answered. The card then stays, and the same call made again takes the answer.
-priv fn approve_mcp_call(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn approve_mcp_call(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let asks = runtime_ceiling(job.options) == agent.RUNTIME_APPROVAL_REQUIRED || job.options.runtime_mode == AUTO_ACCEPT_EDITS
     if !asks || !is_mutating_orchestrator_tool(call.name) || is_remembered_approval(fx.approvals, fx.db, job.thread_id, call.name) {
         return
@@ -1912,7 +1912,7 @@ priv fn approve_mcp_call(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCa
     }
 }
 
-priv fn ask_about_mcp_call(fx: FalqRuntime, job: agent.TurnJob, call_id: str, call: agent.ToolCall) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn ask_about_mcp_call(fx: FalqRuntime, job: agent.TurnJob, call_id: str, call: agent.ToolCall) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let args = redact_json(fx, call.args_json)
     let rk = agent.approval_request_kind(call.name, args)
     let payload = approval_payload_json(ApprovalPayload { call_id: call_id.clone(), tool: call.name.clone(), args_json: args.clone(), request_kind: rk.clone() })
@@ -1935,7 +1935,7 @@ priv fn ask_about_mcp_call(fx: FalqRuntime, job: agent.TurnJob, call_id: str, ca
 }
 
 /// [[run_orchestrator_tool]] and Falq UI/extension tools for external harnesses, behind `POST /mcp/orchestrator`.
-pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): OrchestratorDispatch needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+pub layer OrchestratorDispatchLive(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): OrchestratorDispatch needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn list_tools(claims: OrchestratorClaims) -> Vec<OrchestratorToolDef> {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)

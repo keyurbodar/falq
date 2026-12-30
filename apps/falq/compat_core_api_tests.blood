@@ -4,7 +4,7 @@ namespace falq
 priv layer Wave1TestApp(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.McpTools } {
+): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.McpTools } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let policy = http.RoutePolicy { body_plan: .Buffer }
         add_wave1_routes(mut b, policy)?
@@ -40,17 +40,25 @@ priv layer Wave1MockMcpTools: agent.McpTools {
 }
 
 test "wave1: top-level guest-shares GET list and DELETE revoke across threads" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave1-guest")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w1-guest")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
 
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+        store.run_store< Result<(), sql.Error>>(shared) { mut s =>
             try {
                 s.create_guest_share(store.GuestShareRow {
                     token_hash: "h-1",
@@ -108,14 +116,24 @@ test "wave1: top-level guest-shares GET list and DELETE revoke across threads" {
             assert after.shares.len() == 1u64 && after.shares[0u64].share_id == "share-old"
         }
     }
+        }
+    }
 }
 
 test "wave1: POST /api/v1/mcp/tools/call dispatches external MCP server and built-in orchestrator tools" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave1-mcp")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w1-mcp")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -154,65 +172,88 @@ test "wave1: POST /api/v1/mcp/tools/call dispatches external MCP server and buil
             assert bad_res.status == 400u16
         }
     }
+        }
+    }
 }
 
 test "wave1: POST /api/observability/v1/traces ingests OTLP and simple spans into telemetry.db only" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools } {
-        let td = std.r#test.TempDir.with_prefix("falq-wave1-otlp")?
-        defer { td.close() ?? () }
-        let data_dir = "${td.path()}/data"
-        std.sys.Fs.make_dir_all(data_dir)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w1-otlp")?)
-        defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
-        defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+                let td = std.r#test.TempDir.with_prefix("falq-wave1-otlp")?
+                defer { td.close() ?? () }
+                let data_dir = "${td.path()}/data"
+                std.sys.Fs.make_dir_all(data_dir)?
+                let shared = store.Store.open_memory()?
+                let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w1-otlp")?)
+                defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+                let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+                defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
 
-        let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env())?
-        defer { FalqRuntime.close(move fx) }
-        std.sync.Shared.with_mutex<ExtHostState, ()>(fx.ext_host) { mut st => st.data_dir = data_dir.clone() }
-        let cell = fx.to_cell()
-        defer { FalqRuntime.close_cell(move cell) }
-        let ext_host = fx.ext_host.share()
-        defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
+                let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), agent.sanitized_child_env())?
+                std.sync.Shared.with_mutex<ExtHostState, ()>(fx.ext_host) { mut st => st.data_dir = data_dir.clone() }
+                {
+                    defer { FalqRuntime.close(move fx) }
+                    let cell = fx.to_cell()
+                    defer { FalqRuntime.close_cell(move cell) }
+                    let ext_host = fx.ext_host.share()
+                    defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
 
-        provide { Wave1TestApp(cell, ext_host), http.Exchange.FromApp } {
-            let srv = http.TestServer.new()?
+                    provide { Wave1TestApp(cell, ext_host), http.Exchange.FromApp } {
+                        let srv = http.TestServer.new()?
 
-            // OTLP JSON payload
-            let otlp_body = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"name\":\"web.render\",\"startTimeUnixNano\":\"1700000000000000000\",\"endTimeUnixNano\":\"1700000000042000000\",\"status\":{\"code\":1}}]}]}]}"
-            let r1 = srv.call(http.TestReq.post("/api/observability/v1/traces").body_text(otlp_body))
-            assert r1.status == 200u16
-            let rep1 = std.json.decode<Wave1OtlpTracesReply>(r1.body_text()?)?
-            assert rep1.ok && rep1.accepted == 1u64
+                        // OTLP JSON payload
+                        let otlp_body = "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"name\":\"web.render\",\"startTimeUnixNano\":\"1700000000000000000\",\"endTimeUnixNano\":\"1700000000042000000\",\"status\":{\"code\":1}}]}]}]}"
+                        let r1 = srv.call(http.TestReq.post("/api/observability/v1/traces").body_text(otlp_body))
+                        assert r1.status == 200u16
+                        let rep1 = std.json.decode<Wave1OtlpTracesReply>(r1.body_text()?)?
+                        assert rep1.ok && rep1.accepted == 1u64
 
-            // Simple spans payload
-            let simple_body = "{\"spans\":[{\"route\":\"web.click\",\"duration_ms\":17,\"status\":200}]}"
-            let r2 = srv.call(http.TestReq.post("/api/observability/v1/traces").body_text(simple_body))
-            assert r2.status == 200u16
-            let rep2 = std.json.decode<Wave1OtlpTracesReply>(r2.body_text()?)?
-            assert rep2.ok && rep2.accepted == 1u64
+                        // Simple spans payload
+                        let simple_body = "{\"spans\":[{\"route\":\"web.click\",\"duration_ms\":17,\"status\":200}]}"
+                        let r2 = srv.call(http.TestReq.post("/api/observability/v1/traces").body_text(simple_body))
+                        assert r2.status == 200u16
+                        let rep2 = std.json.decode<Wave1OtlpTracesReply>(r2.body_text()?)?
+                        assert rep2.ok && rep2.accepted == 1u64
 
-            // Malformed body gracefully returns 200 accepted=0
-            let r3 = srv.call(http.TestReq.post("/api/observability/v1/traces").body_text("{{{not-json"))
-            assert r3.status == 200u16
-            let rep3 = std.json.decode<Wave1OtlpTracesReply>(r3.body_text()?)?
-            assert rep3.ok && rep3.accepted == 0u64
+                        // Malformed body gracefully returns 200 accepted=0
+                        let r3 = srv.call(http.TestReq.post("/api/observability/v1/traces").body_text("{{{not-json"))
+                        assert r3.status == 200u16
+                        let rep3 = std.json.decode<Wave1OtlpTracesReply>(r3.body_text()?)?
+                        assert rep3.ok && rep3.accepted == 0u64
+                    }
+                }
 
-            // Verify telemetry.db recorded the latency samples
-            let ts = store.TelemetryStore.open("${data_dir}/telemetry.db")?
-            defer store.TelemetryStore.close(move ts)
-            let s1 = ts.latency_summary("web.render")?
-            assert s1.count == 1i64 && s1.max_ms == 42i64
-            let s2 = ts.latency_summary("web.click")?
-            assert s2.count == 1i64 && s2.max_ms == 17i64
+                // After runtime closes, reopen pkg/kv telemetry store from disk to prove persistence!
+                let ts = store.TelemetryStore.open("${data_dir}/telemetry.db")?
+                defer store.TelemetryStore.close(move ts)
+                let s1 = ts.latency_summary("web.render")?
+                assert s1.count == 1i64 && s1.max_ms == 42i64
+                let s2 = ts.latency_summary("web.click")?
+                assert s2.count == 1i64 && s2.max_ms == 17i64
+            }
         }
     }
 }
 
 test "wave1: GET /api/v1/worktrees and GET /api/v1/theme return structured active state" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave1-wt-theme")?
         defer { td.close() ?? () }
         let repo = "${td.path()}/repo"
@@ -226,9 +267,8 @@ test "wave1: GET /api/v1/worktrees and GET /api/v1/theme return structured activ
             timeout_ns: 5_000_000_000u64,
         })?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+        let shared = store.Store.open_memory()?
+        store.run_store< Result<(), sql.Error>>(shared) { mut s =>
             try s.upsert_project(store.ProjectRow {
                 id: "proj-1",
                 name: "Demo Repo",
@@ -266,16 +306,26 @@ test "wave1: GET /api/v1/worktrees and GET /api/v1/theme return structured activ
             assert th.ok && th.active == "default" && th.themes.len() >= 2u64
         }
     }
+        }
+    }
 }
 
 test "wave1: workflows about and definitions CRUD with strict filename sanitization" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave1-wfdefs")?
         defer { td.close() ?? () }
         let data_dir = "${td.path()}/data"
         std.sys.Fs.make_dir_all(data_dir)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w1-wf")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -338,6 +388,8 @@ test "wave1: workflows about and definitions CRUD with strict filename sanitizat
             // Missing after delete -> 404
             let miss_res = srv.call(http.TestReq.get("/api/v1/workflows/definitions/nightly.toml"))
             assert miss_res.status == 404u16
+        }
+    }
         }
     }
 }

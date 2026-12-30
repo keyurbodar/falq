@@ -98,7 +98,16 @@ test "routine_engine: fixed_time schedule with weekdays and timezone offset" {
 }
 
 test "routine_engine: once schedule fires at most once and disables atomically" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let s = store.Store.open_memory()?
         defer { s.close() }
         let run_at = 2_000_000i64
@@ -134,10 +143,21 @@ test "routine_engine: once schedule fires at most once and disables atomically" 
         assert ext_after is .Some(e) && !is_ext_routine_due(e, "", 0i64, 0u64, 2_001_000i64)
         assert ext_after is .Some(e2) && compute_next_routine_run_ms(e2, "", 0i64, 2_001_000i64) == 0i64
     }
+        }
+    }
 }
 
 test "routine_engine: circuit breaker opens at max_failures and resets on success" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let s = store.Store.open_memory()?
         defer { s.close() }
         s.set_routine_schedule_ext(store.RoutineScheduleExtRow {
@@ -155,6 +175,8 @@ test "routine_engine: circuit breaker opens at max_failures and resets on succes
         let (o4, f4) = check_and_update_routine_breaker(mut s, "r-cb", true, 400i64)?
         assert !o4 && f4 == 0i64
     }
+        }
+    }
 }
 
 test "routine_engine: session_mode fresh vs reuse target thread resolution" {
@@ -166,7 +188,16 @@ test "routine_engine: session_mode fresh vs reuse target thread resolution" {
 }
 
 test "routine_engine: guard command execution and stateful notify with routine_alert" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
 
@@ -179,7 +210,7 @@ test "routine_engine: guard command execution and stateful notify with routine_a
         assert !p2 && c2 == 2i64
 
         // Stateful notify: on_change notifies only when state changes and emits routine_alert.
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        store.run_store< ()>(fx.db) { mut s =>
             let _ = (try s.set_routine_state_config(store.RoutineStateConfig {
                 routine_id: "r-state",
                 notify_policy: "on_change",
@@ -201,6 +232,8 @@ test "routine_engine: guard command execution and stateful notify with routine_a
             }
         }
         assert saw_alert
+    }
+        }
     }
 }
 
@@ -253,14 +286,23 @@ test "routine_engine: webhook json-path resolution, template rendering, and all 
 }
 
 test "routine_engine: webhook gate replay dedup, coalesce window expiry, filters, and max delivery age" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let rules: Vec<WebhookFilterRule> = [
             WebhookFilterRule { path: "headers.x-github-event", op: "equals", value: "push" },
             WebhookFilterRule { path: "body.ref", op: "startsWith", value: "refs/heads/" },
         ]
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        store.run_store< ()>(fx.db) { mut s =>
             let _ = (try s.set_routine_schedule_ext(store.RoutineScheduleExtRow {
                 routine_id: "wh-gate",
                 webhook_filters_json: std.json.encode(rules),
@@ -328,10 +370,21 @@ test "routine_engine: webhook gate replay dedup, coalesce window expiry, filters
         let v_after = evaluate_webhook_gate(fx, "wh-gate", after_req, now_ms + 61_000i64)
         assert v_after.allowed && v_after.http_status == 200u16 && v_after.reason == "ok"
     }
+        }
+    }
 }
 
 test "routine_engine: accept_delivery enforces custom base64 HMAC, filters, and template rendering over HTTP" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.from_cell(f.cell)
@@ -360,7 +413,7 @@ test "routine_engine: accept_delivery enforces custom base64 HMAC, filters, and 
             let rules: Vec<WebhookFilterRule> = [
                 WebhookFilterRule { path: "body.service", op: "equals", value: "api" },
             ]
-            std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            store.run_store< ()>(fx.db) { mut s =>
                 let _ = (try s.set_routine_schedule_ext(store.RoutineScheduleExtRow {
                     routine_id: "wh-b64",
                     webhook_filters_json: std.json.encode(rules),
@@ -409,6 +462,8 @@ test "routine_engine: accept_delivery enforces custom base64 HMAC, filters, and 
             assert r_dup.status == 202u16
             let v_dup = r_dup.json<WebhookGateVerdict>()?
             assert !v_dup.allowed && v_dup.reason == "duplicate_replay"
+        }
+    }
         }
     }
 }

@@ -121,8 +121,8 @@ priv fn is_share_expired(row: store.GuestShareRow) -> bool needs { std.sys.Clock
 }
 
 /// The share `share_id` of the thread, unless it is revoked or has expired.
-priv fn active_share(fx: FalqRuntime, thread_id: str, share_id: str) -> Option<store.GuestShareRow> needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
-    let shares = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.GuestShareRow>, bsqlite.Error>>(fx.db) { mut s =>
+priv fn active_share(fx: FalqRuntime, thread_id: str, share_id: str) -> Option<store.GuestShareRow> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+    let shares = store.run_store< Result<Vec<store.GuestShareRow>, sql.Error>>(fx.db) { mut s =>
         try s.list_guest_shares(thread_id)
     }
     match shares {
@@ -137,9 +137,9 @@ priv fn active_share(fx: FalqRuntime, thread_id: str, share_id: str) -> Option<s
 }
 
 /// Stores the comment `row` and tells the followers of its thread, unless its share has taken as many as it may.
-priv fn save_guest_message(fx: FalqRuntime, row: store.GuestMessageRow) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+priv fn save_guest_message(fx: FalqRuntime, row: store.GuestMessageRow) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     // Counted and stored under one lock, so that comments sent at once cannot pass the limit together.
-    let saved = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+    let saved = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
         try {
             let total: u64 = 0u64
             let pending: u64 = 0u64
@@ -167,13 +167,13 @@ priv fn mint_guest_token() -> str needs { std.sys.Random } fails { http.Answered
     std.enc.hex_str(raw.view_of())
 }
 
-priv fn verify_guest_token(fx: FalqRuntime, token: str) -> store.GuestShareRow needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn verify_guest_token(fx: FalqRuntime, token: str) -> store.GuestShareRow needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
     let clean = token.trim()
     if clean.len() < 16u64 || clean.len() > 256u64 {
         fail answered(404u16, "invalid_share", "guest share not found")
     }
     let hash = store.sha256_hex(std.bytes.of_str(clean).view_of())
-    let found = std.sync.Shared.with_mutex<store.Store, Result<Option<store.GuestShareRow>, bsqlite.Error>>(fx.db) { mut s =>
+    let found = store.run_store< Result<Option<store.GuestShareRow>, sql.Error>>(fx.db) { mut s =>
         try s.get_guest_share_by_token_hash(hash)
     }
     let row = match found {
@@ -190,7 +190,7 @@ priv fn verify_guest_token(fx: FalqRuntime, token: str) -> store.GuestShareRow n
     row
 }
 
-priv fn create_guest_share_for_thread(fx: FalqRuntime, thread_id: str, body: GuestShareCreateRequest) -> GuestShareCreateReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { http.Answered } {
+priv fn create_guest_share_for_thread(fx: FalqRuntime, thread_id: str, body: GuestShareCreateRequest) -> GuestShareCreateReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
     let label = body.label.trim()
     if label.len() > MAX_GUEST_LABEL_BYTES {
@@ -221,7 +221,7 @@ priv fn create_guest_share_for_thread(fx: FalqRuntime, thread_id: str, body: Gue
         expires_at_ms: expires_at,
         revoked: false,
     }
-    let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try s.create_guest_share(row.clone())
     }
     if saved is .Err(e) {
@@ -235,9 +235,9 @@ priv fn create_guest_share_for_thread(fx: FalqRuntime, thread_id: str, body: Gue
     }
 }
 
-priv fn list_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> GuestSharesListReply needs { std.sys.Fs } fails { http.Answered } {
+priv fn list_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> GuestSharesListReply needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
-    let read = std.sync.Shared.with_mutex<store.Store, Result<(Vec<store.GuestShareRow>, Vec<store.GuestMessageRow>), bsqlite.Error>>(fx.db) { mut s =>
+    let read = store.run_store< Result<(Vec<store.GuestShareRow>, Vec<store.GuestMessageRow>), sql.Error>>(fx.db) { mut s =>
         try {
             .Ok((s.list_guest_shares(thread_id)?, s.list_guest_messages(thread_id)?))
         } catch {
@@ -253,9 +253,9 @@ priv fn list_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> GuestSh
     }
 }
 
-priv fn revoke_guest_share_for_thread(fx: FalqRuntime, thread_id: str, share_id: str) -> OkReply needs { std.sys.Fs } fails { http.Answered } {
+priv fn revoke_guest_share_for_thread(fx: FalqRuntime, thread_id: str, share_id: str) -> OkReply needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
-    let shares = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.GuestShareRow>, bsqlite.Error>>(fx.db) { mut s =>
+    let shares = store.run_store< Result<Vec<store.GuestShareRow>, sql.Error>>(fx.db) { mut s =>
         try s.list_guest_shares(thread_id)
     }
     let owned = match shares {
@@ -265,7 +265,7 @@ priv fn revoke_guest_share_for_thread(fx: FalqRuntime, thread_id: str, share_id:
     if !owned {
         fail answered(404u16, "unknown_share", "no guest share '${share_id}' on thread '${thread_id}'")
     }
-    let revoked = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+    let revoked = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
         try s.revoke_guest_share(share_id)
     }
     match revoked {
@@ -279,9 +279,9 @@ priv fn revoke_guest_share_for_thread(fx: FalqRuntime, thread_id: str, share_id:
 priv fn is_guest_visible(kind: str) -> bool { kind == "user" || kind == "assistant" || kind == "steer" }
 
 /// Public read-only view of a shared thread; scrubs secrets and omits internal paths/metadata.
-priv fn read_guest_thread(fx: FalqRuntime, token: str) -> GuestThreadReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn read_guest_thread(fx: FalqRuntime, token: str) -> GuestThreadReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
     let share = verify_guest_token(fx, token)?
-    let read = std.sync.Shared.with_mutex<store.Store, Result<(Option<store.ThreadRow>, Vec<store.TurnItemRow>, Vec<store.GuestMessageRow>), bsqlite.Error>>(fx.db) { mut s =>
+    let read = store.run_store< Result<(Option<store.ThreadRow>, Vec<store.TurnItemRow>, Vec<store.GuestMessageRow>), sql.Error>>(fx.db) { mut s =>
         try {
             let thr = s.get_thread(share.thread_id)?
             if thr is .Some(_) { backfill_timeline(mut s, share.thread_id)? }
@@ -325,19 +325,19 @@ priv fn read_guest_thread(fx: FalqRuntime, token: str) -> GuestThreadReply needs
 }
 
 /// The page of [[read_guest_thread]]: what was said, without the comments of other guests.
-priv fn read_guest_page(fx: FalqRuntime, token: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn read_guest_page(fx: FalqRuntime, token: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
     let view = read_guest_thread(fx, token)?
     let said = [page_message(it.kind, it.content) for it in view.items]
     thread_text_response(render_guest_html_page(view.title, excerpt_of(said.view_of()), said.view_of()), "text/html")?
 }
 
 /// What was said in a thread, plans included, oldest first. Tool calls, thinking, cards and secrets stay out, as for guests.
-priv fn exported_messages(fx: FalqRuntime, id: str) -> Vec<GuestMessageHtml> needs { std.sys.Fs } fails { http.Answered } {
+priv fn exported_messages(fx: FalqRuntime, id: str) -> Vec<GuestMessageHtml> needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let out: Vec<GuestMessageHtml> = []
     let after = 0i64
     let size = 0u64
     loop {
-        let read = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.TurnItemRow>, bsqlite.Error>>(fx.db) { mut s =>
+        let read = store.run_store< Result<Vec<store.TurnItemRow>, sql.Error>>(fx.db) { mut s =>
             try {
                 if after == 0i64 { backfill_timeline(mut s, id)? }
                 .Ok(s.list_turn_items(id, after, EXPORT_PAGE_ITEMS)?)
@@ -364,7 +364,7 @@ priv fn exported_messages(fx: FalqRuntime, id: str) -> Vec<GuestMessageHtml> nee
 }
 
 /// The transcript of a thread as a file: a page for `html`, the default, or Markdown for `md`.
-priv fn export_thread(fx: FalqRuntime, id: str, format: str) -> http.Response needs { std.sys.Fs } fails { http.Answered } {
+priv fn export_thread(fx: FalqRuntime, id: str, format: str) -> http.Response needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     if format != "html" && format != "md" {
         fail answered(400u16, "invalid_format", "format must be html or md")
     }
@@ -380,7 +380,7 @@ priv fn export_thread(fx: FalqRuntime, id: str, format: str) -> http.Response ne
     (move reply).with_header("Content-Disposition", "attachment; filename=\"thread.${format}\"")
 }
 
-priv fn post_guest_message(fx: FalqRuntime, token: str, body: GuestMessagePostRequest) -> GuestMessagePostReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+priv fn post_guest_message(fx: FalqRuntime, token: str, body: GuestMessagePostRequest) -> GuestMessagePostReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     let share = verify_guest_token(fx, token)?
     if !share.allow_comments {
         fail answered(403u16, "comments_disabled", "comments are disabled on this share")
@@ -406,9 +406,9 @@ priv fn post_guest_message(fx: FalqRuntime, token: str, body: GuestMessagePostRe
     GuestMessagePostReply { ok: true, message: row }
 }
 
-priv fn dismiss_guest_message(fx: FalqRuntime, thread_id: str, msg_id: str) -> OkReply needs { std.sys.Fs } fails { http.Answered } {
+priv fn dismiss_guest_message(fx: FalqRuntime, thread_id: str, msg_id: str) -> OkReply needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
-    let existing = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.GuestMessageRow>, bsqlite.Error>>(fx.db) { mut s =>
+    let existing = store.run_store< Result<Vec<store.GuestMessageRow>, sql.Error>>(fx.db) { mut s =>
         try s.list_guest_messages(thread_id)
     }
     let owned = match existing {
@@ -418,7 +418,7 @@ priv fn dismiss_guest_message(fx: FalqRuntime, thread_id: str, msg_id: str) -> O
     if !owned {
         fail answered(404u16, "unknown_message", "no guest message '${msg_id}' on thread '${thread_id}'")
     }
-    let updated = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+    let updated = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
         try s.update_guest_message_status(msg_id, "dismissed")
     }
     match updated {
@@ -427,9 +427,9 @@ priv fn dismiss_guest_message(fx: FalqRuntime, thread_id: str, msg_id: str) -> O
     }
 }
 
-priv fn close_all_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> OkReply needs { std.sys.Fs } fails { http.Answered } {
+priv fn close_all_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> OkReply needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
-    let res = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let res = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             for r in s.list_guest_shares(thread_id)? {
                 if !r.revoked {
@@ -447,7 +447,7 @@ priv fn close_all_guest_shares_for_thread(fx: FalqRuntime, thread_id: str) -> Ok
     }
 }
 
-priv fn redeem_guest_share_for_thread(fx: FalqRuntime, thread_id: str, body: GuestShareRedeemRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn redeem_guest_share_for_thread(fx: FalqRuntime, thread_id: str, body: GuestShareRedeemRequest) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
     let name = body.guest_name.trim()
     if name.len() > MAX_GUEST_AUTHOR_BYTES {
@@ -459,7 +459,7 @@ priv fn redeem_guest_share_for_thread(fx: FalqRuntime, thread_id: str, body: Gue
     OkReply { ok: true }
 }
 
-priv fn add_guest_message_for_thread(fx: FalqRuntime, thread_id: str, body: GuestShareThreadMessageRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+priv fn add_guest_message_for_thread(fx: FalqRuntime, thread_id: str, body: GuestShareThreadMessageRequest) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
     let content = body.content.trim()
     if content.is_empty() || content.len() > MAX_GUEST_CONTENT_BYTES {
@@ -500,7 +500,7 @@ pub struct RewindThreadReply {
     pub error: str = ""
 }
 
-priv fn rewind_thread_conversation(fx: FalqRuntime, thread_id: str, body: RewindThreadRequest) -> RewindThreadReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+priv fn rewind_thread_conversation(fx: FalqRuntime, thread_id: str, body: RewindThreadRequest) -> RewindThreadReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
     let keep_id = body.keep_through_turn_id.trim()
     if keep_id.is_empty() {
@@ -510,7 +510,7 @@ priv fn rewind_thread_conversation(fx: FalqRuntime, thread_id: str, body: Rewind
     if fx.turns.running_turn(thread_id) is .Some(_) {
         fail answered(409u16, "thread_busy", "thread '${thread_id}' is still running")
     }
-    let rewound = std.sync.Shared.with_mutex<store.Store, Result<(store.RewindOutcome, Option<store.ThreadRow>), bsqlite.Error>>(fx.db) { mut s =>
+    let rewound = store.run_store< Result<(store.RewindOutcome, Option<store.ThreadRow>), sql.Error>>(fx.db) { mut s =>
         try {
             let outcome = s.rewind_thread_after_turn(thread_id, keep_id)?
             let updated_row: Option<store.ThreadRow> = if outcome is .Ok { .. } {
@@ -562,9 +562,9 @@ pub struct StorageReclaimReply {
     pub error: str = ""
 }
 
-priv fn get_storage_stats(fx: FalqRuntime) -> StorageStatsReply needs { std.sys.Fs } fails { http.Answered } {
+priv fn get_storage_stats(fx: FalqRuntime) -> StorageStatsReply needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let cfg = fx.current_config()
-    let read = std.sync.Shared.with_mutex<store.Store, Result<store.DbStorageStats, bsqlite.Error>>(fx.db) { mut s =>
+    let read = store.run_store< Result<store.DbStorageStats, sql.Error>>(fx.db) { mut s =>
         try s.database_storage_stats()
     }
     match read {
@@ -573,10 +573,10 @@ priv fn get_storage_stats(fx: FalqRuntime) -> StorageStatsReply needs { std.sys.
     }
 }
 
-priv fn reclaim_storage(fx: FalqRuntime, body: StorageReclaimRequest) -> StorageReclaimReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn reclaim_storage(fx: FalqRuntime, body: StorageReclaimRequest) -> StorageReclaimReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
     let cfg = fx.current_config()
     let now_ms = wall_ms()
-    let res = std.sync.Shared.with_mutex<store.Store, Result<(Option<store.PruneReport>, store.DbStorageStats), bsqlite.Error>>(fx.db) { mut s =>
+    let res = store.run_store< Result<(Option<store.PruneReport>, store.DbStorageStats), sql.Error>>(fx.db) { mut s =>
         try {
             let rep: Option<store.PruneReport> = if body.prune { .Some(s.prune_with_config(cfg.storage, now_ms)?) } else { .None }
             let stats = s.reclaim_space()?
@@ -593,7 +593,7 @@ priv fn reclaim_storage(fx: FalqRuntime, body: StorageReclaimRequest) -> Storage
 
 /// Runs retention pruning from the routine loop every `[storage] auto_prune_interval_hours`; never when that is 0. The
 /// first look only starts the clock, so a server that boots deletes nothing before its owner can change the policy.
-priv fn maybe_prune_storage(fx: FalqRuntime, last_prune: std.sync.Atomic<u64>, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+priv fn maybe_prune_storage(fx: FalqRuntime, last_prune: std.sync.Atomic<u64>, now_ms: u64) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let cfg = fx.current_config()
     if cfg.storage.auto_prune_interval_hours == 0u64 {
         return
@@ -608,7 +608,7 @@ priv fn maybe_prune_storage(fx: FalqRuntime, last_prune: std.sync.Atomic<u64>, n
         return
     }
     last_prune.store(now_ms, std.sync.Ordering.Relaxed)
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let _ = store.run_store< bool>(fx.db) { mut s =>
         (try s.prune_with_config(cfg.storage, now_ms.to_i64())).is_ok()
     }
     let tel_dir = default_ext_data_dir(fx.home_dir)

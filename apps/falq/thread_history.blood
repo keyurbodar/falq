@@ -167,7 +167,7 @@ priv fn named_blobs(items: [store.TurnItemRow]) -> Vec<str> {
 }
 
 /// `.None` when the thread has no item of the name that was asked for.
-priv fn read_history(mut s: store.Store, id: str, ask: HistoryAsk) -> Option<ThreadHistoryReply> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn read_history(mut s: store.Store, id: str, ask: HistoryAsk) -> Option<ThreadHistoryReply> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let anchor: i64 = 0i64
     let page = if ask.around_item_id.is_empty() {
         s.list_turn_items_by_turns(id, ask.turns, ask.before_seq, ask.defer_older_work)?
@@ -188,29 +188,19 @@ priv fn read_history(mut s: store.Store, id: str, ask: HistoryAsk) -> Option<Thr
     })
 }
 
-/// [[read_history]] as of one moment, without the writer when the database is a file.
-priv fn load_history(fx: FalqRuntime, id: str, ask: HistoryAsk) -> Option<ThreadHistoryReply> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if fx.snapshot_db is .Some(db) {
-        let is_ready = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s => (try is_backfilled(mut s, id)) == .Ok(true) }
-        if !is_ready { std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try backfill_timeline(mut s, id) }? }
-        let read = std.sync.Shared.with_mutex<store.Store, Result<Option<ThreadHistoryReply>, bsqlite.Error>>(db) { mut s =>
-            if (try s.db.exec("BEGIN")) is .Err(e) { return .Err(e) }
-            let found = try read_history(mut s, id, ask)
-            let _ = (try s.db.exec("COMMIT")).is_ok()
-            found
-        }
-        if read is .Ok(found) { return found }
-    }
-    std.sync.Shared.with_mutex<store.Store, Result<Option<ThreadHistoryReply>, bsqlite.Error>>(fx.db) { mut s =>
-        try {
-            backfill_timeline(mut s, id)?
-            .Ok(read_history(mut s, id, ask)?)
-        } catch { e => .Err(e) }
+/// [[read_history]] as of one moment using `store.db_tx_ro` on `sql.sqlite.Open`'s WAL readers.
+priv fn load_history(fx: FalqRuntime, id: str, ask: HistoryAsk) -> Option<ThreadHistoryReply> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let is_ready = store.run_store< bool>(fx.db) { mut s => (try is_backfilled(mut s, id)) == .Ok(true) }
+    if !is_ready { store.run_store< Result<(), sql.Error>>(fx.db) { mut s => try backfill_timeline(mut s, id) }? }
+    store.db_tx_ro { _ =>
+        store.run_store< Result<Option<ThreadHistoryReply>, sql.Error>>(fx.db) { mut s =>
+            try read_history(mut s, id, ask)
+        }?
     }?
 }
 
 /// A page of the history of a thread that exists.
-priv fn thread_history_of(fx: FalqRuntime, id: str, ask: HistoryAsk) -> ThreadHistoryReply needs { std.sys.Fs } fails { http.Answered } {
+priv fn thread_history_of(fx: FalqRuntime, id: str, ask: HistoryAsk) -> ThreadHistoryReply needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let _ = existing_thread(fx, id)?
     let .Some(out) = try { load_history(fx, id, ask)? } catch { e => fail store_failed(e) } else {
         fail answered(404u16, "unknown_item", "thread '${id}' has no item '${ask.around_item_id}'")
@@ -223,18 +213,17 @@ priv fn thread_history_of(fx: FalqRuntime, id: str, ask: HistoryAsk) -> ThreadHi
 // ---- the work of one turn ----
 
 /// Whether the turn wrote its last item: the one that names the phase it ended in. A fork copies that too.
-priv fn is_turn_recorded(mut s: store.Store, thread_id: str, turn_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let key: Vec<bsqlite.OwnedVal> = [db_text(turn_id), db_text(thread_id)]
-    !s.db.query_params("SELECT 1 FROM turn_items WHERE turn_id = ? AND +thread_id = ? AND +kind IN ('assistant', 'error') AND substr(meta_json, 1, 9) = '{\"phase\":' LIMIT 1", key.view_of())?.rows.is_empty()
+priv fn is_turn_recorded(mut s: store.Store, thread_id: str, turn_id: str) -> bool needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let key: Vec<sql.Val> = [db_text(turn_id), db_text(thread_id)]
+    !store.db_query("SELECT 1 FROM turn_items WHERE turn_id = ? AND +thread_id = ? AND +kind IN ('assistant', 'error') AND substr(meta_json, 1, 9) = '{\"phase\":' LIMIT 1", key.view_of())?.items.is_empty()
 }
 
 /// Every tool and thinking row of the turn.
-priv fn read_turn_work(fx: FalqRuntime, thread_id: str, turn_id: str) -> Vec<store.TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if fx.readers is .Some(rp) && (try rp.list_turn_work_items(thread_id, turn_id)) is .Ok(rows) { return rows }
-    std.sync.Shared.with_mutex<store.Store, Result<Vec<store.TurnItemRow>, bsqlite.Error>>(fx.db) { mut s => try s.list_turn_work_items(thread_id, turn_id) }?
+priv fn read_turn_work(fx: FalqRuntime, thread_id: str, turn_id: str) -> Vec<store.TurnItemRow> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.run_store< Result<Vec<store.TurnItemRow>, sql.Error>>(fx.db) { mut s => try s.list_turn_work_items(thread_id, turn_id) }?
 }
 
-priv fn turn_work_of(fx: FalqRuntime, thread_id: str, turn_id: str, after_seq: i64) -> TurnWorkReply needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn turn_work_of(fx: FalqRuntime, thread_id: str, turn_id: str, after_seq: i64) -> TurnWorkReply needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let out = TurnWorkReply { turn_id: turn_id.clone() }
     let bytes: u64 = 0u64
     for i in read_turn_work(fx, thread_id, turn_id)? {
@@ -250,24 +239,24 @@ priv fn turn_work_of(fx: FalqRuntime, thread_id: str, turn_id: str, after_seq: i
     }
     let ids = named_blobs(out.items.view_of())
     if !ids.is_empty() {
-        out.attachments = std.sync.Shared.with_mutex<store.Store, Result<Vec<BlobMetaWire>, bsqlite.Error>>(snapshot_reader(fx)) { mut s => try list_blob_meta(mut s, ids.view_of()) }?
+        out.attachments = store.run_store< Result<Vec<BlobMetaWire>, sql.Error>>(snapshot_reader(fx)) { mut s => try list_blob_meta(mut s, ids.view_of()) }?
     }
     out
 }
 
-/// The store to read from: not the writer, when the database is a file.
-priv fn snapshot_reader(fx: FalqRuntime) -> view std.sync.Shared<std.sync.Mutex<store.Store>> from { fx } {
-    if fx.snapshot_db is .Some(db) { db } else { fx.db }
+/// The store to read from (`sql.sqlite.Open` dispatches reads to WAL readers automatically).
+priv fn snapshot_reader(fx: FalqRuntime) -> view store.Store from { fx } {
+    fx.db
 }
 
 /// The JSON of a [[TurnWorkReply]]. That of a turn that ended never changes and is kept, until [[forget_turn_work]].
-priv fn turn_work_json(fx: FalqRuntime, thread_id: str, turn_id: str, after_seq: i64) -> str needs { std.sys.Fs } fails { http.Answered } {
+priv fn turn_work_json(fx: FalqRuntime, thread_id: str, turn_id: str, after_seq: i64) -> str needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
     let key = "${after_seq}:${thread_id}\n${turn_id}"
     let known = std.sync.Shared.with<KeptReplies<str>, Option<str>>(fx.web.turn_work) { c => c.find(key) }
     if known is .Some(json) { return json }
     // Asked before the rows are read: nothing comes after the last item.
-    let is_over = std.sync.Shared.with_mutex<store.Store, bool>(snapshot_reader(fx)) { mut s => (try is_turn_recorded(mut s, thread_id, turn_id)) == .Ok(true) }
+    let is_over = store.run_store< bool>(snapshot_reader(fx)) { mut s => (try is_turn_recorded(mut s, thread_id, turn_id)) == .Ok(true) }
     let json = std.json.encode(try { turn_work_of(fx, thread_id, turn_id, after_seq)? } catch { e => fail store_failed(e) })
     if is_over { std.sync.Shared.with<KeptReplies<str>, ()>(fx.web.turn_work) { c => c.keep(key, json.clone(), json.len()) } }
     json

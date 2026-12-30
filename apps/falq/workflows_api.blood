@@ -2,18 +2,18 @@
 /// and stateful routine condition evaluator + bounded run history runner (`store.routines_stateful`).
 namespace falq
 
-priv fn wf_sql_text(s: str) -> bsqlite.OwnedVal {
-    .Text(std.bytes.of_str(s))
+priv fn wf_sql_text(s: str) -> sql.Val {
+    .Text(s.clone())
 }
 
-priv fn wf_val_text(v: bsqlite.OwnedVal) -> str {
+priv fn wf_val_text(v: sql.Val) -> str {
     match v {
-        .Text(bs) => std.text.from_utf8_slice(bs.view_of()) ?? ""
+        .Text(bs) => bs.clone()
         _ => ""
     }
 }
 
-priv fn wf_val_int(v: bsqlite.OwnedVal) -> i64 {
+priv fn wf_val_int(v: sql.Val) -> i64 {
     match v {
         .Int(n) => n
         _ => 0i64
@@ -120,12 +120,12 @@ pub struct StatefulRoutineEvalResult {
     pub summary: str = ""
 }
 
-priv fn ensure_workflows_schema(mut s: store.Store) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS workflows (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', current_step INTEGER NOT NULL DEFAULT 0, steps_json TEXT NOT NULL DEFAULT '[]', schedule TEXT NOT NULL DEFAULT '', condition_cmd TEXT NOT NULL DEFAULT '', condition_op TEXT NOT NULL DEFAULT '', condition_value TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0)")?
-    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_workflows_updated ON workflows (updated_at_ms DESC)")?
+priv fn ensure_workflows_schema(mut s: store.Store) -> () needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let _ = store.db_exec("CREATE TABLE IF NOT EXISTS workflows (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', current_step INTEGER NOT NULL DEFAULT 0, steps_json TEXT NOT NULL DEFAULT '[]', schedule TEXT NOT NULL DEFAULT '', condition_cmd TEXT NOT NULL DEFAULT '', condition_op TEXT NOT NULL DEFAULT '', condition_value TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0)")?
+    let _ = store.db_exec("CREATE INDEX IF NOT EXISTS idx_workflows_updated ON workflows (updated_at_ms DESC)")?
 }
 
-priv fn decode_workflow_row(vals: Vec<bsqlite.OwnedVal>) -> WorkflowRecord {
+priv fn decode_workflow_row(vals: Vec<sql.Val>) -> WorkflowRecord {
     let steps_raw = wf_val_text(vals[5])
     let steps: Vec<WorkflowStep> = (try std.json.decode<Vec<WorkflowStep>>(steps_raw)).ok() ?? []
     WorkflowRecord {
@@ -145,10 +145,10 @@ priv fn decode_workflow_row(vals: Vec<bsqlite.OwnedVal>) -> WorkflowRecord {
     }
 }
 
-priv fn save_workflow_row(mut s: store.Store, wf: WorkflowRecord) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn save_workflow_row(mut s: store.Store, wf: WorkflowRecord) -> () needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     ensure_workflows_schema(mut s)?
     let steps_json = std.json.encode(wf.steps)
-    let params: Vec<bsqlite.OwnedVal> = [
+    let params: Vec<sql.Val> = [
         wf_sql_text(wf.id),
         wf_sql_text(wf.title),
         wf_sql_text(wf.description),
@@ -163,32 +163,32 @@ priv fn save_workflow_row(mut s: store.Store, wf: WorkflowRecord) -> () needs { 
         .Int(wf.created_at_ms),
         .Int(wf.updated_at_ms),
     ]
-    let _ = s.db.exec_params(
+    let _ = store.db_exec(
         "INSERT OR REPLACE INTO workflows (id, title, description, status, current_step, steps_json, schedule, condition_cmd, condition_op, condition_value, last_error, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params.view_of(),
     )?
 }
 
-priv fn get_workflow_row(mut s: store.Store, id: str) -> Option<WorkflowRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn get_workflow_row(mut s: store.Store, id: str) -> Option<WorkflowRecord> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     ensure_workflows_schema(mut s)?
-    let params: Vec<bsqlite.OwnedVal> = [wf_sql_text(id)]
-    let rs = s.db.query_params(
+    let params: Vec<sql.Val> = [wf_sql_text(id)]
+    let rs = store.db_query(
         "SELECT id, title, description, status, current_step, steps_json, schedule, condition_cmd, condition_op, condition_value, last_error, created_at_ms, updated_at_ms FROM workflows WHERE id = ?1 LIMIT 1",
         params.view_of(),
     )?
-    if rs.rows.is_empty() {
+    if rs.items.is_empty() {
         return .None
     }
-    .Some(decode_workflow_row(rs.rows[0].vals))
+    .Some(decode_workflow_row(rs.items[0].vals))
 }
 
-priv fn list_workflow_rows(mut s: store.Store) -> Vec<WorkflowRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn list_workflow_rows(mut s: store.Store) -> Vec<WorkflowRecord> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     ensure_workflows_schema(mut s)?
-    let rs = s.db.query(
+    let rs = store.db_query(
         "SELECT id, title, description, status, current_step, steps_json, schedule, condition_cmd, condition_op, condition_value, last_error, created_at_ms, updated_at_ms FROM workflows ORDER BY updated_at_ms DESC, id ASC",
     )?
-    let out: Vec<WorkflowRecord> = Vec.with_capacity(rs.rows.len())
-    for row in rs.rows {
+    let out: Vec<WorkflowRecord> = Vec.with_capacity(rs.items.len())
+    for row in rs.items {
         out.push(decode_workflow_row(row.vals))
     }
     out
@@ -201,15 +201,15 @@ priv fn record_workflow_durable_step(
     step_name: str,
     output_json: str,
     now_ms: i64,
-) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+) -> () needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         wf_sql_text(workflow_id),
         .Int(step_id),
         wf_sql_text(step_name),
         wf_sql_text(output_json),
         .Int(now_ms),
     ]
-    let _ = s.db.exec_params(
+    let _ = store.db_exec(
         "INSERT OR REPLACE INTO durable_steps (workflow_id, step_id, step_name, output_json, error_msg, created_at) VALUES (?1, ?2, ?3, ?4, '', ?5)",
         params.view_of(),
     )?
@@ -262,8 +262,8 @@ priv fn wf_is_durable_step_kind(kind: str) -> bool {
     k == "step" || k == "wait" || k == "agent" || k == "ask" || k == "sleep" || k == "queue" || k == "subworkflow"
 }
 
-priv fn wf_build_run_detail_json(fx: FalqRuntime, run: store.WfRunRow) -> str needs { std.sys.Fs } {
-    let (steps, questions, children) = std.sync.Shared.with_mutex<store.Store, (Vec<store.WfStepRow>, Vec<store.WfDeferredRow>, Vec<store.WfRunRow>)>(fx.db) { mut s =>
+priv fn wf_build_run_detail_json(fx: FalqRuntime, run: store.WfRunRow) -> str needs { store.FalqDb, std.sys.Fs } {
+    let (steps, questions, children) = store.run_store< (Vec<store.WfStepRow>, Vec<store.WfDeferredRow>, Vec<store.WfRunRow>)>(fx.db) { mut s =>
         let st = (try s.wf_list_steps(run.run_id)).ok() ?? []
         let all_q = (try s.wf_list_open_questions(100i64)).ok() ?? []
         let run_q: Vec<store.WfDeferredRow> = []
@@ -428,8 +428,8 @@ priv fn wf_validate_def_entry(
 pub fn handle_workflows_list(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
-) -> http.Response needs { std.sys.Fs } {
-    let loaded: Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, Vec<store.WfDeferredRow>, store.WfRunCounts), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, Vec<store.WfDeferredRow>, store.WfRunCounts), bsqlite.Error>>(fx.db) { mut s =>
+) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let loaded: Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, Vec<store.WfDeferredRow>, store.WfRunCounts), sql.Error> = store.run_store< Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, Vec<store.WfDeferredRow>, store.WfRunCounts), sql.Error>>(fx.db) { mut s =>
         try {
             let legacy = list_workflow_rows(mut s)?
             let runs = s.wf_list_runs(200i64, true)?
@@ -500,7 +500,7 @@ pub fn handle_workflows_list(
     w.key("runs")
     w.begin_array()
     for r in durable_runs {
-        let st = std.sync.Shared.with_mutex<store.Store, Vec<store.WfStepRow>>(fx.db) { mut s =>
+        let st = store.run_store< Vec<store.WfStepRow>>(fx.db) { mut s =>
             (try s.wf_list_steps(r.run_id)).ok() ?? []
         }
         wf_write_run_json(mut w, r, st.view_of())
@@ -534,8 +534,8 @@ pub fn handle_workflows_list(
 }
 
 /// `GET /api/v1/workflows/counts`: returns aggregate workflow status counts across durable `wf_runs` and legacy rows.
-pub fn handle_workflows_counts(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
-    let res: Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, store.WfRunCounts), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, store.WfRunCounts), bsqlite.Error>>(fx.db) { mut s =>
+pub fn handle_workflows_counts(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let res: Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, store.WfRunCounts), sql.Error> = store.run_store< Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>, store.WfRunCounts), sql.Error>>(fx.db) { mut s =>
         try {
             let legacy = list_workflow_rows(mut s)?
             let runs = s.wf_list_runs(200i64, true)?
@@ -580,7 +580,7 @@ pub fn handle_workflows_create(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let raw_str = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "invalid UTF-8 body")
     }
@@ -638,7 +638,7 @@ pub fn handle_workflows_create(
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
     }
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             save_workflow_row(mut s, wf.clone())?
             if !wf.schedule.is_empty() || !wf.condition_cmd.is_empty() {
@@ -661,18 +661,18 @@ pub fn handle_workflows_create(
 
 /// `GET /api/v1/workflows/{id}`: fetches a durable `wf_runs` detail (run + steps + questions + children),
 /// falling back to a legacy workflow record.
-pub fn handle_workflows_get(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs } {
+pub fn handle_workflows_get(fx: FalqRuntime, id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
     }
-    let durable_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+    let durable_opt = store.run_store< Option<store.WfRunRow>>(fx.db) { mut s =>
         (try s.wf_get_run(clean_id)).ok() ?? .None
     }
     if durable_opt is .Some(run) {
         return wf_raw_json_response(200u16, wf_build_run_detail_json(fx, run))
     }
-    let found: Result<Option<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
+    let found: Result<Option<WorkflowRecord>, sql.Error> = store.run_store< Result<Option<WorkflowRecord>, sql.Error>>(fx.db) { mut s =>
         try get_workflow_row(mut s, clean_id)
     }
     match found {
@@ -689,7 +689,7 @@ pub fn handle_workflows_start(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     id: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
@@ -706,7 +706,7 @@ pub fn handle_workflows_start(
         }
     }
     let now_ms = wall_ms()
-    let updated: Result<Option<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
+    let updated: Result<Option<WorkflowRecord>, sql.Error> = store.run_store< Result<Option<WorkflowRecord>, sql.Error>>(fx.db) { mut s =>
         try {
             let .Some(wf) = get_workflow_row(mut s, clean_id)? else { return .Ok(.None) }
             let next_steps = wf.steps.clone()
@@ -748,12 +748,12 @@ pub fn handle_workflows_start(
 pub fn handle_workflows_resume(
     fx: FalqRuntime,
     id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
     }
-    let durable_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+    let durable_opt = store.run_store< Option<store.WfRunRow>>(fx.db) { mut s =>
         (try s.wf_get_run(clean_id)).ok() ?? .None
     }
     if durable_opt.is_some() {
@@ -763,7 +763,7 @@ pub fn handle_workflows_resume(
         }
     }
     let now_ms = wall_ms()
-    let updated: Result<Option<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
+    let updated: Result<Option<WorkflowRecord>, sql.Error> = store.run_store< Result<Option<WorkflowRecord>, sql.Error>>(fx.db) { mut s =>
         try {
             let .Some(wf) = get_workflow_row(mut s, clean_id)? else { return .Ok(.None) }
             let next_steps = wf.steps.clone()
@@ -807,12 +807,12 @@ pub fn handle_workflows_answer(
     fx: FalqRuntime,
     id: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
     }
-    let durable_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+    let durable_opt = store.run_store< Option<store.WfRunRow>>(fx.db) { mut s =>
         (try s.wf_get_run(clean_id)).ok() ?? .None
     }
     if durable_opt.is_some() {
@@ -834,7 +834,7 @@ pub fn handle_workflows_answer(
         }
         if def_name.is_empty() {
             // Default to the first open question on this run.
-            def_name = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+            def_name = store.run_store< str>(fx.db) { mut s =>
                 let qs = (try s.wf_list_open_questions(100i64)).ok() ?? []
                 let picked = ""
                 for q in qs {
@@ -887,7 +887,7 @@ pub fn handle_workflows_answer(
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
     let now_ms = wall_ms()
-    let updated: Result<Option<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
+    let updated: Result<Option<WorkflowRecord>, sql.Error> = store.run_store< Result<Option<WorkflowRecord>, sql.Error>>(fx.db) { mut s =>
         try {
             let .Some(wf) = get_workflow_row(mut s, clean_id)? else { return .Ok(.None) }
             let next_steps = wf.steps.clone()
@@ -950,7 +950,7 @@ pub fn handle_workflows_signal_token(
     fx: FalqRuntime,
     token: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let clean_token = token.trim()
     if clean_token.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "signal token is required")
@@ -988,12 +988,12 @@ pub fn handle_workflows_cancel(
     fx: FalqRuntime,
     id: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
     }
-    let durable_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+    let durable_opt = store.run_store< Option<store.WfRunRow>>(fx.db) { mut s =>
         (try s.wf_get_run(clean_id)).ok() ?? .None
     }
     if durable_opt.is_some() {
@@ -1013,7 +1013,7 @@ pub fn handle_workflows_cancel(
         }
     }
     let now_ms = wall_ms()
-    let updated: Result<Option<WorkflowRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<WorkflowRecord>, bsqlite.Error>>(fx.db) { mut s =>
+    let updated: Result<Option<WorkflowRecord>, sql.Error> = store.run_store< Result<Option<WorkflowRecord>, sql.Error>>(fx.db) { mut s =>
         try {
             let .Some(wf) = get_workflow_row(mut s, clean_id)? else { return .Ok(.None) }
             let next_steps = wf.steps.clone()
@@ -1050,25 +1050,25 @@ pub fn handle_workflows_cancel(
 }
 
 /// `DELETE /api/v1/workflows/{id}`: deletes a durable `wf_runs` record (and its steps/deferreds/clocks/compensations) or legacy workflow.
-pub fn handle_workflows_delete(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs } {
+pub fn handle_workflows_delete(fx: FalqRuntime, id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "workflow id is required")
     }
-    let deleted: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+    let deleted: Result<bool, sql.Error> = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
         try {
             ensure_workflows_schema(mut s)?
             s.ensure_workflow_engine_schema()?
-            let params: Vec<bsqlite.OwnedVal> = [wf_sql_text(clean_id)]
-            let n_wf = s.db.exec_params("DELETE FROM workflows WHERE id = ?1", params.view_of())?
-            let _ = s.db.exec_params("DELETE FROM durable_steps WHERE workflow_id = ?1", params.view_of())?
-            let n_run = s.db.exec_params("DELETE FROM wf_runs WHERE run_id = ?1", params.view_of())?
+            let params: Vec<sql.Val> = [wf_sql_text(clean_id)]
+            let n_wf = store.db_exec("DELETE FROM workflows WHERE id = ?1", params.view_of())?
+            let _ = store.db_exec("DELETE FROM durable_steps WHERE workflow_id = ?1", params.view_of())?
+            let n_run = store.db_exec("DELETE FROM wf_runs WHERE run_id = ?1", params.view_of())?
             if n_run > 0i64 {
-                let _ = s.db.exec_params("DELETE FROM wf_steps WHERE run_id = ?1", params.view_of())?
-                let _ = s.db.exec_params("DELETE FROM wf_deferreds WHERE run_id = ?1", params.view_of())?
-                let _ = s.db.exec_params("DELETE FROM wf_clocks WHERE run_id = ?1", params.view_of())?
-                let _ = s.db.exec_params("DELETE FROM wf_compensations WHERE run_id = ?1", params.view_of())?
-                let _ = s.db.exec_params("DELETE FROM wf_pool_waiters WHERE run_id = ?1", params.view_of())?
+                let _ = store.db_exec("DELETE FROM wf_steps WHERE run_id = ?1", params.view_of())?
+                let _ = store.db_exec("DELETE FROM wf_deferreds WHERE run_id = ?1", params.view_of())?
+                let _ = store.db_exec("DELETE FROM wf_clocks WHERE run_id = ?1", params.view_of())?
+                let _ = store.db_exec("DELETE FROM wf_compensations WHERE run_id = ?1", params.view_of())?
+                let _ = store.db_exec("DELETE FROM wf_pool_waiters WHERE run_id = ?1", params.view_of())?
             }
             n_wf > 0i64 || n_run > 0i64
         }
@@ -1134,7 +1134,7 @@ priv fn evaluate_stateful_routine_and_record(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     input: StatefulRoutineEvalInput,
-) -> Result<StatefulRoutineEvalResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, http.Call } {
+) -> Result<StatefulRoutineEvalResult, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, http.Call } {
     let rid = input.routine_id.trim()
     if rid.is_empty() {
         return .Err("routine_id must not be empty")
@@ -1189,7 +1189,7 @@ priv fn evaluate_stateful_routine_and_record(
         "routine ${rid}: ${status}"
     }
 
-    let recorded: Result<(i64, bool), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(i64, bool), bsqlite.Error>>(fx.db) { mut s =>
+    let recorded: Result<(i64, bool), sql.Error> = store.run_store< Result<(i64, bool), sql.Error>>(fx.db) { mut s =>
         try {
             let existing = s.get_routine_state_config(rid)?
             let eff_policy = match existing {
@@ -1432,8 +1432,8 @@ priv fn scan_workflow_defs_dir(dir: str, mut out: Vec<WorkflowDefinitionEntry>, 
 pub fn handle_workflows_about(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
-) -> http.Response needs { std.sys.Fs } {
-    let res: Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>), bsqlite.Error>>(fx.db) { mut s =>
+) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let res: Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>), sql.Error> = store.run_store< Result<(Vec<WorkflowRecord>, Vec<store.WfRunRow>), sql.Error>>(fx.db) { mut s =>
         try {
             let legacy = list_workflow_rows(mut s)?
             let runs = s.wf_list_runs(200i64, true)?
@@ -1657,7 +1657,7 @@ priv fn wf_entity_filter_matches_run(f: WfEntityFilter, r: store.WfRunRow) -> bo
 pub fn handle_workflows_about_post(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let filters: Vec<WfEntityFilter> = []
     if !req.body_bytes().is_empty() {
         if (try std.text.from_utf8_slice(req.body_bytes())) is .Ok(raw_str) {
@@ -1685,7 +1685,7 @@ pub fn handle_workflows_about_post(
         }
     }
     let has_filter = !filters.is_empty()
-    let (runs, questions) = std.sync.Shared.with_mutex<store.Store, (Vec<store.WfRunRow>, Vec<store.WfDeferredRow>)>(fx.db) { mut s =>
+    let (runs, questions) = store.run_store< (Vec<store.WfRunRow>, Vec<store.WfDeferredRow>)>(fx.db) { mut s =>
         let all_runs = (try s.wf_list_runs(200i64, true)).ok() ?? []
         let all_qs = (try s.wf_list_open_questions(100i64)).ok() ?? []
         (all_runs, all_qs)
@@ -1715,7 +1715,7 @@ pub fn handle_workflows_about_post(
     w.key("runs")
     w.begin_array()
     for r in matched_runs {
-        let st = std.sync.Shared.with_mutex<store.Store, Vec<store.WfStepRow>>(fx.db) { mut s =>
+        let st = store.run_store< Vec<store.WfStepRow>>(fx.db) { mut s =>
             (try s.wf_list_steps(r.run_id)).ok() ?? []
         }
         wf_write_run_json(mut w, r, st.view_of())

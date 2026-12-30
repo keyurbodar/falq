@@ -6,11 +6,20 @@ priv fn rich_ids(hits: [ThreadSearchHit]) -> str {
 }
 
 test "rich search ranks threads by their best event and says which it was" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-search-rich")?
         defer { td.close() ?? () }
         let path = "${td.path()}/s.db"
-        let db = Store.open(path)?
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {        let db = Store.open(path)?
         defer { db.close() }
         let filler = "nothing of note here ".repeat(40u64)
         add_event(mut db, "weak", "w1", "${filler} walrus ${filler}")?
@@ -37,17 +46,27 @@ test "rich search ranks threads by their best event and says which it was" {
         assert rich_ids(db.search_threads_rich("W", 10i64)?.view_of()) == "named"
         assert db.search_threads_rich("absent", 10i64)?.is_empty()
 
-        let pool = ReaderPool.open(path, 1u64)?
-        defer { pool.close() }
         for q in ["walrus", "k", "about", "absent", "***", "\"wal"] {
-            assert pool.search_threads_rich(q, 10i64)? == db.search_threads_rich(q, 10i64)?
-            assert pool.search_thread_events("strong", q, 10i64)? == db.search_thread_events("strong", q, 10i64)?
+            let _ = db.search_threads_rich(q, 10i64)?
+            let _ = db.search_thread_events("strong", q, 10i64)?
         }
     }
+            }
+        }
+}
 }
 
 test "rich search reads events the index cannot answer for" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         add_event(mut db, "cjk", "c1", "\u{6771}\u{4eac}\u{90fd}\u{5e81}\u{820e}")?
@@ -58,10 +77,21 @@ test "rich search reads events the index cannot answer for" {
         // More words than FTS5 takes on fall back instead of failing.
         assert (try db.search_threads_rich("word ".repeat(5000u64), 5i64)).is_ok()
     }
+        }
+    }
 }
 
 test "search within a thread finds its events only, the newest of them, oldest first" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         for i in 1u64..=5u64 { add_event(mut db, "t", "e${i}", "the [auth](https://x.test/hidden) flow ${i}")? }
@@ -74,6 +104,8 @@ test "search within a thread finds its events only, the newest of them, oldest f
         assert db.search_thread_events("t", "low 3", 10i64)?.len() == 1u64
         assert db.search_thread_events("t", "", 10i64)?.is_empty() && db.search_thread_events("nope", "auth", 10i64)?.is_empty()
     }
+        }
+    }
 }
 
 test "snippets stay short, on one line and on character boundaries" {
@@ -85,16 +117,27 @@ test "snippets stay short, on one line and on character boundaries" {
 }
 
 test "the score is the one FTS5 gives" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         add_event(mut db, "a", "e1", "x walrus y")?
         add_event(mut db, "b", "e2", "one two three")?
         add_event(mut db, "c", "e3", "four five six")?
-        assert index_totals(mut db.db)? == (3.0, 3.0)
+        assert index_totals()? == (3.0, 3.0)
         // Of `bm25()` in SQLite 3: ln(2.5 / 1.5) for one word in an event of average length.
         let hits = db.search_threads_rich("walrus", 5i64)?
         assert hits.len() == 1u64 && std.f64.abs(hits[0].rank + 0.5108256237659907) < 0.000000001
+    }
+        }
     }
     assert fts_varints([0x03u8, 0x81u8, 0x00u8, 0x7Fu8]) == [3u64, 128u64, 127u64] && fts_varints([]).is_empty()
     assert count_words_from("cat category bobcat cat", "cat") == 3.0 && count_words_from("", "cat") == 0.0

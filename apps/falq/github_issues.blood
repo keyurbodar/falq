@@ -64,7 +64,7 @@ pub fn dispatch_github_ext_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     if (route_id >= 9820u32 && route_id <= 9834u32) || (route_id >= 9870u32 && route_id <= 9873u32) {
         if !check_builtin_module_enabled(fx, "github") {
             return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'github' is disabled"))
@@ -219,7 +219,7 @@ priv fn parse_repo_spec(raw: str) -> (str, str, str) {
 priv fn resolve_gh_repo(
     fx: FalqRuntime,
     input: GhRepoInput,
-) -> GhRepoTarget needs { std.sys.Fs } fails { GhError } {
+) -> GhRepoTarget needs { store.FalqDb, std.sys.Fs } fails { GhError } {
     let cwd = input.cwd.trim().clone()
     let owner = input.owner.trim().clone()
     let name = input.repo.trim().clone()
@@ -270,7 +270,7 @@ priv fn resolve_gh_repo(
     if !is_repository_name(repository) {
         fail GhError { reason: "invalid", detail: "'${repository}' is not a valid GitHub repository" }
     }
-    let projects = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+    let projects = store.run_store< Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
     if !is_trusted_pr_host(fx, host, projects.view_of()) {
         fail GhError { reason: "invalid", detail: "'${host}' is not a trusted GitHub host" }
     }
@@ -283,7 +283,7 @@ priv fn resolve_gh_repo(
     }
 }
 
-priv fn resolve_repo_from_query(fx: FalqRuntime, req: http.Request) -> GhRepoTarget needs { std.sys.Fs } fails { GhError } {
+priv fn resolve_repo_from_query(fx: FalqRuntime, req: http.Request) -> GhRepoTarget needs { store.FalqDb, std.sys.Fs } fails { GhError } {
     resolve_gh_repo(fx, GhRepoInput {
         cwd: query_value(req, "cwd"),
         owner: query_value(req, "owner"),
@@ -294,7 +294,7 @@ priv fn resolve_repo_from_query(fx: FalqRuntime, req: http.Request) -> GhRepoTar
     })?
 }
 
-priv fn resolve_repo_from_body(fx: FalqRuntime, body: std.json.Value) -> GhRepoTarget needs { std.sys.Fs } fails { GhError } {
+priv fn resolve_repo_from_body(fx: FalqRuntime, body: std.json.Value) -> GhRepoTarget needs { store.FalqDb, std.sys.Fs } fails { GhError } {
     resolve_gh_repo(fx, GhRepoInput {
         cwd: sent_str(body, "cwd"),
         owner: sent_str(body, "owner"),
@@ -392,7 +392,7 @@ priv fn parse_issues_list_json(repo: str, raw: std.json.Value, is_search: bool) 
 
 // ---- 1. GitHub Issues handlers ----
 
-priv fn handle_gh_issues_candidates(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_candidates(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let state_raw = query_value(req, "state").trim().lower()
     let state = if state_raw.is_empty() { "open" } else { state_raw }
@@ -427,7 +427,7 @@ priv fn handle_gh_issues_candidates(fx: FalqRuntime, req: http.Request) -> str n
     o.end()
 }
 
-priv fn handle_gh_issues_summaries(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_summaries(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let body = sent_body(req.body_bytes())?
     let t = resolve_repo_from_body(fx, body)?
     let numbers: Vec<i64> = []
@@ -462,7 +462,7 @@ priv fn handle_gh_issues_summaries(fx: FalqRuntime, req: http.Request) -> str ne
     o.end()
 }
 
-priv fn handle_gh_issues_comments_get(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_comments_get(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let number = need_route_number(req)?
     let limit_raw = query_value(req, "limit").trim().clone()
@@ -493,7 +493,7 @@ priv fn handle_gh_issues_comments_get(fx: FalqRuntime, req: http.Request) -> str
     o.end()
 }
 
-priv fn handle_gh_issues_list(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_list(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let state_raw = query_value(req, "state").trim().lower()
     let state = if state_raw.is_empty() { "open" } else { state_raw }
@@ -520,7 +520,7 @@ priv fn handle_gh_issues_list(fx: FalqRuntime, req: http.Request) -> str needs {
     parse_issues_list_json(t.repository, reply, true)
 }
 
-priv fn handle_gh_issues_get(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_get(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let number = need_route_number(req)?
     let issue = github_rest_get_cached_json(fx, t.host, "repos/${t.repository}/issues/${number}")?
@@ -531,7 +531,7 @@ priv fn handle_gh_issues_get(fx: FalqRuntime, req: http.Request) -> str needs { 
     o.end()
 }
 
-priv fn handle_gh_issues_create(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_create(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let body = sent_body(req.body_bytes())?
     let t = resolve_repo_from_body(fx, body)?
     let title = need_text(body, "title")?
@@ -556,7 +556,7 @@ priv fn handle_gh_issues_create(fx: FalqRuntime, req: http.Request) -> str needs
     o.end()
 }
 
-priv fn handle_gh_issues_update(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_update(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let body = sent_body(req.body_bytes())?
     let t = resolve_repo_from_body(fx, body)?
     let number = need_route_number(req)?
@@ -596,7 +596,7 @@ priv fn handle_gh_issues_update(fx: FalqRuntime, req: http.Request) -> str needs
     o.end()
 }
 
-priv fn handle_gh_issues_comment(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_comment(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let body = sent_body(req.body_bytes())?
     let t = resolve_repo_from_body(fx, body)?
     let number = need_route_number(req)?
@@ -613,7 +613,7 @@ priv fn handle_gh_issues_comment(fx: FalqRuntime, req: http.Request) -> str need
     o.end()
 }
 
-priv fn handle_gh_issues_reaction(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_issues_reaction(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let body = sent_body(req.body_bytes())?
     let t = resolve_repo_from_body(fx, body)?
     let number = need_route_number(req)?
@@ -734,7 +734,7 @@ priv fn text_mentions_issue(text: str, number: i64, repo_url_prefix: str = "") -
     false
 }
 
-priv fn handle_gh_issues_threads(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs } fails { GhError } {
+priv fn handle_gh_issues_threads(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs } fails { GhError } {
     let number = need_route_number(req)?
     let repo_prefix = ""
     let resolved_repo = ""
@@ -750,17 +750,17 @@ priv fn handle_gh_issues_threads(fx: FalqRuntime, req: http.Request) -> str need
         resolved_repo = t.repository.clone()
         resolved_host = t.host.clone()
     }
-    let (linked_ids, rows): (Vec<str>, Vec<store.ThreadRow>) = std.sync.Shared.with_mutex<store.Store, (Vec<str>, Vec<store.ThreadRow>)>(fx.db) { mut s =>
+    let (linked_ids, rows): (Vec<str>, Vec<store.ThreadRow>) = store.run_store< (Vec<str>, Vec<store.ThreadRow>)>(fx.db) { mut s =>
         let found: Vec<str> = []
         let rs_opt = if !resolved_repo.is_empty() {
-            let params: Vec<bsqlite.OwnedVal> = [.Int(number), db_text(resolved_repo.lower()), db_text(resolved_host.lower())]
-            (try s.db.query_params("SELECT thread_id FROM thread_issue_links WHERE number = ? AND LOWER(repository) = ? AND LOWER(host) = ? ORDER BY created_at_ms DESC", params.view_of())).ok()
+            let params: Vec<sql.Val> = [.Int(number), db_text(resolved_repo.lower()), db_text(resolved_host.lower())]
+            (try store.db_query("SELECT thread_id FROM thread_issue_links WHERE number = ? AND LOWER(repository) = ? AND LOWER(host) = ? ORDER BY created_at_ms DESC", params.view_of())).ok()
         } else {
-            let params: Vec<bsqlite.OwnedVal> = [.Int(number)]
-            (try s.db.query_params("SELECT thread_id FROM thread_issue_links WHERE number = ? ORDER BY created_at_ms DESC", params.view_of())).ok()
+            let params: Vec<sql.Val> = [.Int(number)]
+            (try store.db_query("SELECT thread_id FROM thread_issue_links WHERE number = ? ORDER BY created_at_ms DESC", params.view_of())).ok()
         }
         if rs_opt is .Some(rs) {
-            for r in rs.rows {
+            for r in rs.items {
                 let tid = db_str(r.vals[0u64])
                 if !tid.is_empty() && !found.contains(tid) {
                     found.push(tid)
@@ -976,12 +976,12 @@ priv fn compute_gh_pr_guide(
     t: GhRepoTarget,
     number: i64,
     force_refresh: bool,
-) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     if fetch_batched_pr_detail(fx, t, number) is .Some(detail) {
         if !detail.head_ref_oid.is_empty() {
             let key = pr_guide_cache_key(t.repository, number, detail.head_ref_oid)
             if !force_refresh {
-                let hit: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+                let hit: Option<str> = store.run_store< Option<str>>(fx.db) { mut s =>
                     (try s.get_meta(key)).ok() ?? .None
                 }
                 if hit is .Some(saved) && !saved.is_empty() {
@@ -989,7 +989,7 @@ priv fn compute_gh_pr_guide(
                 }
             }
             let fresh = build_pr_guide_json_from_batched(detail, false)
-            std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            store.run_store< ()>(fx.db) { mut s =>
                 let _ = (try s.set_meta(key, fresh)).is_ok()
             }
             return fresh
@@ -1011,7 +1011,7 @@ priv fn compute_gh_pr_guide(
     if !head_sha.is_empty() {
         let key = pr_guide_cache_key(t.repository, number, head_sha)
         if !force_refresh {
-            let hit: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+            let hit: Option<str> = store.run_store< Option<str>>(fx.db) { mut s =>
                 (try s.get_meta(key)).ok() ?? .None
             }
             if hit is .Some(saved) && !saved.is_empty() {
@@ -1019,7 +1019,7 @@ priv fn compute_gh_pr_guide(
             }
         }
         let fresh = build_pr_guide_json(number, pr, false)
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        store.run_store< ()>(fx.db) { mut s =>
             let _ = (try s.set_meta(key, fresh)).is_ok()
         }
         return fresh
@@ -1027,13 +1027,13 @@ priv fn compute_gh_pr_guide(
     build_pr_guide_json(number, pr, false)
 }
 
-priv fn handle_gh_pr_guide(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_pr_guide(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let number = need_route_number(req)?
     compute_gh_pr_guide(fx, t, number, false)?
 }
 
-priv fn handle_gh_pr_guide_post(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_pr_guide_post(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let body = sent_body(req.body_bytes())?
     let has_body_repo = !sent_str(body, "cwd").trim().is_empty()
         || !sent_str(body, "owner").trim().is_empty()
@@ -1068,7 +1068,7 @@ priv fn truncate_log(text: str, max_bytes: u64) -> str {
     "${slice}\n... (truncated)"
 }
 
-priv fn handle_gh_pr_artifacts(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_pr_artifacts(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let number = need_route_number(req)?
     let check_items: Vec<str> = []
@@ -1235,7 +1235,7 @@ priv fn build_pr_stack_json(target_number: i64, prs: std.json.Value) -> str {
     o.end()
 }
 
-priv fn handle_gh_pr_stack(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_pr_stack(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let number = need_route_number(req)?
     let args: Vec<str> = [
@@ -1277,7 +1277,7 @@ priv fn parse_repo_lookup_json(reply: std.json.Value) -> str {
     o.end()
 }
 
-priv fn handle_gh_repos_lookup(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
+priv fn handle_gh_repos_lookup(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { GhError } {
     let q = query_value(req, "query").trim().clone()
     if q.is_empty() {
         q = query_value(req, "repository").trim().clone()
@@ -1287,7 +1287,7 @@ priv fn handle_gh_repos_lookup(fx: FalqRuntime, req: http.Request) -> str needs 
     }
     let host = query_value(req, "host").trim().lower()
     if host.is_empty() { host = "github.com" }
-    let projects = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+    let projects = store.run_store< Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
     if !is_trusted_pr_host(fx, host, projects.view_of()) {
         fail GhError { reason: "invalid", detail: "'${host}' is not a trusted GitHub host" }
     }
@@ -1352,7 +1352,7 @@ priv fn handle_gh_repos_publish(fx: FalqRuntime, req: http.Request) -> str needs
     o.end()
 }
 
-priv fn handle_gh_repos_star_get(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_repos_star_get(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let t = resolve_repo_from_query(fx, req)?
     let args: Vec<str> = [
         "api", "--hostname", t.host.clone(),
@@ -1374,7 +1374,7 @@ priv fn handle_gh_repos_star_get(fx: FalqRuntime, req: http.Request) -> str need
     o.end()
 }
 
-priv fn handle_gh_repos_star_post(fx: FalqRuntime, req: http.Request) -> str needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn handle_gh_repos_star_post(fx: FalqRuntime, req: http.Request) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let body = sent_body(req.body_bytes())?
     let t = resolve_repo_from_body(fx, body)?
     let starred = match sent(body, "starred") {

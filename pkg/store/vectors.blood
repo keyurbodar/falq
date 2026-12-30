@@ -524,7 +524,7 @@ pub fn VectorCache.search(c: VectorCache, query_vec: [f32], top_k: u64) -> Vec<S
 }
 
 /// Loads up to `limit` of the newest stored vectors. Follow with [[VectorCache.rebuild_ivf]] to index them.
-pub fn VectorCache.warm_from_store(mut c: VectorCache, mut s: Store, limit: i64 = 50_000i64) -> u64 needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+pub fn VectorCache.warm_from_store(mut c: VectorCache, mut s: Store, limit: i64 = 50_000i64) -> u64 needs { FalqDb, std.sys.Fs, std.sys.Random } fails { sql.Error } {
     c.reseed()
     let rows = s.list_memory_vectors(limit)?
     let count: u64 = 0u64
@@ -535,39 +535,39 @@ pub fn VectorCache.warm_from_store(mut c: VectorCache, mut s: Store, limit: i64 
     count
 }
 
-priv fn val_blob(v: bsqlite.OwnedVal) -> Vec<u8> {
+priv fn val_blob(v: sql.Val) -> Vec<u8> {
     match v {
-        .Blob(b) => b.clone()
+        .Bytes(b) => b.clone()
         _ => []
     }
 }
 
-pub fn Store.upsert_memory_vector(mut s: Store, rec: VectorRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.upsert_memory_vector(mut s: Store, rec: VectorRecord) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let blob = encode_f32_le(rec.vector.view_of())
-    let params: Vec<bsqlite.OwnedVal> = [
+    let params: Vec<sql.Val> = [
         sql_text(rec.id),
         sql_text(rec.thread_id),
         sql_text(rec.tags),
         sql_text(rec.content),
         sql_text(rec.model),
-        .Blob(blob),
+        .Bytes(blob),
         .Int(rec.created_at),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT OR REPLACE INTO memory_vectors (id, thread_id, tags, content, model, vec_blob, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
 
-pub fn Store.list_memory_vectors(mut s: Store, limit: i64) -> Vec<VectorRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.list_memory_vectors(mut s: Store, limit: i64) -> Vec<VectorRecord> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim = if limit <= 0i64 { 50_000i64 } else { limit }
-    let params: Vec<bsqlite.OwnedVal> = [.Int(lim)]
-    let rs = s.db.query_params(
+    let params: Vec<sql.Val> = [.Int(lim)]
+    let rs = db_query(
         "SELECT id, thread_id, tags, content, model, vec_blob, created_at FROM memory_vectors ORDER BY created_at DESC LIMIT ?",
         params.view_of(),
     )?
-    let out: Vec<VectorRecord> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
+    let out: Vec<VectorRecord> = Vec.with_capacity(rs.items.len())
+    for r in rs.items {
         let vals = r.vals.view_of()
         let blob = val_blob(vals[5])
         let vec = decode_f32_le(blob.view_of()) ?? []

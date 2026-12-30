@@ -224,7 +224,7 @@ priv fn settled_screen(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubSt
     }
 }
 
-priv fn ok_reply(done: Result<(), bsqlite.Error>) -> OkReply {
+priv fn ok_reply(done: Result<(), sql.Error>) -> OkReply {
     match done {
         .Ok(_) => OkReply { ok: true }
         .Err(e) => OkReply { ok: false, error: std.text.show(e) }
@@ -316,8 +316,8 @@ priv fn restore_checkpoints(fx: FalqRuntime, holder: str, tool: str, rows: [stor
 
 /// Puts back every file `turn_id` changed. The undo holds its leases under a name of its own, not the turn's: a turn
 /// still running must read the restored files again before it edits them.
-priv fn undo_turn_files(fx: FalqRuntime, turn_id: str) -> UndoReply needs { std.sys.Fs } {
-    let listed = std.sync.Shared.with_mutex<store.Store, Option<Vec<store.FullCheckpointRow>>>(fx.db) { mut s => (try s.list_turn_checkpoints_full(turn_id)).ok() }
+priv fn undo_turn_files(fx: FalqRuntime, turn_id: str) -> UndoReply needs { store.FalqDb, std.sys.Fs } {
+    let listed = store.run_store< Option<Vec<store.FullCheckpointRow>>>(fx.db) { mut s => (try s.list_turn_checkpoints_full(turn_id)).ok() }
     let .Some(rows) = listed else {
         return UndoReply { ok: false, error: "cannot read the turn's checkpoints" }
     }
@@ -406,7 +406,7 @@ pub struct ThreadSessionReply {
 
 /// The harness a turn on thread `id` runs in, given the one its request asked for. A harness that is not
 /// configured runs as the built-in agent.
-priv fn resolved_harness(fx: FalqRuntime, id: str, requested: str) -> str needs { std.sys.Fs } {
+priv fn resolved_harness(fx: FalqRuntime, id: str, requested: str) -> str needs { store.FalqDb, std.sys.Fs } {
     let wanted = if !requested.is_empty() {
         requested.clone()
     } else if load_thread(fx, id) is .Some(t) {
@@ -418,8 +418,8 @@ priv fn resolved_harness(fx: FalqRuntime, id: str, requested: str) -> str needs 
 }
 
 /// The live session of thread `id`: its settings, the turn it runs, its plan and its idle ACP sessions.
-priv fn thread_session(fx: FalqRuntime, id: str) -> ThreadSessionReply needs { std.sys.Fs, agent.AcpSessions } {
-    let (row, turns, todos) = std.sync.Shared.with_mutex<store.Store, (Option<store.ThreadRow>, Vec<store.DurableTurnRow>, Vec<store.TodoRow>)>(fx.db, { mut s =>
+priv fn thread_session(fx: FalqRuntime, id: str) -> ThreadSessionReply needs { store.FalqDb, std.sys.Fs, agent.AcpSessions } {
+    let (row, turns, todos) = store.run_store< (Option<store.ThreadRow>, Vec<store.DurableTurnRow>, Vec<store.TodoRow>)>(fx.db, { mut s =>
         (s.get_thread(id) ?? .None, s.list_incomplete_turns() ?? [], s.list_todos(id) ?? [])
     })
     let out = ThreadSessionReply { found: row is .Some(_), thread_id: id.clone(), harness: resolved_harness(fx, id, "") }
@@ -457,7 +457,7 @@ priv fn thread_session(fx: FalqRuntime, id: str) -> ThreadSessionReply needs { s
 }
 
 /// Queues a client's turn, or runs it here when the request asks to wait for it.
-priv fn send_from_client(fx: FalqRuntime, id: str, body: SendRequest, parent: Option<otel.TraceContext>) -> SendReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+priv fn send_from_client(fx: FalqRuntime, id: str, body: SendRequest, parent: Option<otel.TraceContext>) -> SendReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     let turn_id = "turn:${id}:${body.op_id}"
     let harness = resolved_harness(fx, id, body.harness)
     let mode = if body.interaction_mode == agent.MODE_APPROVAL_REQUIRED {
@@ -536,9 +536,9 @@ priv fn mint_node_token(jwt_secret: str, body: MintTokenRequest) -> MintTokenRep
     }
 }
 
-priv fn seal_secret(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, vault_key: [u8], key: str, value: str) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn seal_secret(db_ref: store.Store, vault_key: [u8], key: str, value: str) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let now_ms = wall_ms()
-    std.sync.Shared.with_mutex<store.Store, OkReply>(db_ref) { mut s =>
+    store.run_store< OkReply>(db_ref) { mut s =>
         try {
             s.vault_set_secure(vault_key, key, value, now_ms)?
             OkReply { ok: true }
@@ -549,8 +549,8 @@ priv fn seal_secret(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, vault_
     }
 }
 
-priv fn open_secret(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, vault_key: [u8], key: str) -> VaultGetReply needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, VaultGetReply>(db_ref) { mut s =>
+priv fn open_secret(db_ref: store.Store, vault_key: [u8], key: str) -> VaultGetReply needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< VaultGetReply>(db_ref) { mut s =>
         try {
             let held = s.vault_get(vault_key, key)?
             VaultGetReply { found: held is .Some(_), value: held ?? "" }
@@ -561,8 +561,8 @@ priv fn open_secret(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, vault_
     }
 }
 
-priv fn stored_mcp_specs(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>) -> Vec<agent.McpToolSpec> needs { std.sys.Fs } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(db_ref) { mut s => s.list_mcp_tools() ?? [] }
+priv fn stored_mcp_specs(db_ref: store.Store) -> Vec<agent.McpToolSpec> needs { store.FalqDb, std.sys.Fs } {
+    let rows = store.run_store< Vec<store.McpToolRow>>(db_ref) { mut s => s.list_mcp_tools() ?? [] }
     let specs: Vec<agent.McpToolSpec> = Vec.with_capacity(rows.len())
     for r in rows {
         specs.push(agent.McpToolSpec { server: r.server.clone(), name: r.name.clone(), description: r.description.clone(), input_schema_json: r.input_schema_json.clone() })
@@ -570,8 +570,8 @@ priv fn stored_mcp_specs(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>) -
     specs
 }
 
-priv fn stored_plugins(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>) -> Vec<agent.PluginManifest> needs { std.sys.Fs } {
-    decode_plugins(std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(db_ref) { mut s => s.list_plugins() ?? [] })
+priv fn stored_plugins(db_ref: store.Store) -> Vec<agent.PluginManifest> needs { store.FalqDb, std.sys.Fs } {
+    decode_plugins(store.run_store< Vec<store.PluginRow>>(db_ref) { mut s => s.list_plugins() ?? [] })
 }
 
 /// The manifests of `rows`, without those that do not decode.
@@ -623,7 +623,7 @@ priv fn plan_mcp_oauth(specs: [(str, agent.McpServerSpec)], server: str, body: M
 }
 
 /// Trades the code of a finished login for a token and seals it where the MCP client looks for it.
-priv fn seal_mcp_oauth(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, vault_key: [u8], p: agent.McpOAuthPending, code: str, fetch_cfg: http.ClientFetchConfig) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+priv fn seal_mcp_oauth(db_ref: store.Store, vault_key: [u8], p: agent.McpOAuthPending, code: str, fetch_cfg: http.ClientFetchConfig) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let traded: Result<agent.McpOAuthToken, agent.McpError> = try agent.exchange_mcp_oauth_code(agent.McpOAuthExchangeRequest {
         token_endpoint: p.token_endpoint.clone(),
         client_id: p.client_id.clone(),
@@ -661,7 +661,7 @@ priv fn begin_mcp_oauth(fx: FalqRuntime, specs: [(str, agent.McpServerSpec)], se
 }
 
 /// A `state` is good once, for the server and within the time it was made for.
-priv fn complete_mcp_oauth(fx: FalqRuntime, vault_key: [u8], back: McpOAuthReturn, route: OAuthRoute) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+priv fn complete_mcp_oauth(fx: FalqRuntime, vault_key: [u8], back: McpOAuthReturn, route: OAuthRoute) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let taken = std.sync.Shared.with_mutex<Map<str, agent.McpOAuthPending>, Option<agent.McpOAuthPending>>(fx.oauth_pending) { mut held => held.remove(back.state) }
     let .Some(p) = taken else {
         return OkReply { ok: false, error: "unknown or used login state; start the login again" }
@@ -681,7 +681,7 @@ pub layer FalqOAuthLogins(
     env_map: std.sys.EnvMap,
     public_url: str,
     fetch_cfg: http.ClientFetchConfig,
-): FalqApi needs { FalqApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+): FalqApi needs { store.FalqDb, FalqApi, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
     fn mcp_gateway() -> McpGatewayReply {
         let specs = provide { std.sys.Env.Fixed(env_map.clone()) } { configured_mcp_specs(mcp_path) }
         let fx = FalqRuntime.from_cell(cell)
@@ -827,7 +827,7 @@ priv fn record_webhook_delivery_event(
     http_status: i64,
     error: str,
     payload: str,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
     let delivery_id = "whd:${now_ms}:${std.sync.next_unique_id()}"
     let row = store.WebhookDeliveryRow {
@@ -840,7 +840,7 @@ priv fn record_webhook_delivery_event(
         error: error.clone(),
         payload_preview: truncate_webhook_preview(payload),
     }
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+    store.run_store< ()>(fx.db) { mut s =>
         let _ = (try s.record_webhook_delivery(row, WEBHOOK_DELIVERIES_MAX_KEEP)).is_ok()
     }
 }
@@ -853,7 +853,7 @@ priv fn submit_webhook_turn(
     event_id: str,
     parent: Option<otel.TraceContext> = .None,
     rendered_prompt: str = "",
-) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } {
+) -> WebhookTriggerReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let prompt = if !rendered_prompt.is_empty() {
         rendered_prompt.clone()
     } else if wh.prompt_template.contains("{{payload}}") {
@@ -896,12 +896,12 @@ priv fn submit_webhook_turn(
     }
 }
 
-priv fn save_webhook(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, body: store.WebhookRow) -> OkReply needs { std.sys.Fs, std.sys.Clock } {
+priv fn save_webhook(db_ref: store.Store, body: store.WebhookRow) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
     let row = body.clone()
     if row.created_at == 0i64 { row.created_at = now_ms }
     row.updated_at = now_ms
-    let err_msg = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+    let err_msg = store.run_store< str>(db_ref, { mut s =>
         try {
             // Clients only ever see the redacted secret, so sending that back keeps the stored one.
             if row.secret.is_empty() || row.secret == REDACTED_SECRET {
@@ -920,8 +920,8 @@ priv fn save_webhook(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, body:
 }
 
 /// Queues the turn of a delivery whose signature and trigger gate pass.
-priv fn accept_delivery(fx: FalqRuntime, id: str, req: http.Request) -> WebhookTriggerReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
-    let (row, ext) = std.sync.Shared.with_mutex<store.Store, (Option<store.WebhookRow>, Option<store.RoutineScheduleExtRow>)>(fx.db, { mut s =>
+priv fn accept_delivery(fx: FalqRuntime, id: str, req: http.Request) -> WebhookTriggerReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+    let (row, ext) = store.run_store< (Option<store.WebhookRow>, Option<store.RoutineScheduleExtRow>)>(fx.db, { mut s =>
         (s.get_webhook(id) ?? .None, (try s.get_routine_schedule_ext(id)).ok() ?? .None)
     })
     let now_ms = wall_ms()
@@ -969,14 +969,10 @@ priv fn accept_delivery(fx: FalqRuntime, id: str, req: http.Request) -> WebhookT
 }
 
 /// The latest spans, from the database or, before any was stored, from memory.
-priv fn recent_traces(fx: FalqRuntime) -> Vec<TraceSpan> needs { std.sys.Fs } {
-    let persisted: Option<Vec<store.TraceSpanRow>> = if fx.readers is .Some(rp) {
-        (try rp.list_trace_spans(100i64)).ok()
-    } else {
-        std.sync.Shared.with_mutex<store.Store, Option<Vec<store.TraceSpanRow>>>(fx.db, { mut s =>
-            (try s.list_trace_spans(100i64)).ok()
-        })
-    }
+priv fn recent_traces(fx: FalqRuntime) -> Vec<TraceSpan> needs { store.FalqDb, std.sys.Fs } {
+    let persisted: Option<Vec<store.TraceSpanRow>> = store.run_store< Option<Vec<store.TraceSpanRow>>>(fx.db, { mut s =>
+        (try s.list_trace_spans(100i64)).ok()
+    })
     let rows = if persisted is .Some(kept) && !kept.is_empty() { kept } else { fx.telemetry.recent_spans(100u64) }
     let out: Vec<TraceSpan> = Vec.with_capacity(rows.len())
     for r in move rows {

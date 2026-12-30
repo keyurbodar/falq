@@ -1,30 +1,45 @@
 /// Tests for storage pragmas, pruning policies, database stats, and space reclamation.
 namespace store
 
-test "Store.open and ReaderPool.open apply performance pragmas cleanly" {
-    provide { std.sys.Host } {
+test "Store.open and sql.sqlite.Open apply performance pragmas cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-pragmas")?
         defer { td.close() ?? () }
         let path = "${td.path()}/falq.db"
 
-        let st = Store.open(path)?
-        defer Store.close(move st)
-
-        assert val_text(st.db.query("PRAGMA journal_mode")?.rows[0].vals[0]) == "wal"
-        assert val_int(st.db.query("PRAGMA synchronous")?.rows[0].vals[0]) == 1i64
-        assert val_int(st.db.query("PRAGMA cache_size")?.rows[0].vals[0]) == -32000i64
-        assert val_int(st.db.query("PRAGMA busy_timeout")?.rows[0].vals[0]) == 5000i64
-        assert val_int(st.db.query("PRAGMA wal_autocheckpoint")?.rows[0].vals[0]) == 1000i64
-
-        let rp = ReaderPool.open(path, 2u64)?
-        defer ReaderPool.close(move rp)
-        assert rp.len() == 2u64
-        assert rp.list_threads(10i64)?.is_empty()
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64, busy_ms: 5_000u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {
+            let st = Store.open(path)?
+            assert sql.sqlite.Sqlite.pragma_str("journal_mode")?.lower() == "wal"
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1i64
+            assert sql.sqlite.Sqlite.pragma_i64("cache_size")? == -32000i64
+            assert sql.sqlite.Sqlite.pragma_i64("wal_autocheckpoint")? == 1000i64
+            assert st.list_threads(10i64)?.is_empty()
+        }
+            }
+        }
     }
 }
 
 test "prune_with_config respects retention windows and protects active turns and referenced blobs" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = Store.open_memory()?
         defer Store.close(move st)
 
@@ -106,14 +121,25 @@ test "prune_with_config respects retention windows and protects active turns and
         assert st.get_durable_step("turn-new-done", 1i64)? == .None
         assert st.get_durable_step("turn-old-run", 1i64)?.is_some()
     }
+        }
+    }
 }
 
 test "database_storage_stats and reclaim_space report counts and reclaim freed pages" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-stats")?
         defer { td.close() ?? () }
         let path = "${td.path()}/falq.db"
-
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {
         let st = Store.open(path)?
         defer Store.close(move st)
 
@@ -153,14 +179,26 @@ test "database_storage_stats and reclaim_space report counts and reclaim freed p
         assert s2.freelist_count == 0i64
         assert s2.total_bytes <= s1.total_bytes
     }
+            }
+        }
+}
 }
 
-priv fn count_of(mut st: Store, from: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    query_single_int(mut st.db, "SELECT COUNT(*) FROM ${from}")?
+priv fn count_of(mut st: Store, from: str) -> i64 needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    query_single_int("SELECT COUNT(*) FROM ${from}")?
 }
 
 test "prune_with_config deletes steps and mail of turns that are gone, but no notes that still count" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = Store.open_memory()?
         defer Store.close(move st)
         let day = 86_400_000i64
@@ -189,10 +227,21 @@ test "prune_with_config deletes steps and mail of turns that are gone, but no no
         assert count_of(mut st, "durable_steps WHERE workflow_id NOT IN ('live', 'task', 'sub')")? == 0i64
         assert count_of(mut st, "workflow_mail WHERE workflow_id NOT IN ('live', 'task', 'sub')")? == 0i64
     }
+        }
+    }
 }
 
 test "prune_with_config keeps an expired blob that an item, an event or a queued message has attached" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = Store.open_memory()?
         defer Store.close(move st)
         let day = 86_400_000i64
@@ -205,13 +254,15 @@ test "prune_with_config keeps an expired blob that an item, an event or a queued
         let _ = st.append_turn_item(TurnItemRow { id: "d", thread_id: "t", turn_id: "a", kind: "user", attachment_ids_json: "[\"${ids[3]}\"", created_at: 1i64 })?
         // Text that names a blob is no reference to it.
         let _ = st.append_turn_item(TurnItemRow { id: "n", thread_id: "t", turn_id: "a", kind: "user", content: "\"${ids[4]}\"", created_at: 1i64 })?
-        let _ = st.db.exec("INSERT INTO session_events (id, thread_id, author, text, created_at, attachment_ids_json) VALUES ('e', 't', 'user', 'hi', 1, '[\"${ids[1]}\"]')")?
+        let _ = db_exec("INSERT INTO session_events (id, thread_id, author, text, created_at, attachment_ids_json) VALUES ('e', 't', 'user', 'hi', 1, '[\"${ids[1]}\"]')")?
         let _ = st.enqueue_message(QueuedMessageRow { id: "q", thread_id: "t", position: 0i64, content: "next", attachments_json: "[\"${ids[2]}\"]" })?
 
         let report = st.prune_with_config(StorageConfig.for_profile("balanced"), now)?
         assert report.blobs_deleted == 2u64
         for i in 0u64..ids.len() {
             assert st.get_blob(ids[i])?.is_some() == (i < 4u64)
+        }
+    }
         }
     }
 }

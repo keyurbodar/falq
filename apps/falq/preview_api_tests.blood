@@ -37,7 +37,16 @@ priv fn png_of(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
 }
 
 test "archives list their entries, up to a limit" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-preview")?
@@ -83,10 +92,21 @@ test "archives list their entries, up to a limit" {
             assert one.format == "gz" && one.entries.len() == 1u64 && one.entries[0].name == "notes.txt" && one.entries[0].size == 500_000u64 && !one.truncated
         }
     }
+        }
+    }
 }
 
 test "one file of an archive is shown, up to a limit, and none outside it is asked for" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-preview")?
@@ -140,10 +160,21 @@ test "one file of an archive is shown, up to a limit, and none outside it is ask
             assert srv.get("/api/v1/projects/p/workspace/preview/archive-entry?path=a.zip&entry=docs/plain.md").status == 401u16
         }
     }
+        }
+    }
 }
 
 test "an archive that is broken, disguised or a bomb is refused or cut short" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-preview")?
@@ -188,10 +219,21 @@ test "an archive that is broken, disguised or a bomb is refused or cut short" {
             assert tgz.truncated && tgz.total_entries == 3u64 && tgz.entries[2].name == "big"
         }
     }
+        }
+    }
 }
 
 test "no preview leaves the project, or answers without a token" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-preview")?
@@ -233,10 +275,21 @@ test "no preview leaves the project, or answers without a token" {
             assert srv.call(http.TestReq.post("/api/v1/projects/nope/workspace/syntax").json(body).bearer(EDGE_KEY)).status == 404u16
         }
     }
+        }
+    }
 }
 
 test "tables come in pages under their header" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-preview")?
@@ -282,6 +335,8 @@ test "tables come in pages under their header" {
             assert preview(srv, "csv", "open.csv").status == 422u16 && preview(srv, "csv", "bin.csv").status == 415u16
         }
     }
+        }
+    }
 }
 
 test "a table over what is read ends with its last whole row, and a page holds only so much" {
@@ -307,7 +362,16 @@ test "a table over what is read ends with its last whole row, and a page holds o
 }
 
 test "thumbnails are small PNGs that a client may keep" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-preview")?
@@ -360,6 +424,8 @@ test "thumbnails are small PNGs that a client may keep" {
             assert fresh.status == 200u16 && (fresh.header("X-Image-Height") ?? "") == "64"
         }
     }
+        }
+    }
 }
 
 test "a thumbnail comes from memory until its file changes" {
@@ -399,7 +465,16 @@ priv fn words_of(reply: SyntaxReply, code: str, kind: str) -> Vec<str> {
 }
 
 test "source text comes back as tokens of its language" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-preview")?
@@ -454,6 +529,8 @@ test "source text comes back as tokens of its language" {
             assert srv.call(http.TestReq.post(url).json(most).bearer(EDGE_KEY)).status == 413u16
         }
     }
+        }
+    }
 }
 
 priv fn diff_of(srv: http.TestServer, body: GitDirRequest) -> GitDiffReply needs { http.Exchange } fails { std.json.Bad, std.Malformed } {
@@ -461,7 +538,16 @@ priv fn diff_of(srv: http.TestServer, body: GitDirRequest) -> GitDiffReply needs
 }
 
 test "a diff can leave out white space, and names its patch" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-preview")?
@@ -519,10 +605,21 @@ test "a diff can leave out white space, and names its patch" {
             assert !std.sys.Fs.exists("${dir}/pwned")?
         }
     }
+        }
+    }
 }
 
 test "a revision changes with what a reply says and with nothing else" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-preview")?
@@ -559,6 +656,8 @@ test "a revision changes with what a reply says and with nothing else" {
             assert dig_int(summary, "rev") > 0i64 && dig_str(summary, "title") == "A"
             assert dig_int(std.json.Value.parse(for_project(t, "summary", "{\"title\":\"A\"}", 2i64))?, "rev") == dig_int(summary, "rev")
             assert dig_int(std.json.Value.parse(for_project(t, "summary", "{\"title\":\"B\"}", 1i64))?, "rev") != dig_int(summary, "rev")
+        }
+    }
         }
     }
 }

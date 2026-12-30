@@ -2,7 +2,16 @@
 namespace store
 
 test "commit_turn atomically persists unread, updated_at, last_run fields, and visit-only patch preserves updated_at" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let s = Store.open_memory()?
         defer s.close()
         s.upsert_thread(ThreadRow {
@@ -41,10 +50,21 @@ test "commit_turn atomically persists unread, updated_at, last_run fields, and v
         assert visited.last_visited_at_ms == 5000i64
         assert visited.updated_at == 5000i64
     }
+        }
+    }
 }
 
 test "visiting a thread marks it read unless the patch says otherwise" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let s = Store.open_memory()?
         defer s.close()
         s.upsert_thread(ThreadRow { unread: true, ..plain_thread("t", 5i64) })?
@@ -55,10 +75,21 @@ test "visiting a thread marks it read unless the patch says otherwise" {
         assert s.update_thread_meta("t", ThreadPatch { last_visited_at_ms: .Some(9i64) })? == .Some(ThreadRow { unread: false, last_visited_at_ms: 9i64, ..before.clone() })
         assert s.get_thread("t")? is .Some(t) && !t.unread
     }
+        }
+    }
 }
 
 test "thread PR links, dismissal protection, PR cache, and files viewed round-trip" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let s = Store.open_memory()?
         defer s.close()
         let ok1 = s.link_thread_pr(ThreadPrLink {
@@ -111,5 +142,7 @@ test "thread PR links, dismissal protection, PR cache, and files viewed round-tr
         ])?
         let viewed = s.list_pr_files_viewed("github.com", "keyurbodar/falq", 1i64)?
         assert viewed.len() == 1u64 && viewed[0].path == "README.md" && viewed[0].state == "VIEWED"
+    }
+        }
     }
 }

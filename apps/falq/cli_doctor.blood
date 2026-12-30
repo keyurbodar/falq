@@ -34,19 +34,26 @@ priv fn check(name: str, status: str, core: bool, detail: str) -> DoctorCheck {
     DoctorCheck { name: name.clone(), status: status.clone(), core: core, detail: detail.clone() }
 }
 
-/// Opens the configured SQLite file, confirms WAL journaling, and opens a concurrent reader pool on it.
-priv fn doctor_db(db_path: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Clock } {
+/// Opens the configured SQLite file via Blood's `sql.sqlite.Open(readers: 2u64)` WAL pool and confirms WAL journaling.
+priv fn doctor_db(db_path: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     try {
-        let db = store.Store.open(db_path)?
-        let wal = std.sys.Fs.exists("${db_path}-wal") ?? false
-        db.close()
-        let pool = store.ReaderPool.open(db_path, 2u64)?
-        let readers = pool.len()
-        pool.close()
-        if wal {
-            check("sqlite", "ok", true, "${db_path} open, journal_mode=WAL, ${readers} concurrent readers")
-        } else {
-            check("sqlite", "fail", true, "${db_path} opened but no WAL file (${db_path}-wal) was created")
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions { readers: 2u64, busy_ms: 5_000u64, trusted: true }) } {
+            let db_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move db_pool)
+            scope {
+                let t_db = fork { store.serve_falq_db(db_pool, 2u64) }
+                defer { store.falq_db_pool_stop(db_pool); std.tasks.Task.join_ok(move t_db) }
+                provide { store.FalqDbLive(db_pool) } {
+                    let db = store.Store.open(db_path)?
+                    let _ = db.list_threads(1i64)?
+                    let wal = std.sys.Fs.exists("${db_path}-wal") ?? false
+                    if wal {
+                        check("sqlite", "ok", true, "${db_path} open via pkg/sql.sqlite + FalqDb, journal_mode=WAL, 2 concurrent readers")
+                    } else {
+                        check("sqlite", "fail", true, "${db_path} opened but no WAL file (${db_path}-wal) was created")
+                    }
+                }
+            }
         }
     } catch {
         err => {
@@ -79,7 +86,7 @@ priv fn doctor_harnesses(cfg: store.Config) -> Vec<agent.HarnessProbeResult> nee
     out
 }
 
-priv fn doctor_report() -> DoctorReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn doctor_report() -> DoctorReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let checks: Vec<DoctorCheck> = []
     let cfg_path = falq_config_path()
     let user_path = "${cli_home()}/.falq/config.toml"
@@ -172,7 +179,7 @@ priv fn render_doctor(r: DoctorReport) -> str {
     out
 }
 
-priv fn run_doctor(as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+priv fn run_doctor(as_json: bool) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     let r = doctor_report()
     let text = if as_json { "${std.json.encode(r)}\n" } else { render_doctor(r) }
     if (try std.sys.Stdio.write_out(text)).is_err() {

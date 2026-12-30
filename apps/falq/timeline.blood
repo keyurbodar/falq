@@ -79,12 +79,12 @@ priv fn keep_timeline_warning(ring: log.Ring.Buffer, queue: log.otlp.Queue, mess
     }
 }
 
-priv fn append_items(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, logs: FalqLogs, items: [store.TurnItemRow]) needs { std.sys.Fs, std.sys.Clock } {
+priv fn append_items(db_ref: store.Store, logs: FalqLogs, items: [store.TurnItemRow]) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     if items.is_empty() {
         return
     }
     // A lost item leaves a gap in the transcript, which is no reason to end the turn.
-    let lost = std.sync.Shared.with_mutex<store.Store, Vec<str>>(db_ref) { mut s =>
+    let lost = store.run_store< Vec<str>>(db_ref) { mut s =>
         let failed: Vec<str> = []
         // Nothing of a deleted thread comes back because its last turn was still running.
         if is_turn_gone(mut s, items[0].turn_id) { return failed }
@@ -97,17 +97,17 @@ priv fn append_items(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, logs:
 }
 
 /// Whether the turn was deleted, with its thread.
-priv fn is_turn_gone(mut s: store.Store, turn_id: str) -> bool needs { std.sys.Fs } {
+priv fn is_turn_gone(mut s: store.Store, turn_id: str) -> bool needs { store.FalqDb, std.sys.Fs } {
     (try s.get_durable_turn(turn_id)) is .Ok(.None)
 }
 
 /// Gives a thread the messages it had before there was a timeline. Does nothing once it has items.
-priv fn backfill_timeline(mut s: store.Store, thread_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let find: Vec<bsqlite.OwnedVal> = [db_text(thread_id)]
-    if !s.db.query_params("SELECT 1 FROM turn_items WHERE thread_id = ? LIMIT 1", find.view_of())?.rows.is_empty() {
+priv fn backfill_timeline(mut s: store.Store, thread_id: str) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let find: Vec<sql.Val> = [db_text(thread_id)]
+    if !store.db_query("SELECT 1 FROM turn_items WHERE thread_id = ? LIMIT 1", find.view_of())?.items.is_empty() {
         return
     }
-    let _ = s.db.exec_params(
+    let _ = store.db_exec(
         "INSERT OR IGNORE INTO turn_items (id, thread_id, turn_id, kind, content, attachment_ids_json, created_at) SELECT id || ':item', thread_id, '', author, text, attachment_ids_json, created_at FROM session_events WHERE thread_id = ? ORDER BY seq",
         find.view_of(),
     )?
@@ -115,18 +115,18 @@ priv fn backfill_timeline(mut s: store.Store, thread_id: str) needs { std.sys.Fs
 
 /// The `seq` of the last message of `turn_id` in the history of `thread_id`, for a fork that stops there. A turn that
 /// failed has none, and one that came with a fork has another id there; what was said until it ended counts then.
-priv fn last_event_of_turn(mut s: store.Store, thread_id: str, turn_id: str) -> Result<i64, str> needs { std.sys.Fs } {
-    let own: Vec<bsqlite.OwnedVal> = [db_text(thread_id), db_text("${turn_id}:")]
-    let ended: Vec<bsqlite.OwnedVal> = [db_text(thread_id), db_text(turn_id)]
-    let found: Result<Result<i64, str>, bsqlite.Error> = try {
-        let said = s.db.query_params("SELECT MAX(seq) FROM session_events WHERE thread_id = ?1 AND substr(id, 1, length(?2)) = ?2", own.view_of())?
-        if said.rows[0].vals[0] is .Int(seq) { return .Ok(seq) }
-        let shown = s.db.query_params("SELECT MAX(created_at) FROM turn_items WHERE thread_id = ? AND turn_id = ?", ended.view_of())?
-        let .Int(at) = shown.rows[0].vals[0] else { return .Err("thread '${thread_id}' has no turn '${turn_id}'") }
-        let until: Vec<bsqlite.OwnedVal> = [.Int(at), db_text(thread_id)]
+priv fn last_event_of_turn(mut s: store.Store, thread_id: str, turn_id: str) -> Result<i64, str> needs { store.FalqDb, std.sys.Fs } {
+    let own: Vec<sql.Val> = [db_text(thread_id), db_text("${turn_id}:")]
+    let ended: Vec<sql.Val> = [db_text(thread_id), db_text(turn_id)]
+    let found: Result<Result<i64, str>, sql.Error> = try {
+        let said = store.db_query("SELECT MAX(seq) FROM session_events WHERE thread_id = ?1 AND substr(id, 1, length(?2)) = ?2", own.view_of())?
+        if said.items[0].vals[0] is .Int(seq) { return .Ok(seq) }
+        let shown = store.db_query("SELECT MAX(created_at) FROM turn_items WHERE thread_id = ? AND turn_id = ?", ended.view_of())?
+        let .Int(at) = shown.items[0].vals[0] else { return .Err("thread '${thread_id}' has no turn '${turn_id}'") }
+        let until: Vec<sql.Val> = [.Int(at), db_text(thread_id)]
         // The message before the first one, when all of them came later.
-        let before = s.db.query_params("SELECT COALESCE(MAX(CASE WHEN created_at <= ? THEN seq END), MIN(seq) - 1) FROM session_events WHERE thread_id = ?", until.view_of())?
-        match before.rows[0].vals[0] {
+        let before = store.db_query("SELECT COALESCE(MAX(CASE WHEN created_at <= ? THEN seq END), MIN(seq) - 1) FROM session_events WHERE thread_id = ?", until.view_of())?
+        match before.items[0].vals[0] {
             .Int(seq) => if seq > 0i64 { .Ok(.Ok(seq)) } else { .Ok(.Err("nothing was said up to turn '${turn_id}'")) }
             _ => .Ok(.Ok(0i64))
         }
@@ -139,12 +139,12 @@ priv fn last_event_of_turn(mut s: store.Store, thread_id: str, turn_id: str) -> 
     }
 }
 
-priv fn db_text(text: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(text)) }
+priv fn db_text(text: str) -> sql.Val { .Text(text.clone()) }
 
 /// The prompt of a turn that begins, with what it runs on, after the divider that shows a change of harness. A turn that
 /// runs again after a crash has its items already.
-priv fn record_turn_start(fx: FalqRuntime, job: agent.TurnJob, route: Option<TurnRoute> = .None) needs { std.sys.Fs, std.sys.Clock } {
-    let filled = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try backfill_timeline(mut s, job.thread_id) }
+priv fn record_turn_start(fx: FalqRuntime, job: agent.TurnJob, route: Option<TurnRoute> = .None) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    let filled = store.run_store< Result<(), sql.Error>>(fx.db) { mut s => try backfill_timeline(mut s, job.thread_id) }
     if filled is .Err(e) { log_timeline_problem(fx.telemetry.logs, "thread '${job.thread_id}' shows no earlier messages: ${std.text.show(e)}") }
     let began = if job.created_at > 0i64 { job.created_at } else { wall_ms() }
     let items: Vec<store.TurnItemRow> = []
@@ -165,7 +165,7 @@ priv fn record_turn_start(fx: FalqRuntime, job: agent.TurnJob, route: Option<Tur
 }
 
 /// The answer of a turn, or what ended it.
-priv fn record_turn_end(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, ended_at: i64 = 0i64) needs { std.sys.Fs, std.sys.Clock } {
+priv fn record_turn_end(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, ended_at: i64 = 0i64) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let answered = turn_phase_ok(end.phase) || (end.phase == "cancelled" && !end.text.is_empty())
     append_items(fx.db, fx.telemetry.logs, [store.TurnItemRow {
         id: "${job.turn_id}:end",
@@ -179,7 +179,7 @@ priv fn record_turn_end(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, e
 }
 
 /// The whole timeline of a turn that was cancelled before it ran.
-priv fn record_unstarted_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock } {
+priv fn record_unstarted_turn(fx: FalqRuntime, job: agent.TurnJob) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let began = if job.created_at > 0i64 { job.created_at } else { wall_ms() }
     record_turn_start(fx, job)
     record_turn_end(fx, job, ThreadReply { turn_id: job.turn_id.clone(), phase: "cancelled", thread_id: job.thread_id.clone() }, began)
@@ -187,19 +187,19 @@ priv fn record_unstarted_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.s
 
 /// Stores what a turn had thought and said when it ended and no item has yet. Call it before [[record_turn_end]], which
 /// adds `answer`, so that a turn cut off in the middle keeps the part that came out.
-priv fn record_turn_rest(fx: FalqRuntime, job: agent.TurnJob, track: std.sync.Shared<std.sync.Mutex<TurnTrack>>, is_done: bool, answer: str) needs { std.sys.Fs, std.sys.Clock } {
+priv fn record_turn_rest(fx: FalqRuntime, job: agent.TurnJob, track: std.sync.Shared<std.sync.Mutex<TurnTrack>>, is_done: bool, answer: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let items = std.sync.Shared.with_mutex<TurnTrack, Vec<store.TurnItemRow>>(track) { mut t => t.take_rest(job.turn_id, is_done, answer) }
     store_items(fx.db, fx.telemetry.logs, fx.scrubber, job.thread_id, items)
 }
 
 /// Stores `items` of a thread without the secrets in them.
 priv fn store_items(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     logs: FalqLogs,
     scrubber: std.sync.Shared<std.sync.Mutex<agent.SecretScrubber>>,
     thread_id: str,
     items: Vec<store.TurnItemRow>,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     if items.is_empty() {
         return
     }
@@ -220,14 +220,14 @@ priv fn store_items(
 /// Nothing is stored before its secrets are replaced. `keeps_text` also stores what the model says between tools; without
 /// it that waits for [[record_turn_rest]].
 priv layer TimelineSink(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     logs: FalqLogs,
     thread_id: str,
     turn_id: str,
     scrubber: std.sync.Shared<std.sync.Mutex<agent.SecretScrubber>>,
     track: std.sync.Shared<std.sync.Mutex<TurnTrack>>,
     keeps_text: bool,
-): agent.EventSink needs { agent.EventSink, std.sys.Fs, std.sys.Clock } {
+): agent.EventSink needs { store.FalqDb, agent.EventSink, std.sys.Fs, std.sys.Clock } {
     fn emit(ev: agent.Event) {
         let items = std.sync.Shared.with_mutex<TurnTrack, Vec<store.TurnItemRow>>(track) { mut t => t.absorb(turn_id, ev, keeps_text) }
         store_items(db_ref, logs, scrubber, thread_id, items)
@@ -348,13 +348,13 @@ priv const DISMISSED_ANSWER: str = "\u{0}dismissed"
 priv fn card_key(turn_id: str, call_id: str) -> str { "${turn_id}:${call_id}" }
 
 /// Forgets an answered card. An approval may name no call, and then stands for the one its turn waits on.
-priv fn drop_card(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id: str, call_id: str) needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, ()>(db_ref) { mut s =>
+priv fn drop_card(db_ref: store.Store, turn_id: str, call_id: str) needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< ()>(db_ref) { mut s =>
         let _ = if call_id.is_empty() { (try s.clear_pending_requests_for_turn(turn_id)).is_ok() } else { (try s.resolve_pending_request(card_key(turn_id, call_id))).is_ok() }
     }
 }
 
-priv fn pending_cards(mut s: store.Store, thread_id: str = "") -> Vec<PendingCard> needs { std.sys.Fs } {
+priv fn pending_cards(mut s: store.Store, thread_id: str = "") -> Vec<PendingCard> needs { store.FalqDb, std.sys.Fs } {
     cards_of(s.list_pending_requests(thread_id) ?? [])
 }
 
@@ -370,8 +370,8 @@ priv fn cards_of(rows: Vec<store.PendingRequestRow>) -> Vec<PendingCard> {
 }
 
 /// The card of `kind` that waits on `thread_id`, by the call it names or the first when it names none.
-priv fn waiting_card(fx: FalqRuntime, thread_id: str, kind: str, call_id: str) -> Option<PendingCard> needs { std.sys.Fs } {
-    let cards = std.sync.Shared.with_mutex<store.Store, Vec<PendingCard>>(fx.db) { mut s => pending_cards(mut s, thread_id) }
+priv fn waiting_card(fx: FalqRuntime, thread_id: str, kind: str, call_id: str) -> Option<PendingCard> needs { store.FalqDb, std.sys.Fs } {
+    let cards = store.run_store< Vec<PendingCard>>(fx.db) { mut s => pending_cards(mut s, thread_id) }
     for card in cards {
         if card.kind == kind && (call_id.is_empty() || card.call_id == call_id) { return .Some(card.clone()) }
     }
@@ -410,7 +410,7 @@ priv fn approval_payload_json(p: ApprovalPayload) -> str {
 
 /// Keeps an answered card in the timeline, so that it is still there after a reload. The content stays empty: a client that
 /// does not know the kind then shows nothing.
-priv fn record_answered_card(fx: FalqRuntime, card: PendingCard, outcome: CardOutcome) needs { std.sys.Fs, std.sys.Clock } {
+priv fn record_answered_card(fx: FalqRuntime, card: PendingCard, outcome: CardOutcome) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let clean_payload = redact_json(fx, card.payload_json)
     let clean_answer = redact(fx, outcome.answer)
     let wire = std.json.decode<ApprovalCardWire>(clean_payload) ?? ApprovalCardWire {}
@@ -456,10 +456,10 @@ priv fn record_answered_card(fx: FalqRuntime, card: PendingCard, outcome: CardOu
 }
 
 /// Updates `meta_json` on an existing timeline item, or appends a new row when none exists yet.
-priv fn upsert_card_item(fx: FalqRuntime, item: store.TurnItemRow) needs { std.sys.Fs, std.sys.Clock } {
-    let updated = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-        let params: Vec<bsqlite.OwnedVal> = [db_text(item.meta_json), db_text(item.id)]
-        let n = (try s.db.exec_params("UPDATE turn_items SET meta_json = ? WHERE id = ?", params.view_of())).ok() ?? 0i64
+priv fn upsert_card_item(fx: FalqRuntime, item: store.TurnItemRow) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+    let updated = store.run_store< bool>(fx.db) { mut _s =>
+        let params: Vec<sql.Val> = [db_text(item.meta_json), db_text(item.id)]
+        let n = (try store.db_exec("UPDATE turn_items SET meta_json = ? WHERE id = ?", params.view_of())).ok() ?? 0i64
         n > 0i64
     }
     if !updated {
@@ -468,7 +468,7 @@ priv fn upsert_card_item(fx: FalqRuntime, item: store.TurnItemRow) needs { std.s
 }
 
 /// Keeps each steering message that a turn takes from the control below in the timeline.
-priv layer TimelineSteer(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, logs: FalqLogs, thread_id: str, turn_id: str): agent.TurnControl needs { agent.TurnControl, std.sys.Fs, std.sys.Clock } {
+priv layer TimelineSteer(db_ref: store.Store, logs: FalqLogs, thread_id: str, turn_id: str): agent.TurnControl needs { store.FalqDb, agent.TurnControl, std.sys.Fs, std.sys.Clock } {
     fn is_cancelled() -> bool { agent.TurnControl.is_cancelled() }
 
     fn drain_steer() -> Vec<str> {
@@ -493,11 +493,11 @@ priv layer TimelineSteer(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, l
 /// `agent.RuntimeTurnControl` that also keeps each card in the database for as long as it waits.
 pub layer CardTurnControl(
     rt: agent.TurnRuntime,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     thread_id: str,
     turn_id: str,
-): agent.TurnControl needs { agent.EventSink, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+): agent.TurnControl needs { store.FalqDb, agent.EventSink, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     fn is_cancelled() -> bool { rt.is_cancelled(thread_id) }
 
     fn drain_steer() -> Vec<str> {
@@ -530,7 +530,7 @@ pub layer CardTurnControl(
 }
 
 /// Before the event that announces it, so that whoever hears of a card also finds it.
-priv fn keep_card(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, card: PendingCard) needs { std.sys.Fs } {
+priv fn keep_card(db_ref: store.Store, card: PendingCard) needs { store.FalqDb, std.sys.Fs } {
     let row = store.PendingRequestRow {
         call_id: card_key(card.turn_id, card.call_id),
         thread_id: card.thread_id.clone(),
@@ -539,5 +539,5 @@ priv fn keep_card(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, card: Pe
         payload_json: card.payload_json.clone(),
         created_at: card.created_at,
     }
-    std.sync.Shared.with_mutex<store.Store, ()>(db_ref) { mut s => let _ = (try s.upsert_pending_request(row)).is_ok() }
+    store.run_store< ()>(db_ref) { mut s => let _ = (try s.upsert_pending_request(row)).is_ok() }
 }

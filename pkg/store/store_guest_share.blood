@@ -2,11 +2,11 @@
 namespace store
 
 /// Converges the `guest_shares` and `guest_messages` tables and their indexes. Safe to repeat.
-pub fn converge_guest_share_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS guest_shares (token_hash TEXT PRIMARY KEY, share_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', allow_comments INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0)")?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_guest_shares_thread ON guest_shares(thread_id)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS guest_messages (id TEXT PRIMARY KEY, share_id TEXT NOT NULL, thread_id TEXT NOT NULL, author_name TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at_ms INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_guest_messages_thread ON guest_messages(thread_id, created_at_ms)")?
+pub fn converge_guest_share_schema() needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let _ = db_exec("CREATE TABLE IF NOT EXISTS guest_shares (token_hash TEXT PRIMARY KEY, share_id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', allow_comments INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_guest_shares_thread ON guest_shares(thread_id)")?
+    let _ = db_exec("CREATE TABLE IF NOT EXISTS guest_messages (id TEXT PRIMARY KEY, share_id TEXT NOT NULL, thread_id TEXT NOT NULL, author_name TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at_ms INTEGER NOT NULL)")?
+    let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_guest_messages_thread ON guest_messages(thread_id, created_at_ms)")?
 }
 
 @derive(std.Json, Eq, Show)
@@ -35,7 +35,7 @@ pub struct GuestMessageRow {
 priv const GUEST_SHARE_COLUMNS: str = "token_hash, share_id, thread_id, label, allow_comments, created_at_ms, expires_at_ms, revoked"
 priv const GUEST_MESSAGE_COLUMNS: str = "id, share_id, thread_id, author_name, content, status, created_at_ms"
 
-priv fn decode_guest_share(vals: [bsqlite.OwnedVal]) -> GuestShareRow {
+priv fn decode_guest_share(vals: [sql.Val]) -> GuestShareRow {
     GuestShareRow {
         token_hash: val_text(vals[0]),
         share_id: val_text(vals[1]),
@@ -48,7 +48,7 @@ priv fn decode_guest_share(vals: [bsqlite.OwnedVal]) -> GuestShareRow {
     }
 }
 
-priv fn decode_guest_message(vals: [bsqlite.OwnedVal]) -> GuestMessageRow {
+priv fn decode_guest_message(vals: [sql.Val]) -> GuestMessageRow {
     GuestMessageRow {
         id: val_text(vals[0]),
         share_id: val_text(vals[1]),
@@ -61,8 +61,8 @@ priv fn decode_guest_message(vals: [bsqlite.OwnedVal]) -> GuestMessageRow {
 }
 
 /// Inserts a new guest share link record.
-pub fn Store.create_guest_share(mut s: Store, row: GuestShareRow) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+pub fn Store.create_guest_share(mut s: Store, row: GuestShareRow) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         sql_text(row.token_hash),
         sql_text(row.share_id),
         sql_text(row.thread_id),
@@ -72,66 +72,66 @@ pub fn Store.create_guest_share(mut s: Store, row: GuestShareRow) needs { std.sy
         .Int(row.expires_at_ms),
         sql_bool(row.revoked),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT INTO guest_shares (${GUEST_SHARE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
 
 /// Looks up a guest share link by its hashed bearer token.
-pub fn Store.get_guest_share_by_token_hash(mut s: Store, token_hash: str) -> Option<GuestShareRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(token_hash)]
-    let rs = s.db.query_params(
+pub fn Store.get_guest_share_by_token_hash(mut s: Store, token_hash: str) -> Option<GuestShareRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(token_hash)]
+    let rs = db_query(
         "SELECT ${GUEST_SHARE_COLUMNS} FROM guest_shares WHERE token_hash = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.rows.is_empty() { .None } else { .Some(decode_guest_share(rs.rows[0].vals.view_of())) }
+    if rs.items.is_empty() { .None } else { .Some(decode_guest_share(rs.items[0].vals.view_of())) }
 }
 
 /// Lists guest share links for `thread_id`, or all links when `thread_id` is empty, newest first.
-pub fn Store.list_guest_shares(mut s: Store, thread_id: str = "") -> Vec<GuestShareRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.list_guest_shares(mut s: Store, thread_id: str = "") -> Vec<GuestShareRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let rs = if thread_id.is_empty() {
-        s.db.query_params(
+        db_query(
             "SELECT ${GUEST_SHARE_COLUMNS} FROM guest_shares ORDER BY created_at_ms DESC",
             [],
         )?
     } else {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-        s.db.query_params(
+        let params: Vec<sql.Val> = [sql_text(thread_id)]
+        db_query(
             "SELECT ${GUEST_SHARE_COLUMNS} FROM guest_shares WHERE thread_id = ? ORDER BY created_at_ms DESC",
             params.view_of(),
         )?
     }
-    [decode_guest_share(r.vals.view_of()) for r in rs.rows]
+    [decode_guest_share(r.vals.view_of()) for r in rs.items]
 }
 
 /// Lists all active (non-revoked) guest share links across all threads, newest first.
-pub fn Store.list_all_guest_shares(mut s: Store) -> Vec<GuestShareRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = s.db.query_params(
+pub fn Store.list_all_guest_shares(mut s: Store) -> Vec<GuestShareRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let rs = db_query(
         "SELECT ${GUEST_SHARE_COLUMNS} FROM guest_shares WHERE revoked = 0 ORDER BY created_at_ms DESC",
         [],
     )?
-    [decode_guest_share(r.vals.view_of()) for r in rs.rows]
+    [decode_guest_share(r.vals.view_of()) for r in rs.items]
 }
 
 /// Marks a guest share link revoked by its `share_id`; returns false when unknown or already revoked.
-pub fn Store.revoke_guest_share(mut s: Store, share_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(share_id)]
-    s.db.exec_params(
+pub fn Store.revoke_guest_share(mut s: Store, share_id: str) -> bool needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(share_id)]
+    db_exec(
         "UPDATE guest_shares SET revoked = 1 WHERE share_id = ? AND revoked = 0",
         params.view_of(),
     )? > 0i64
 }
 
 /// Marks a guest share link revoked by its `share_id` without requiring a thread id; returns false when unknown or already revoked.
-pub fn Store.revoke_guest_share_by_id(mut s: Store, share_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.revoke_guest_share_by_id(mut s: Store, share_id: str) -> bool needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.revoke_guest_share(share_id)?
 }
 
 /// Stores a guest comment message for a shared thread.
-pub fn Store.add_guest_message(mut s: Store, msg: GuestMessageRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.add_guest_message(mut s: Store, msg: GuestMessageRow) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let st = if msg.status.is_empty() { "pending" } else { msg.status }
-    let params: Vec<bsqlite.OwnedVal> = [
+    let params: Vec<sql.Val> = [
         sql_text(msg.id),
         sql_text(msg.share_id),
         sql_text(msg.thread_id),
@@ -140,34 +140,34 @@ pub fn Store.add_guest_message(mut s: Store, msg: GuestMessageRow) needs { std.s
         sql_text(st),
         .Int(msg.created_at_ms),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT INTO guest_messages (${GUEST_MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
 
 /// Lists guest messages for `thread_id`, optionally filtered by `status`, oldest first.
-pub fn Store.list_guest_messages(mut s: Store, thread_id: str, status: str = "") -> Vec<GuestMessageRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.list_guest_messages(mut s: Store, thread_id: str, status: str = "") -> Vec<GuestMessageRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let rs = if status.is_empty() {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-        s.db.query_params(
+        let params: Vec<sql.Val> = [sql_text(thread_id)]
+        db_query(
             "SELECT ${GUEST_MESSAGE_COLUMNS} FROM guest_messages WHERE thread_id = ? ORDER BY created_at_ms ASC",
             params.view_of(),
         )?
     } else {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(status)]
-        s.db.query_params(
+        let params: Vec<sql.Val> = [sql_text(thread_id), sql_text(status)]
+        db_query(
             "SELECT ${GUEST_MESSAGE_COLUMNS} FROM guest_messages WHERE thread_id = ? AND status = ? ORDER BY created_at_ms ASC",
             params.view_of(),
         )?
     }
-    [decode_guest_message(r.vals.view_of()) for r in rs.rows]
+    [decode_guest_message(r.vals.view_of()) for r in rs.items]
 }
 
 /// Updates the moderation status of a guest message (`"pending"`, `"approved"`, `"rejected"`, etc.).
-pub fn Store.update_guest_message_status(mut s: Store, id: str, status: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(status), sql_text(id)]
-    s.db.exec_params(
+pub fn Store.update_guest_message_status(mut s: Store, id: str, status: str) -> bool needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(status), sql_text(id)]
+    db_exec(
         "UPDATE guest_messages SET status = ? WHERE id = ?",
         params.view_of(),
     )? > 0i64

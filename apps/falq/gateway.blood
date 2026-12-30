@@ -133,7 +133,7 @@ priv fn terminal_protocol(req: http.Request) -> str {
 /// Terminal sockets take the API credentials, a session cookie among them. Browsers cannot set headers on a WebSocket, so the
 /// token may also arrive as a [[bearer_protocol]], never in the URL, which ends up in logs. Node
 /// tokens are refused: a node must not get a shell here.
-priv fn terminal_authorized(req: http.Request, access_key: str, jwt_secret: str, limiter: ClientLimiter, sessions: SessionVerifier, now_ms: i64) -> bool needs { std.sys.Fs } {
+priv fn terminal_authorized(req: http.Request, access_key: str, jwt_secret: str, limiter: ClientLimiter, sessions: SessionVerifier, now_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
     if access_key.is_empty() || token_authorizes(upgrade_token(req), access_key, jwt_secret, now_ms / 1000i64) {
         return true
     }
@@ -176,11 +176,11 @@ pub layer FalqGateway(
     jwt_secret: str,
     limiter: ClientLimiter,
     m: FalqMetrics,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     sessions: SessionVerifier,
     ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
     lane: std.sync.Channel<UpgradedConn>,
-): http.Exchange needs { http.Exchange, std.sys.Clock, std.sys.Net, std.sys.Fs } {
+): http.Exchange needs { store.FalqDb, http.Exchange, std.sys.Clock, std.sys.Net, std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         b.add(.Get, "/api/v1/tunnel/ws", ROUTE_TUNNEL_WS, http.RoutePolicy { route_kind: .Upgrade })?
@@ -263,8 +263,8 @@ pub layer FalqGateway(
     ..
 }
 
-priv fn machine_disabled(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, machine_id: str) -> bool needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
+priv fn machine_disabled(db_ref: store.Store, machine_id: str) -> bool needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< bool>(db_ref, { mut s =>
         try {
             for row in s.list_machines()? {
                 if row.id == machine_id {
@@ -479,11 +479,11 @@ priv const FIRST_TERMINAL_THREADS: i64 = 20i64
 
 /// Where a person most likely opens a terminal first: where the latest thread works, else the latest project, else `fallback`.
 /// "" when none of them is there.
-priv fn first_terminal_dir(fx: FalqRuntime, fallback: str) -> str needs { std.sys.Fs } {
-    let latest = std.sync.Shared.with_mutex<store.Store, Vec<(store.ThreadRow, Option<store.ThreadLineage>)>>(fx.db) { mut s => s.list_threads_with_lineage(false, FIRST_TERMINAL_THREADS) ?? [] }
+priv fn first_terminal_dir(fx: FalqRuntime, fallback: str) -> str needs { store.FalqDb, std.sys.Fs } {
+    let latest = store.run_store< Vec<(store.ThreadRow, Option<store.ThreadLineage>)>>(fx.db) { mut s => s.list_threads_with_lineage(false, FIRST_TERMINAL_THREADS) ?? [] }
     let dirs = [t.cwd.clone() for (t, _) in latest if t.machine_id.is_empty() || t.machine_id == "local"]
     // The last changed come first.
-    for p in projects_of(fx.db, fx.readers) { if is_local(p) && p.id != SCRATCH_PROJECT { dirs.push(p.cwd.clone()) } }
+    for p in projects_of(fx.db) { if is_local(p) && p.id != SCRATCH_PROJECT { dirs.push(p.cwd.clone()) } }
     dirs.push(fallback.clone())
     for dir in dirs {
         if std.path.is_abs(dir) && (try std.sys.Fs.stat(dir)) is .Ok(st) && st.kind == .Dir { return dir.clone() }
@@ -492,7 +492,7 @@ priv fn first_terminal_dir(fx: FalqRuntime, fallback: str) -> str needs { std.sy
 }
 
 /// Starts the idle shell of the first terminal, before anybody asks for one.
-priv fn prewarm_first_terminal(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, watch_dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, pty.PtySys, std.os.Libc, std.sys.Random } {
+priv fn prewarm_first_terminal(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, watch_dir: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, pty.PtySys, std.os.Libc, std.sys.Random } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     let dir = first_terminal_dir(fx, watch_dir)
@@ -544,10 +544,10 @@ priv fn serve_lane(
     ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     wake: std.sync.Shared<std.sync.Channel<bool>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     loop {
         let next: Result<UpgradedConn, std.sync.ChannelClosed> = try lane.recv()
         match move next {
@@ -570,10 +570,10 @@ pub fn run_socket_workers(
     ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     wake: std.sync.Shared<std.sync.Channel<bool>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         for _ in 0u64..MAX_WS_SESSIONS {

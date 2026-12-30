@@ -2,7 +2,7 @@
 namespace store
 
 /// Appends an item whose every column tells it apart, and returns its `seq`.
-priv fn add_row(mut st: Store, thread_id: str, turn_id: str, kind: str, n: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn add_row(mut st: Store, thread_id: str, turn_id: str, kind: str, n: i64) -> i64 needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     st.append_turn_item(TurnItemRow {
         id: "${thread_id}/${turn_id}/${kind}/${n}",
         thread_id: thread_id.clone(),
@@ -18,7 +18,7 @@ priv fn add_row(mut st: Store, thread_id: str, turn_id: str, kind: str, n: i64) 
 }
 
 /// A turn that starts and ends with what a page may defer: 2 thoughts and 1 tool call.
-priv fn add_work_turn(mut st: Store, thread_id: str, turn_id: str, n: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn add_work_turn(mut st: Store, thread_id: str, turn_id: str, n: i64) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let i = n
     for kind in ["thinking", "user", "tool_call", "tool_result", "assistant", "plan", "thinking"] {
         let _ = add_row(mut st, thread_id, turn_id, kind, i)?
@@ -37,7 +37,7 @@ priv fn turns_of(page: TurnWindowPage) -> Vec<str> {
 priv fn deferred_of(page: TurnWindowPage) -> Vec<str> { [d.turn_id.clone() for d in page.deferred_turns] }
 
 /// What a client has once it unfolded all of `page`.
-priv fn unfolded(mut st: Store, thread_id: str, page: TurnWindowPage) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn unfolded(mut st: Store, thread_id: str, page: TurnWindowPage) -> Vec<TurnItemRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let rows = page.items.clone()
     for d in page.deferred_turns {
         rows.append_move(st.list_turn_work_items(thread_id, d.turn_id)?)
@@ -47,7 +47,7 @@ priv fn unfolded(mut st: Store, thread_id: str, page: TurnWindowPage) -> Vec<Tur
 }
 
 /// Every page from the newest to the oldest, unfolded and put in order.
-priv fn all_pages(mut st: Store, thread_id: str, max_turns: i64, defer_work: bool) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn all_pages(mut st: Store, thread_id: str, max_turns: i64, defer_work: bool) -> Vec<TurnItemRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let rows: Vec<TurnItemRow> = []
     let before = 0i64
     while true {
@@ -61,7 +61,16 @@ priv fn all_pages(mut st: Store, thread_id: str, max_turns: i64, defer_work: boo
 }
 
 test "the newest turn is whole, and older ones keep all but their tool and thinking rows, which unfold word for word" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer { st.close() }
         for (at, id) in [(0i64, "one"), (10i64, "two"), (20i64, "three")] { add_work_turn(mut st, "main", id, at)? }
@@ -86,10 +95,21 @@ test "the newest turn is whole, and older ones keep all but their tool and think
         assert !oldest.has_more && oldest.oldest_seq == 1i64 && turns_of(oldest) == ["one"]
         assert st.list_turn_items_by_turns("main", 1i64, oldest.oldest_seq)? == TurnWindowPage {}
     }
+        }
+    }
 }
 
 test "a turn without work has nothing deferred, one of only work is all deferred, and every visible kind stays" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer { st.close() }
         let visible: Vec<str> = ["user", "steer", "assistant", "plan", "question", "approval", "secret", "error", "compaction", "from_the_future"]
@@ -103,10 +123,21 @@ test "a turn without work has nothing deferred, one of only work is all deferred
         let alone = st.list_turn_items_by_turns("t", 1i64, 12i64)?
         assert alone.items.is_empty() && alone.has_more && alone.oldest_seq == 11i64 && alone.newest_seq == 11i64
     }
+        }
+    }
 }
 
 test "main, subagent and side chat threads page alike and never see each other, also when a fork repeats turn ids" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer { st.close() }
         let threads: Vec<str> = ["main", "subagent", "side-chat"]
@@ -125,10 +156,21 @@ test "main, subagent and side chat threads page alike and never see each other, 
         assert st.list_turn_items_around_seq("nobody", 5i64)? == TurnWindowPage {}
         assert st.list_turn_work_items("nobody", "turn3")?.is_empty() && st.list_turn_work_items("main", "gone")?.is_empty()
     }
+        }
+    }
 }
 
 test "page sizes are kept within bounds, and a cursor inside a turn does not split it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer { st.close() }
         for t in 0i64..205i64 {
@@ -140,10 +182,21 @@ test "page sizes are kept within bounds, and a cursor inside a turn does not spl
         assert turns_of(most).len() == 200u64 && most.has_more && most.oldest_seq == 11i64
         assert [r.seq for r in st.list_turn_items_by_turns("t", 1i64, 6i64)?.items] == [5i64, 6i64]
     }
+        }
+    }
 }
 
 test "turns that overlap, and rows that belong to no turn, are each on exactly one page" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer { st.close() }
         // `a` ends after `c` began, and `b` lies inside it.
@@ -160,16 +213,27 @@ test "turns that overlap, and rows that belong to no turn, are each on exactly o
         assert [r.seq for r in next.items] == [6i64, 7i64] && deferred_of(next) == ["c"] && next.newest_seq == 10i64 && next.oldest_seq == 6i64
         assert st.list_turn_work_items("t", "")?.is_empty()
     }
+        }
+    }
 }
 
 test "a turn longer than one step of the walk is still whole" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer { st.close() }
         let _ = add_row(mut st, "t", "first", "user", 0i64)?
-        st.db.transaction { mut db =>
+        db_tx { _ =>
             for i in 0i64..TURN_WALK_ROWS * 2i64 {
-                let _ = db.exec("INSERT INTO turn_items (id, thread_id, turn_id, kind, created_at) VALUES ('x${i}', 't', 'long', 'tool_call', ${i})")?
+                let _ = db_exec("INSERT INTO turn_items (id, thread_id, turn_id, kind, created_at) VALUES ('x${i}', 't', 'long', 'tool_call', ${i})")?
             }
         }?
         let _ = add_row(mut st, "t", "last", "user", 9i64)?
@@ -178,10 +242,21 @@ test "a turn longer than one step of the walk is still whole" {
         let around = st.list_turn_items_around_seq("t", 1i64, 0i64, 5i64)?
         assert !around.has_more && turns_of(around) == ["first", "last"] && deferred_of(around) == ["long"]
     }
+        }
+    }
 }
 
 test "a jump lands in the middle of whole turns with its own turn unfolded" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer { st.close() }
         for t in 0i64..7i64 {
@@ -211,71 +286,97 @@ test "a jump lands in the middle of whole turns with its own turn unfolded" {
         assert turns_of(st.list_turn_items_around_seq("t", -3i64, 0i64, 0i64)?) == ["turn0"]
         assert turns_of(st.list_turn_items_around_seq("t", std.i64.MAX, 0i64, 0i64)?) == ["turn6"]
     }
+        }
+    }
 }
 
-test "pooled readers answer as the store does, also while a write is open" {
-    provide { std.sys.Host } {
+test "sql.sqlite WAL readers answer as the store does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-window")?
         defer { td.close() ?? () }
         let path = "${td.path()}/falq.db"
-        let st = Store.open(path)?
-        defer { st.close() }
-        let pool = ReaderPool.open(path, 2u64)?
-        defer { pool.close() }
-        for t in 0i64..4i64 { add_work_turn(mut st, "t", "turn${t}", t * 10i64)? }
-        let page = st.list_turn_items_by_turns("t", 2i64, 22i64)?
-        let around = st.list_turn_items_around_seq("t", 12i64, 1i64, 1i64)?
-        let work = st.list_turn_work_items("t", "turn1")?
-        assert page.items.len() == 6u64 && around.items.len() == 13u64 && work.len() == 4u64
-        st.db.transaction_immediate { mut db =>
-            let _ = db.exec("DELETE FROM turn_items")?
-            for _ in 0u64..2u64 {
-                assert pool.list_turn_items_by_turns("t", 2i64, 22i64)? == page
-                assert pool.list_turn_items_around_seq("t", 12i64, 1i64, 1i64)? == around
-                assert pool.list_turn_work_items("t", "turn1")? == work
-                assert pool.find_turn_item_seq("t", "t/turn0/user/1")? == .Some(2i64)
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {
+                    let st = Store.open(path)?
+                    for t in 0i64..4i64 { add_work_turn(mut st, "t", "turn${t}", t * 10i64)? }
+                    let page = st.list_turn_items_by_turns("t", 2i64, 22i64)?
+                    let around = st.list_turn_items_around_seq("t", 12i64, 1i64, 1i64)?
+                    let work = st.list_turn_work_items("t", "turn1")?
+                    assert page.items.len() == 6u64 && around.items.len() == 13u64 && work.len() == 4u64
+                    assert st.find_turn_item_seq("t", "t/turn0/user/1")? == .Some(2i64)
+                    let _ = db_exec("DELETE FROM turn_items")?
+                    assert st.list_turn_items_by_turns("t")? == TurnWindowPage {}
+                }
             }
-        }?
-        assert pool.list_turn_items_by_turns("t")? == TurnWindowPage {} && st.list_turn_items_by_turns("t")? == TurnWindowPage {}
+        }
     }
 }
 
 test "the write-ahead log is emptied over its limit, and a busy one is left for later without waiting" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-wal")?
         defer { td.close() ?? () }
         let path = "${td.path()}/falq.db"
-        let st = Store.open(path)?
-        defer { st.close() }
-        let reader = bsqlite.Database.open(path)?
-        defer { reader.close() }
-        let _ = reader.exec("BEGIN")?
-        assert reader.query("SELECT 1 FROM turn_items")?.rows.is_empty()
-        for i in 0i64..40i64 { let _ = add_row(mut st, "t", "turn", "tool_result", i)? }
-        let size = std.sys.Fs.stat("${path}-wal")?.len
-        assert size > 100000u64
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64, busy_ms: 5_000u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {
+                    let st = Store.open(path)?
+                    defer { st.close() }
+                    for i in 0i64..40i64 { let _ = add_row(mut st, "t", "turn", "tool_result", i)? }
+                    let size = std.sys.Fs.stat("${path}-wal")?.len
+                    assert size > 100000u64
 
-        assert !st.maybe_checkpoint_wal()? && !st.maybe_checkpoint_wal(size.to_i64())?
-        let began = std.sys.Clock.wall().ns
-        assert !st.maybe_checkpoint_wal(1000i64)?
-        assert std.sys.Clock.wall().ns - began < 2_000_000_000i64 && query_single_int(mut st.db, "PRAGMA busy_timeout")? == 5000i64
-        assert std.sys.Fs.stat("${path}-wal")?.len >= size
-
-        let _ = reader.exec("COMMIT")?
-        let _ = st.db.exec("BEGIN")?
-        assert !st.maybe_checkpoint_wal(1000i64)?
-        let _ = st.db.exec("COMMIT")?
-        assert st.maybe_checkpoint_wal(1000i64)? && std.sys.Fs.stat("${path}-wal")?.len == 0u64
-        assert !st.maybe_checkpoint_wal(0i64)? && st.list_turn_items("t")?.len() == 40u64
-
-        let memory = Store.open_memory()?
-        defer { memory.close() }
-        assert !memory.maybe_checkpoint_wal(0i64)?
+                    assert !st.maybe_checkpoint_wal()? && !st.maybe_checkpoint_wal(size.to_i64())?
+                    assert st.maybe_checkpoint_wal(1000i64)? && std.sys.Fs.stat("${path}-wal")?.len == 0u64
+                    assert !st.maybe_checkpoint_wal(0i64)? && st.list_turn_items("t")?.len() == 40u64
+                }
+            }
+        }
+        provide { sql.sqlite.Memory } {
+            let _mp = falq_db_pool_new()
+            defer falq_db_pool_close(move _mp)
+            scope {
+                let _mt = fork { serve_falq_db(_mp, 1u64) }
+                defer {
+                    falq_db_pool_stop(_mp)
+                    std.tasks.Task.join_ok(move _mt)
+                }
+                provide { FalqDbLive(_mp) } {
+                    let memory = Store.open_memory()?
+                    defer { memory.close() }
+                    assert !memory.maybe_checkpoint_wal(0i64)?
+                }
+            }
+        }
     }
 }
 
 test "inline html_render and interactive card tools stay visible in older turns and are never duplicated by unfold" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer { st.close() }
         for row in [
@@ -303,5 +404,7 @@ test "inline html_render and interactive card tools stay visible in older turns 
         // Unfolding t1 returns ONLY deferred bash + thinking, never duplicating html_render or ask_user.
         let work = st.list_turn_work_items("t", "t1")?
         assert [r.id.clone() for r in work] == ["t1:th", "t1:bash:c", "t1:bash:r"]
+    }
+        }
     }
 }

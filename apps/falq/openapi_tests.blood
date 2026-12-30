@@ -135,7 +135,7 @@ test "the OpenAPI document is JSON with routes of every contract and of the edge
 
 test "no route is dropped: the list holds every contract and the edge, and the document one operation for each" {
     let endpoints = all_api_endpoints()
-    assert endpoints.len() == FalqApi.Http.contract().endpoints.len() + FalqOpsApi.Http.contract().endpoints.len() + FalqWebApi.Http.contract().endpoints.len() + FalqScmApi.Http.contract().endpoints.len() + 22u64
+    assert endpoints.len() == FalqApi.Http.contract().endpoints.len() + FalqOpsApi.Http.contract().endpoints.len() + FalqWebApi.Http.contract().endpoints.len() + FalqScmApi.Http.contract().endpoints.len() + 47u64
     let doc = std.json.Value.parse(build_openapi_json())?
     let routes: Vec<str> = []
     for ep in endpoints {

@@ -187,9 +187,9 @@ priv fn local_project(id: str, name: str, cwd: str, now_ms: i64) -> store.Projec
 }
 
 /// Stores the project and tells every client.
-priv fn save_and_announce(fx: FalqRuntime, row: store.ProjectRow) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { bsqlite.Error } {
+priv fn save_and_announce(fx: FalqRuntime, row: store.ProjectRow) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { sql.Error } {
     // Published before the store is free again, so events come in the order of the writes.
-    std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         let done = try s.upsert_project(row)
         if done.is_ok() { publish_project(fx, row) }
         done
@@ -201,7 +201,7 @@ priv fn publish_project(fx: FalqRuntime, row: store.ProjectRow) needs { std.sys.
 }
 
 /// A new directory with an empty git repository, as a project.
-priv fn create_project(fx: FalqRuntime, body: ProjectCreateRequest) -> store.ProjectRow needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+priv fn create_project(fx: FalqRuntime, body: ProjectCreateRequest) -> store.ProjectRow needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     if !body.machine_id.is_empty() && body.machine_id != "local" {
         fail answered(400u16, "remote_machine", "a directory can only be made on this machine, not on '${body.machine_id}'")
     }
@@ -226,20 +226,20 @@ priv fn scratch_name(p: store.ProjectRow) -> str {
 }
 
 /// Gives a scratch project that an earlier version made its present name.
-priv fn rename_old_scratch(mut s: store.Store) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn rename_old_scratch(mut s: store.Store) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let .Some(p) = s.get_project(SCRATCH_PROJECT)? else { return }
     let name = scratch_name(p)
     if p.name != name { s.upsert_project(store.ProjectRow { name: name, updated_at: wall_ms(), ..p })? }
 }
 
 /// The project of threads that have none of their own, with its directory.
-priv fn ensure_scratch_project(fx: FalqRuntime) -> store.ProjectRow needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+priv fn ensure_scratch_project(fx: FalqRuntime) -> store.ProjectRow needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     let root = scratch_root(fx)
     if root.is_empty() {
         fail answered(400u16, "no_scratch_dir", "set [workspace] scratch_dir")
     }
     let dir = ensure_dir(root)?
-    let known = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(fx.db) { mut s => try s.get_project(SCRATCH_PROJECT) }
+    let known = store.run_store< Result<Option<store.ProjectRow>, sql.Error>>(fx.db) { mut s => try s.get_project(SCRATCH_PROJECT) }
     let found = try { known? } catch { e => fail store_failed(e) }
     let now_ms = wall_ms()
     let row = local_project(SCRATCH_PROJECT, SCRATCH_NAME, dir, now_ms)
@@ -271,12 +271,12 @@ priv fn is_same_dir(a: str, b: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Makes the folder of a thread that is to work in the scratch workspace itself, and returns it; "" for any other thread.
-priv fn claim_scratch_dir(fx: FalqRuntime, t: store.ThreadRow) -> Result<str, str> needs { std.sys.Fs } {
+priv fn claim_scratch_dir(fx: FalqRuntime, t: store.ThreadRow) -> Result<str, str> needs { store.FalqDb, std.sys.Fs } {
     let root = scratch_root(fx)
     if root.is_empty() || t.id.is_empty() || t.cwd.is_empty() || !(t.machine_id.is_empty() || t.machine_id == "local") || !is_same_dir(t.cwd, root) {
         return .Ok("")
     }
-    let is_side = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (s.get_thread_lineage(t.id) ?? .None) is .Some(l) && l.is_side_chat }
+    let is_side = store.run_store< bool>(fx.db) { mut s => (s.get_thread_lineage(t.id) ?? .None) is .Some(l) && l.is_side_chat }
     if is_side { return .Ok("") }
     let dir = std.path.join(root, scratch_dir_name(t.id))
     if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) { return .Err("cannot make '${dir}': ${e.kind.message()}") }
@@ -286,7 +286,7 @@ priv fn claim_scratch_dir(fx: FalqRuntime, t: store.ThreadRow) -> Result<str, st
 }
 
 /// Stores `row`, and `own_dir`, unless it is "", as the folder made for it.
-priv fn save_thread_in(mut s: store.Store, row: store.ThreadRow, own_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn save_thread_in(mut s: store.Store, row: store.ThreadRow, own_dir: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     s.upsert_thread(row)?
     if own_dir.is_empty() { return }
     let lineage: store.ThreadLineage = (s.get_thread_lineage(row.id)?) ?? store.ThreadLineage { thread_id: row.id.clone() }
@@ -333,12 +333,12 @@ priv fn dir_suffix(cwd: str, want_norm: str, want_real: str) -> Option<str> need
 
 /// The local threads that work in `dir` or below it, as `(thread_id, relative_suffix)` pairs
 /// computed before any rename so symlinked cwds never slice against the wrong prefix.
-priv fn threads_in_dir(mut s: store.Store, dir: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn threads_in_dir(mut s: store.Store, dir: str) -> Vec<(str, str)> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let want_norm = std.path.normalize(dir)
     let want_real = resolved_dir_path(dir)
-    let rs = s.db.query("SELECT id, cwd, machine_id FROM threads WHERE (machine_id = '' OR machine_id = 'local') AND cwd != ''")?
+    let rs = store.db_query("SELECT id, cwd, machine_id FROM threads WHERE (machine_id = '' OR machine_id = 'local') AND cwd != ''")?
     let out: Vec<(str, str)> = []
-    for r in rs.rows {
+    for r in rs.items {
         let cwd = cell_text(r.vals[1])
         if dir_suffix(cwd, want_norm, want_real) is .Some(suffix) {
             out.push((cell_text(r.vals[0]), suffix))
@@ -362,11 +362,11 @@ priv fn scratch_child_owner(fx: FalqRuntime, cwd: str) -> str needs { std.sys.Fs
 }
 
 /// Deletes the scratch folder of a deleted local thread, unless another local thread or project works there too.
-priv fn drop_scratch_dir(fx: FalqRuntime, dir: str, machine_id: str = "") needs { std.sys.Fs } {
+priv fn drop_scratch_dir(fx: FalqRuntime, dir: str, machine_id: str = "") needs { store.FalqDb, std.sys.Fs } {
     if !machine_id.is_empty() && machine_id != "local" { return }
     if !is_scratch_child(fx, dir) { return }
     let target = resolved_dir_path(dir)
-    let in_use = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let in_use = store.run_store< bool>(fx.db) { mut s =>
         // Kept when nobody can tell; pass `dir` so both symlinked and resolved paths are matched.
         let threads = threads_in_dir(mut s, dir) ?? return true
         let projects = s.list_projects() ?? return true
@@ -406,9 +406,9 @@ priv fn move_dir(from: str, to: str) -> Result<str, str> needs { std.sys.Fs, std
 }
 
 /// Makes a project of the scratch folder of a thread: moves it to where projects go, and the threads in it along with it.
-priv fn promote_scratch_thread(fx: FalqRuntime, thread_id: str) -> store.ProjectRow needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } fails { http.Answered } {
+priv fn promote_scratch_thread(fx: FalqRuntime, thread_id: str) -> store.ProjectRow needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } fails { http.Answered } {
     let t = existing_thread(fx, thread_id)?
-    let lineage = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadLineage>>(fx.db) { mut s => s.get_thread_lineage(thread_id) ?? .None }
+    let lineage = store.run_store< Option<store.ThreadLineage>>(fx.db) { mut s => s.get_thread_lineage(thread_id) ?? .None }
     if lineage is .Some(l) && l.is_side_chat {
         fail answered(409u16, "side_chat", "a side chat works in the folder of its parent")
     }
@@ -421,7 +421,7 @@ priv fn promote_scratch_thread(fx: FalqRuntime, thread_id: str) -> store.Project
     if !why.is_empty() { fail answered(409u16, "thread_busy", why) }
     defer release_leases(fx, holder)
     // Re-read threads (with precomputed suffixes) and active turns under the exclusive lease before moving.
-    let found = std.sync.Shared.with_mutex<store.Store, Result<Vec<(str, str)>, bsqlite.Error>>(fx.db) { mut s => try threads_in_dir(mut s, from) }
+    let found = store.run_store< Result<Vec<(str, str)>, sql.Error>>(fx.db) { mut s => try threads_in_dir(mut s, from) }
     let threads = try { found? } catch { e => fail store_failed(e) }
     for (id, _) in threads {
         // Also one that is being cancelled: its tools still write to the folder.
@@ -444,7 +444,7 @@ priv fn promote_scratch_thread(fx: FalqRuntime, thread_id: str) -> store.Project
     let title = t.title.trim()
     let row = local_project(fresh_slug("project"), if title.is_empty() { last_part(to) } else { title }, to, wall_ms())
     // Published before the store is free again, so events come in the order of the writes, but only once they all stand.
-    let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         let done = try save_promoted(mut s, row, threads, from, to)
         if done.is_ok() {
             publish_project(fx, row)
@@ -467,18 +467,11 @@ priv fn promote_scratch_thread(fx: FalqRuntime, thread_id: str) -> store.Project
 }
 
 /// Stores the project of a promoted scratch folder and moves its threads, all or nothing.
-priv fn save_promoted(mut s: store.Store, project: store.ProjectRow, threads: Vec<(str, str)>, from: str, to: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = s.db.exec("BEGIN IMMEDIATE")?
-    try {
+priv fn save_promoted(mut s: store.Store, project: store.ProjectRow, threads: Vec<(str, str)>, from: str, to: str) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.db_tx { _ =>
         s.upsert_project(project)?
         move_threads(mut s, threads, from, to)?
-        let _ = s.db.exec("COMMIT")?
-    } catch {
-        e => {
-            let _ = (try s.db.exec("ROLLBACK")).is_ok()
-            fail e
-        }
-    }
+    }?
 }
 
 /// Makes the first free one of `name`, `name-2` and so on under [[projects_root]].
@@ -497,7 +490,7 @@ priv fn claim_free_dir(fx: FalqRuntime, name: str) -> str needs { std.sys.Fs } f
 
 /// Has the threads that worked in `from` work in `to`, using suffixes computed before the move.
 /// Their checkpoints name the real paths of worktrees, which may lie below `from`.
-priv fn move_threads(mut s: store.Store, entries: Vec<(str, str)>, from: str, to: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn move_threads(mut s: store.Store, entries: Vec<(str, str)>, from: str, to: str) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let (from_norm, from_real, to_real) = (std.path.normalize(from), resolved_dir_path(from), resolved_dir_path(to))
     for (id, suffix) in entries {
         if (s.get_thread(id)?) is .None { continue }
@@ -505,8 +498,8 @@ priv fn move_threads(mut s: store.Store, entries: Vec<(str, str)>, from: str, to
         if s.get_thread_lineage(id)? is .Some(l) { s.set_thread_lineage(store.ThreadLineage { worktree_path: "", ..l.clone() })? }
         for r in s.list_vcs_checkpoints(id)? {
             let .Some(below) = dir_suffix(r.cwd, from_norm, from_real) else { continue }
-            let moved: Vec<bsqlite.OwnedVal> = [db_text("${to_real}${below}"), db_text(r.turn_id)]
-            let _ = s.db.exec_params("UPDATE vcs_checkpoints SET cwd = ? WHERE turn_id = ?", moved.view_of())?
+            let moved: Vec<sql.Val> = [db_text("${to_real}${below}"), db_text(r.turn_id)]
+            let _ = store.db_exec("UPDATE vcs_checkpoints SET cwd = ? WHERE turn_id = ?", moved.view_of())?
         }
     }
 }
@@ -672,7 +665,7 @@ priv layer CloneProcess(
 }
 
 /// Clones the next repository that waits, and makes a project of it. False when none waits.
-priv fn run_next_clone(fx: FalqRuntime, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv fn run_next_clone(fx: FalqRuntime, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let .Some(job) = take_clone(fx) else { return false }
     announce_clone(fx, job, "cloning")
     let cloned: Result<str, store.ScmError> = provide { RuntimeProcessTracker(fx.processes, fx.children, "clone:${job.id}") } {
@@ -704,7 +697,7 @@ priv fn run_next_clone(fx: FalqRuntime, stop: std.sync.Shared<std.sync.Atomic<bo
 }
 
 /// Clones what is asked for until `stop` is set. Whatever still waits then loses its empty directory.
-priv fn clone_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.SseHub, agent.LiveFanout } {
+priv fn clone_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, http.SseHub, agent.LiveFanout } {
     std.tasks.parallel_for(CLONE_WORKERS) { _ =>
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)

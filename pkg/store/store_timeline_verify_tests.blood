@@ -68,23 +68,23 @@ priv struct PagingModel {
     pub page_turns: i64 = 1i64
 }
 
-/// Opens a store for the steps of one test; [[close_paged_store]] closes it. A model state cannot own one, and opening one for
-/// each step takes longer than all else together.
-priv fn open_paged_store() -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
-    match std.hot.try_box_new<Store>(Store.open_memory()?) {
+priv fn box_paged_pool(move sp: std.sync.Shared<FalqDbPool>) -> u64 fails { sql.Error } {
+    match std.hot.try_box_new<std.sync.Shared<FalqDbPool>>(move sp) {
         .Ok(h) => h
-        .Err(st) => {
-            Store.close(move st)
-            fail bsqlite.Error.Usage
+        .Err(s) => {
+            std.sync.Shared.release_with<FalqDbPool>(move s, { move p => falq_db_pool_close(move p) })
+            fail sql.Error.Usage
         }
     }
 }
 
-priv fn close_paged_store(h: u64) needs { std.sys.Fs } {
-    if std.hot.try_box_take<Store>(h) is .Some(st) { Store.close(move st) }
+priv fn close_paged_pool(h: u64) {
+    if std.hot.try_box_take<std.sync.Shared<FalqDbPool>>(h) is .Some(s) {
+        std.sync.Shared.release_with<FalqDbPool>(move s, { move p => falq_db_pool_close(move p) })
+    }
 }
 
-priv fn append_paged_turn(mut st: Store, turn: str, kinds: Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn append_paged_turn(mut st: Store, turn: str, kinds: Vec<str>) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     for thread in [PAGED_FORK, PAGED_THREAD] {
         for kind in kinds {
             let _ = st.append_turn_item(TurnItemRow { id: "${thread}:${turn}:${kind}", thread_id: thread.clone(), turn_id: turn.clone(), kind: kind.clone(), content: "${thread} ${turn} ${kind}", created_at: 1i64 })?
@@ -101,7 +101,7 @@ priv fn first_of(rows: [TurnItemRow], turn: str) -> i64 {
 priv fn is_work(r: TurnItemRow) -> bool { r.kind == "thinking" || r.kind == "tool_call" || r.kind == "tool_result" }
 
 /// Fetches the next page and says what is wrong with it.
-priv fn page_older(mut st: Store, mut c: PagingClient, model: PagingModel, rows: [TurnItemRow]) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn page_older(mut st: Store, mut c: PagingClient, model: PagingModel, rows: [TurnItemRow]) -> str needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let page = if model.bug == .ItemPages {
         let tail = st.list_turn_items_tail(PAGED_THREAD, 2i64, c.cursor)?
         TurnWindowPage { items: tail.items, has_more: tail.has_more, oldest_seq: tail.oldest_seq }
@@ -143,7 +143,7 @@ priv fn page_older(mut st: Store, mut c: PagingClient, model: PagingModel, rows:
 }
 
 /// Asks for all that is folded and compares it with the rows there are; a turn that was rewound has none.
-priv fn unfold_all(mut st: Store, mut c: PagingClient, bug: PagingBug, rows: [TurnItemRow]) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn unfold_all(mut st: Store, mut c: PagingClient, bug: PagingBug, rows: [TurnItemRow]) -> str needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     for turn in c.folded {
         let got = st.list_turn_work_items(PAGED_THREAD, turn)?
         if bug == .UnfoldTools { got = [r.clone() for r in got if r.kind != "thinking"] }
@@ -154,33 +154,40 @@ priv fn unfold_all(mut st: Store, mut c: PagingClient, bug: PagingBug, rows: [Tu
 }
 
 /// Makes the items of `st` those of `s`.
-priv fn restore_rows(mut st: Store, s: PagingState) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = st.db.exec("DELETE FROM turn_items")?
+priv fn restore_rows(mut _st: Store, s: PagingState) needs { FalqDb } fails { sql.Error } {
+    let _ = db_exec("DELETE FROM turn_items")?
     let marks: Vec<str> = []
-    let params: Vec<bsqlite.OwnedVal> = []
+    let params: Vec<sql.Val> = []
     for r in s.rows {
         marks.push("(?, ?, ?, ?, ?, ?, ?)")
         params.append_move([.Int(r.seq), sql_text(r.id), sql_text(r.thread_id), sql_text(r.turn_id), sql_text(r.kind), sql_text(r.content), .Int(r.created_at)])
     }
     if !marks.is_empty() {
-        let _ = st.db.exec_params("INSERT INTO turn_items (seq, id, thread_id, turn_id, kind, content, created_at) VALUES ${std.text.join(marks, ", ")}", params.view_of())?
+        let _ = db_exec("INSERT INTO turn_items (seq, id, thread_id, turn_id, kind, content, created_at) VALUES ${std.text.join(marks, ", ")}", params.view_of())?
     }
-    let _ = st.db.exec("UPDATE sqlite_sequence SET seq = ${s.last_seq} WHERE name = 'turn_items'")?
+    let _ = db_exec("UPDATE sqlite_sequence SET seq = ${s.last_seq} WHERE name = 'turn_items'")?
 }
 
 /// `s` after `act`; `.None` starts a thread of one turn.
 priv fn paging_step(model: PagingModel, s: PagingState, act: Option<PagingAct>) -> PagingState {
-    let ran = provide { std.sys.MemFs() } {
-        std.hot.try_with_box_mut<Store, Result<PagingState, bsqlite.Error>>(model.store, { mut st => try run_paging_act(mut st, model, s, act) })
-    }
+    let ran: Option<Result<PagingState, sql.Error>> = std.hot.try_with_box_mut<std.sync.Shared<FalqDbPool>, Result<PagingState, sql.Error>>(model.store, { mut sp =>
+        std.sync.Shared.with<FalqDbPool, Result<PagingState, sql.Error>>(sp) { pool =>
+            provide { std.sys.MemFs(), std.sys.Clock.Fixed, FalqDbLive(pool) } {
+                try {
+                    let st = Store {}
+                    run_paging_act(mut st, model, s, act)?
+                }
+            }
+        }
+    })
     match ran {
         .Some(.Ok(next)) => next
         .Some(.Err(e)) => PagingState { fault: "store: ${std.text.show(e)}" }
-        .None => PagingState { fault: "the store is closed" }
+        .None => PagingState { fault: "store: missing pool handle" }
     }
 }
 
-priv fn run_paging_act(mut st: Store, model: PagingModel, s: PagingState, act: Option<PagingAct>) -> PagingState needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn run_paging_act(mut st: Store, model: PagingModel, s: PagingState, act: Option<PagingAct>) -> PagingState needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     restore_rows(mut st, s)?
     let next = s.clone()
     let rows: Vec<TurnItemRow> = [r.clone() for r in s.rows if r.thread_id == PAGED_THREAD]
@@ -205,7 +212,7 @@ priv fn run_paging_act(mut st: Store, model: PagingModel, s: PagingState, act: O
             if !(st.rewind_thread_after_turn(PAGED_THREAD, "t1")? is .Ok) { next.fault = "rewind_refused" }
         }
     }
-    next.rows = decode_turn_items(st.db.query("SELECT ${TURN_ITEM_COLUMNS} FROM turn_items ORDER BY seq")?)
+    next.rows = decode_turn_items(db_query("SELECT ${TURN_ITEM_COLUMNS} FROM turn_items ORDER BY seq")?)
     for r in next.rows { next.last_seq = std.num.max(next.last_seq, r.seq) }
     // At the end of the thread, the client was given each turn there was when it opened it and that is still there.
     if next.client.done && next.fault.is_empty() {
@@ -249,27 +256,84 @@ priv fn paging_states(move model: PagingModel) -> u64 needs { std.test.Asserts }
 }
 
 test "pkg/verify proves pages of one turn never split, repeat, skip or alter a turn while the thread changes" {
-    let h = provide { std.sys.Host } { open_paged_store()? }
-    defer { provide { std.sys.MemFs() } { close_paged_store(h) } }
-    let n = paging_states(PagingModel { store: h, page_turns: 1i64 })
-    assert n > 100u64
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let sp = std.sync.Shared.new<FalqDbPool>(falq_db_pool_new())
+        let sp_srv = sp.share()
+        defer std.sync.Shared.release_with<FalqDbPool>(move sp_srv, { move p => falq_db_pool_close(move p) })
+        let sp_init = sp.share()
+        defer std.sync.Shared.release_with<FalqDbPool>(move sp_init, { move p => falq_db_pool_close(move p) })
+        let h = box_paged_pool(move sp)?
+        defer close_paged_pool(h)
+        scope {
+            let _fdb_task = fork {
+                std.sync.Shared.with<FalqDbPool, ()>(sp_srv) { pool => serve_falq_db(pool, 1u64) }
+            }
+            defer {
+                std.sync.Shared.with<FalqDbPool, ()>(sp_init) { pool => falq_db_pool_stop(pool) }
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            let _ = std.sync.Shared.with<FalqDbPool, Result<(), sql.Error>>(sp_init) { pool =>
+                provide { FalqDbLive(pool) } { try { let _ = Store.open_memory()? } }
+            }?
+            let n = paging_states(PagingModel { store: h, page_turns: 1i64 })
+            assert n > 100u64
+        }
+    }
 }
 
 test "pkg/verify proves the same for pages of two turns" {
-    let h = provide { std.sys.Host } { open_paged_store()? }
-    defer { provide { std.sys.MemFs() } { close_paged_store(h) } }
-    let n = paging_states(PagingModel { store: h, page_turns: 2i64 })
-    assert n > 100u64
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let sp = std.sync.Shared.new<FalqDbPool>(falq_db_pool_new())
+        let sp_srv = sp.share()
+        defer std.sync.Shared.release_with<FalqDbPool>(move sp_srv, { move p => falq_db_pool_close(move p) })
+        let sp_init = sp.share()
+        defer std.sync.Shared.release_with<FalqDbPool>(move sp_init, { move p => falq_db_pool_close(move p) })
+        let h = box_paged_pool(move sp)?
+        defer close_paged_pool(h)
+        scope {
+            let _fdb_task = fork {
+                std.sync.Shared.with<FalqDbPool, ()>(sp_srv) { pool => serve_falq_db(pool, 1u64) }
+            }
+            defer {
+                std.sync.Shared.with<FalqDbPool, ()>(sp_init) { pool => falq_db_pool_stop(pool) }
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            let _ = std.sync.Shared.with<FalqDbPool, Result<(), sql.Error>>(sp_init) { pool =>
+                provide { FalqDbLive(pool) } { try { let _ = Store.open_memory()? } }
+            }?
+            let n = paging_states(PagingModel { store: h, page_turns: 2i64 })
+            assert n > 100u64
+        }
+    }
 }
 
 test "the paging model finds each kind of mistake" {
-    let h = provide { std.sys.Host } { open_paged_store()? }
-    defer { provide { std.sys.MemFs() } { close_paged_store(h) } }
-    let checks: Vec<verify.BreakVerdict> = []
-    for (bug, fault) in [(PagingBug.ItemPages, "split_turn"), (PagingBug.CursorOfItems, "turn_on_two_pages"), (PagingBug.UnfoldTools, "unfold_differs")] {
-        let sp = verify.spec<PagingModel, PagingState, PagingAct>(PagingModel { store: h, bug: bug })
-        let found = sp.try_explore(verify.ExploreOptions { name: "paging", max_states: .Some(PAGED_STATES) })
-        checks.push(verify.breaks(std.text.show(bug), found.verdict, op: .Some("paging"), kind: .Some(.Custom(fault.clone()))))
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let sp = std.sync.Shared.new<FalqDbPool>(falq_db_pool_new())
+        let sp_srv = sp.share()
+        defer std.sync.Shared.release_with<FalqDbPool>(move sp_srv, { move p => falq_db_pool_close(move p) })
+        let sp_init = sp.share()
+        defer std.sync.Shared.release_with<FalqDbPool>(move sp_init, { move p => falq_db_pool_close(move p) })
+        let h = box_paged_pool(move sp)?
+        defer close_paged_pool(h)
+        scope {
+            let _fdb_task = fork {
+                std.sync.Shared.with<FalqDbPool, ()>(sp_srv) { pool => serve_falq_db(pool, 1u64) }
+            }
+            defer {
+                std.sync.Shared.with<FalqDbPool, ()>(sp_init) { pool => falq_db_pool_stop(pool) }
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            let _ = std.sync.Shared.with<FalqDbPool, Result<(), sql.Error>>(sp_init) { pool =>
+                provide { FalqDbLive(pool) } { try { let _ = Store.open_memory()? } }
+            }?
+            let checks: Vec<verify.BreakVerdict> = []
+            for (bug, fault) in [(PagingBug.ItemPages, "split_turn"), (PagingBug.CursorOfItems, "turn_on_two_pages"), (PagingBug.UnfoldTools, "unfold_differs")] {
+                let sp_m = verify.spec<PagingModel, PagingState, PagingAct>(PagingModel { store: h, bug: bug })
+                let found = sp_m.try_explore(verify.ExploreOptions { name: "paging", max_states: .Some(PAGED_STATES) })
+                checks.push(verify.breaks(std.text.show(bug), found.verdict, op: .Some("paging"), kind: .Some(.Custom(fault.clone()))))
+            }
+            verify.assert_all_break(checks)
+        }
     }
-    verify.assert_all_break(checks)
 }

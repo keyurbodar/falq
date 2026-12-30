@@ -13,7 +13,7 @@ priv fn from_hex(text: str) -> Vec<u8> fails { std.Malformed } {
 }
 
 /// A turn with `calls` calls, each with a thought before it and a result after, at 100 ms from one row to the next.
-priv fn save_worked_turn(f: EdgeFixture, thread: str, turn: str, calls: u64, at: i64, is_over: bool = true) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn save_worked_turn(f: EdgeFixture, thread: str, turn: str, calls: u64, at: i64, is_over: bool = true) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let when = at
     let rows: Vec<(str, str, str, str)> = [("user", "", "ask ${turn}", "{}")]
     for n in 0u64..calls {
@@ -62,7 +62,16 @@ test "formulas together stay under their limit, and those over it are shown as t
 }
 
 test "a batch of Markdown is rendered in order, each on its own, with formulas, languages and no script" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -101,10 +110,21 @@ test "a batch of Markdown is rendered in order, each on its own, with formulas, 
             assert srv.call(http.TestReq.post("/api/v1/markdown/render-batch").json(body)).status == 401u16
         }
     }
+        }
+    }
 }
 
 test "threads of every kind come by whole turns, and the work left out comes back word for word" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -175,10 +195,21 @@ test "threads of every kind come by whole turns, and the work left out comes bac
             }
         }
     }
+        }
+    }
 }
 
 test "the work of a turn that runs is read anew, names its blobs, and is forgotten with its thread" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -195,7 +226,7 @@ test "the work of a turn that runs is read anew, names its blobs, and is forgott
             save_thread(f.db, "t", "/repo")?
             save_worked_turn(f, "t", "r", 1u64, 1_000i64, false)?
             assert ask(srv, "/api/v1/threads/t/turns/r/work").json<TurnWorkReply>()?.items.len() == 3u64
-            let blob = std.sync.Shared.with_mutex<store.Store, Result<store.BlobMeta, bsqlite.Error>>(f.db) { mut s => try s.put_blob("text/plain", "log.txt", b"log", 1i64) }?
+            let blob = store.run_store< Result<store.BlobMeta, sql.Error>>(f.db) { mut s => try s.put_blob("text/plain", "log.txt", b"log", 1i64) }?
             let _ = save_item(f.db, store.TurnItemRow { id: "late", thread_id: "t", turn_id: "r", kind: "tool_result", content: "late", attachment_ids_json: "[\"${blob.id}\",\"gone\"]", created_at: 2_000i64 })?
             let late = ask(srv, "/api/v1/threads/t/turns/r/work").json<TurnWorkReply>()?
             assert late.items.len() == 4u64 && late.attachments.len() == 1u64 && late.attachments[0].id == blob.id
@@ -208,8 +239,10 @@ test "the work of a turn that runs is read anew, names its blobs, and is forgott
             save_thread(f.db, "u", "/repo")?
             save_worked_turn(f, "u", "r2", 1u64, 1_000i64)?
             for _ in 0u64..2u64 { assert ask(srv, "/api/v1/threads/u/turns/r2/work").status == 200u16 }
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s => try s.delete_thread("u") }?
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s => try s.delete_thread("u") }?
             assert ask(srv, "/api/v1/threads/u/turns/r2/work").status == 404u16
+        }
+    }
         }
     }
 }
@@ -249,7 +282,16 @@ priv fn boot_of(page: str) -> str {
 }
 
 test "the page of someone signed in brings the bootstrap along, is never kept, and stays static for others" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave25")?
@@ -311,6 +353,8 @@ test "the page of someone signed in brings the bootstrap along, is never kept, a
             assert js.body_text()? == APP_JS_TEXT
         }
     }
+        }
+    }
 }
 
 /// A PDF with one page for each of `texts`.
@@ -339,7 +383,16 @@ priv fn pdf_of(texts: [str]) -> Vec<u8> {
 }
 
 test "a PDF tells its pages and where a text is, and gives out one page at a time" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave25")?
@@ -389,6 +442,8 @@ test "a PDF tells its pages and where a text is, and gives out one page at a tim
             }
         }
     }
+        }
+    }
 }
 
 /// What a search for `query` finds in the PDF `data`, and whether it left out pages.
@@ -425,7 +480,16 @@ priv fn zip_with(files: [(str, str)]) -> Vec<u8> fails { zip.Error } {
 }
 
 test "documents of offices and books become plain HTML with headings and sheets, and never a script of their own" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave25")?
@@ -498,6 +562,8 @@ test "documents of offices and books become plain HTML with headings and sheets,
             }
         }
     }
+        }
+    }
 }
 
 /// A workbook with a sheet for each of `parts`, which names one of `files`.
@@ -565,7 +631,16 @@ priv const PARQUET_HEX: str = "5041523100000000000000000000000000000000000000000
 priv const ELF_HEX: str = "7f454c4602010100000000000000000002003e00010000000010400000000000000000000000000068000000000000000000000040000000000040000300020090909090909090909090909090909090002e74657874002e73687374727461620000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000001000000060000000000000000104000000000004000000000000000100000000000000000000000000000000100000000000000000000000000000007000000030000000000000000000000000000000000000050000000000000001100000000000000000000000000000001000000000000000000000000000000"
 
 test "a Parquet file tells its columns, and a program what it is made of" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave25")?
@@ -603,10 +678,21 @@ test "a Parquet file tells its columns, and a program what it is made of" {
             }
         }
     }
+        }
+    }
 }
 
 test "drawings get thumbnails, and attached pictures come smaller when asked" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave25")?
@@ -638,7 +724,7 @@ test "drawings get thumbnails, and attached pictures come smaller when asked" {
 
             let ids: Vec<str> = []
             for (mime, data) in [("image/png", big.clone()), ("text/plain", std.bytes.of_str("words"))] {
-                let saved = std.sync.Shared.with_mutex<store.Store, Result<store.BlobMeta, bsqlite.Error>>(f.db) { mut s => try s.put_blob(mime, "a", data.view_of(), 1i64) }?
+                let saved = store.run_store< Result<store.BlobMeta, sql.Error>>(f.db) { mut s => try s.put_blob(mime, "a", data.view_of(), 1i64) }?
                 ids.push(saved.id.clone())
             }
             for _ in 0u64..2u64 {
@@ -654,10 +740,21 @@ test "drawings get thumbnails, and attached pictures come smaller when asked" {
             assert ask(srv, "/api/v1/blobs/nope/raw?max_edge=60").status == 404u16
         }
     }
+        }
+    }
 }
 
 test "a source file tells what it declares" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave25")?
@@ -688,6 +785,8 @@ test "a source file tells what it declares" {
                 let no = ask(srv, "${base}${path}")
                 assert no.status >= 400u16 && no.status < 500u16 && !body_of(no).contains("secret()")
             }
+        }
+    }
         }
     }
 }

@@ -1,9 +1,7 @@
 /// Unit and HTTP route tests for `limit_recovery.blood`.
 namespace falq
 
-priv layer LimitRecoveryTestApp(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): http.App needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout
-} {
+priv layer LimitRecoveryTestApp(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_limit_recovery_routes(mut b, http.RoutePolicy { body_plan: .Buffer })?
     }
@@ -83,7 +81,16 @@ test "limit_recovery: parse_usage_limit_error detects Claude, Codex, Antigravity
 }
 
 test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, toggle snooze, block on pending request, and override compaction" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
 
@@ -92,7 +99,7 @@ test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, tog
         let reset_at_iso = std.time.format_rfc3339(std.time.Timestamp { ns: reset_at_ms * 1_000_000i64 })
         let expected_schedule = "once:${reset_at_ms / 1_000i64}"
 
-        std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+        store.run_store< ()>(f.db) { mut s =>
             let _ = try s.upsert_thread(lr_test_thread("thr-lr-1", now_ms))
         }
 
@@ -130,7 +137,7 @@ test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, tog
             assert lr1.scheduled_routine_id == "limit-resume:thr-lr-1"
             assert lr1.reset_at_ms == reset_at_ms
 
-            let routines_after_resume = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(f.db) { mut s =>
+            let routines_after_resume = store.run_store< Vec<store.RoutineRow>>(f.db) { mut s =>
                 s.list_routines() ?? []
             }
             let found_routine = for r in routines_after_resume {
@@ -162,7 +169,7 @@ test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, tog
             let lr2 = std.json.decode<ThreadLimitRecovery>(lr2_val.encode())?
             assert lr2.auto_resume
             assert lr2.snooze
-            let snoozed_ms = std.sync.Shared.with_mutex<store.Store, i64>(f.db) { mut s =>
+            let snoozed_ms = store.run_store< i64>(f.db) { mut s =>
                 if (s.get_thread("thr-lr-1") ?? .None) is .Some(t) { t.snoozed_until_ms } else { 0i64 }
             }
             assert snoozed_ms == reset_at_ms
@@ -173,7 +180,7 @@ test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, tog
                     .body_json("{\"run_id\":\"run-1\",\"reset_at\":\"${reset_at_iso}\",\"auto_resume\":false}")
             )
             assert r_cancel.status == 200u16
-            let routines_after_cancel = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(f.db) { mut s =>
+            let routines_after_cancel = store.run_store< Vec<store.RoutineRow>>(f.db) { mut s =>
                 s.list_routines() ?? []
             }
             let still_has_routine = for r in routines_after_cancel {
@@ -182,7 +189,7 @@ test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, tog
             assert !still_has_routine
 
             // 6. Pending request blocks limit-recovery update with 409.
-            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+            store.run_store< ()>(f.db) { mut s =>
                 let _ = try s.upsert_pending_request(store.PendingRequestRow {
                     call_id: "call-pend-1",
                     thread_id: "thr-lr-1",
@@ -197,7 +204,7 @@ test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, tog
                     .body_json("{\"run_id\":\"run-1\",\"reset_at\":\"${reset_at_iso}\",\"snooze\":false}")
             )
             assert r_blocked.status == 409u16
-            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+            store.run_store< ()>(f.db) { mut s =>
                 let _ = try s.resolve_pending_request("call-pend-1")
             }
 
@@ -210,7 +217,7 @@ test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, tog
             let r_after_clear = srv.call(http.TestReq.get("/api/v1/threads/thr-lr-1/limit-recovery"))
             let cleared_val = std.json.Value.parse(r_after_clear.body_text()?)?
             assert cleared_val.get_view("limit_recovery") is .Some(v) && v.is_null()
-            let snoozed_after_clear = std.sync.Shared.with_mutex<store.Store, i64>(f.db) { mut s =>
+            let snoozed_after_clear = store.run_store< i64>(f.db) { mut s =>
                 if (s.get_thread("thr-lr-1") ?? .None) is .Some(t) { t.snoozed_until_ms } else { -1i64 }
             }
             assert snoozed_after_clear == 0i64
@@ -231,6 +238,8 @@ test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, tog
                 }
             } else { false }
             assert has_interrupted_compact
+        }
+    }
         }
     }
 }

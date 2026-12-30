@@ -21,51 +21,37 @@ priv struct SessionAuthCache {
     pub revocations: u64 = 0u64
 }
 
-/// Tells whether a session cookie is good without waiting for the writer of the database, so the reactor may ask.
+/// Tells whether a session cookie is good without waiting for the writer of the database (`sql.sqlite.Open` WAL readers).
 pub struct SessionVerifier {
-    priv db: std.sync.Shared<std.sync.Mutex<store.Store>>
-    /// Under a lock of its own, since the reactor and its tasks share one verifier. Only sessions are looked up under it.
-    priv readers: std.sync.Shared<std.sync.Mutex<Option<store.ReaderPool>>>
+    priv db: store.Store
     priv cache: std.sync.Shared<std.sync.Mutex<SessionAuthCache>>
 }
 
-priv fn share_readers(readers: Option<store.ReaderPool>) -> Option<store.ReaderPool> {
-    if readers is .Some(rp) { .Some(rp.share()) } else { .None }
-}
-
-/// `readers` is `.None` only for a database in memory, which has no connection but its writer's.
-pub fn SessionVerifier.new(db: std.sync.Shared<std.sync.Mutex<store.Store>>, move readers: Option<store.ReaderPool>) -> SessionVerifier {
+pub fn SessionVerifier.new(db: store.Store) -> SessionVerifier {
     SessionVerifier {
-        db: db.share(),
-        readers: std.sync.Shared.new_mutex<Option<store.ReaderPool>>(move readers),
+        db: db.clone(),
         cache: std.sync.Shared.new_mutex<SessionAuthCache>(SessionAuthCache {}),
     }
 }
 
 /// Another handle to the same verifier. Every handle needs its own `close`.
 pub fn SessionVerifier.share(v: SessionVerifier) -> SessionVerifier {
-    SessionVerifier { db: v.db.share(), readers: v.readers.share(), cache: v.cache.share() }
+    SessionVerifier { db: v.db.clone(), cache: v.cache.share() }
 }
 
-pub fn SessionVerifier.close(move v: SessionVerifier) needs { std.sys.Fs } {
-    let SessionVerifier { db, readers, cache } = move v
+pub fn SessionVerifier.close(move v: SessionVerifier) {
+    let SessionVerifier { cache, .. } = move v
     std.sync.Shared.release_mutex<SessionAuthCache>(move cache)
-    std.sync.Shared.release_mutex_with<Option<store.ReaderPool>>(move readers) { move held => if move held is .Some(rp) { store.ReaderPool.close(move rp) } }
-    std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
 }
 
 /// Whether the session of `token` is there and lasts past `at_ms`. Unreadable counts as no.
-fn SessionVerifier.lasts_until(v: SessionVerifier, token: str, at_ms: i64) -> bool needs { std.sys.Fs } {
+fn SessionVerifier.lasts_until(v: SessionVerifier, token: str, at_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
     if token.is_empty() { return false }
-    let read = std.sync.Shared.with_mutex<Option<store.ReaderPool>, Option<bool>>(v.readers) { mut held =>
-        if held is .Some(rp) { .Some(rp.verify_browser_session(store.browser_session_hash(token), at_ms) ?? false) } else { .None }
-    }
-    if read is .Some(lasts) { return lasts }
-    std.sync.Shared.with_mutex<store.Store, bool>(v.db) { mut s => s.verify_browser_session(token, at_ms) ?? false }
+    store.run_store< bool>(v.db) { mut s => s.verify_browser_session(token, at_ms) ?? false }
 }
 
 /// Whether `token` belongs to a session that is neither expired nor revoked.
-pub fn SessionVerifier.is_valid(v: SessionVerifier, token: str, now_ms: i64) -> bool needs { std.sys.Fs } {
+pub fn SessionVerifier.is_valid(v: SessionVerifier, token: str, now_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
     if token.is_empty() { return false }
     let hash = store.browser_session_hash(token)
     let (is_trusted, revocations) = std.sync.Shared.with_mutex<SessionAuthCache, (bool, u64)>(v.cache) { mut c =>
@@ -86,17 +72,17 @@ pub fn SessionVerifier.is_valid(v: SessionVerifier, token: str, now_ms: i64) -> 
 }
 
 /// Opens a session lasting `ttl_ms` (pruning expired rows first) and answers its token; `.None` when it could not be stored.
-fn SessionVerifier.open_session(v: SessionVerifier, now_ms: i64, ttl_ms: i64 = SESSION_TTL_MS) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+fn SessionVerifier.open_session(v: SessionVerifier, now_ms: i64, ttl_ms: i64 = SESSION_TTL_MS) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Random } {
     if ttl_ms <= 0i64 { return .None }
-    std.sync.Shared.with_mutex<store.Store, Option<str>>(v.db) { mut s =>
+    store.run_store< Option<str>>(v.db) { mut s =>
         let _ = s.prune_expired_browser_sessions(now_ms) ?? 0i64
         (try s.create_browser_session(now_ms, ttl_ms)).ok()
     }
 }
 
 /// Ends the session of `token` for every handle at once. Clears in-memory cache even if the DB write fails; false on DB error.
-fn SessionVerifier.revoke(v: SessionVerifier, token: str) -> bool needs { std.sys.Fs } {
-    let ok = std.sync.Shared.with_mutex<store.Store, bool>(v.db) { mut s =>
+fn SessionVerifier.revoke(v: SessionVerifier, token: str) -> bool needs { store.FalqDb, std.sys.Fs } {
+    let ok = store.run_store< bool>(v.db) { mut s =>
         (try s.revoke_browser_session(token)).is_ok()
     }
     std.sync.Shared.with_mutex<SessionAuthCache, ()>(v.cache) { mut c =>
@@ -119,7 +105,7 @@ priv fn may_use_cookie(req: http.Request, limiter: ClientLimiter) -> bool {
 }
 
 /// The session cookie of `req` when it is good and may be used; see [[may_use_cookie]].
-priv fn admitted_cookie(req: http.Request, limiter: ClientLimiter, sessions: SessionVerifier, now_ms: i64) -> Option<str> needs { std.sys.Fs } {
+priv fn admitted_cookie(req: http.Request, limiter: ClientLimiter, sessions: SessionVerifier, now_ms: i64) -> Option<str> needs { store.FalqDb, std.sys.Fs } {
     let .Some(cookie) = request_cookie(req, SESSION_COOKIE_NAME) else { return .None }
     if may_use_cookie(req, limiter) && sessions.is_valid(cookie, now_ms) { .Some(cookie) } else { .None }
 }
@@ -149,7 +135,7 @@ priv fn session_cookie(token: str, max_age: i64, secure: bool) -> str {
 
 /// Adds a session cookie to `res`, the answer to a request that proved itself by token, unless the browser has one that
 /// lasts a while yet.
-priv fn with_session_cookie(v: SessionVerifier, req: http.Request, move res: http.Response, access_key: str, jwt_secret: str, serves_tls: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn with_session_cookie(v: SessionVerifier, req: http.Request, move res: http.Response, access_key: str, jwt_secret: str, serves_tls: bool) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let now_ms = wall_ms()
     if res.status != 200u16 { return res }
     let .Some(ttl_secs) = token_session_ttl_secs(request_token(req), access_key, jwt_secret, now_ms / 1000i64) else { return res }

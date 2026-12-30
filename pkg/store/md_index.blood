@@ -160,29 +160,29 @@ priv fn may_be_unspaced(query: str) -> bool {
 }
 
 /// Creates the indexes when they are missing, and indexes the rows an older release wrote without them.
-priv fn ensure_search_fts(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts USING fts5(headings, body, content='', contentless_delete=1)")?
-    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(title, headings, body, content='', contentless_delete=1)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS documents_fts_map (id INTEGER PRIMARY KEY, doc_id TEXT NOT NULL UNIQUE)")?
-    let after: Vec<bsqlite.OwnedVal> = [.Int(last_indexed_event(mut db)?)]
-    let behind = !db.query_params("SELECT 1 FROM session_events WHERE seq > ? LIMIT 1", after.view_of())?.rows.is_empty()
-        || has_rows(mut db, "SELECT 1 FROM documents WHERE id NOT IN (SELECT doc_id FROM documents_fts_map) LIMIT 1")?
+priv fn ensure_search_fts() needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let _ = db_exec("CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts USING fts5(headings, body, content='', contentless_delete=1)")?
+    let _ = db_exec("CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(title, headings, body, content='', contentless_delete=1)")?
+    let _ = db_exec("CREATE TABLE IF NOT EXISTS documents_fts_map (id INTEGER PRIMARY KEY, doc_id TEXT NOT NULL UNIQUE)")?
+    let after: Vec<sql.Val> = [.Int(last_indexed_event()?)]
+    let behind = !db_query("SELECT 1 FROM session_events WHERE seq > ? LIMIT 1", after.view_of())?.items.is_empty()
+        || has_rows("SELECT 1 FROM documents WHERE id NOT IN (SELECT doc_id FROM documents_fts_map) LIMIT 1")?
     if !behind {
         return
     }
-    db.transaction_immediate { mut tx =>
-        db_index_new_events(mut tx)?
-        for r in tx.query("SELECT id FROM documents WHERE id NOT IN (SELECT doc_id FROM documents_fts_map)")?.rows {
-            let doc = tx.query_params("SELECT id, title, content FROM documents WHERE id = ?", r.vals.view_of())?
-            for d in doc.rows {
-                db_index_document(mut tx, val_text(d.vals[0]), val_text(d.vals[1]), val_text(d.vals[2]))?
+    db_tx { _ =>
+        db_index_new_events()?
+        for r in db_query("SELECT id FROM documents WHERE id NOT IN (SELECT doc_id FROM documents_fts_map)")?.items {
+            let doc = db_query("SELECT id, title, content FROM documents WHERE id = ?", r.vals.view_of())?
+            for d in doc.items {
+                db_index_document(val_text(d.vals[0]), val_text(d.vals[1]), val_text(d.vals[2]))?
             }
         }
     }?
 }
 
-priv fn last_indexed_event(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    query_single_int(mut db, "SELECT MAX(id) FROM session_events_fts_docsize")?
+priv fn last_indexed_event() -> i64 needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    query_single_int("SELECT MAX(id) FROM session_events_fts_docsize")?
 }
 
 /// Events read at a time, which bounds the text held in memory.
@@ -190,45 +190,45 @@ priv const INDEX_PAGE: i64 = 200i64
 
 /// Indexes the events newer than the newest indexed one. `seq` only grows, so after an insert those are its rows.
 /// Runs inside the transaction of that insert.
-priv fn db_index_new_events(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let last = last_indexed_event(mut db)?
+priv fn db_index_new_events() needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let last = last_indexed_event()?
     loop {
-        let page: Vec<bsqlite.OwnedVal> = [.Int(last), .Int(INDEX_PAGE)]
-        let rs = db.query_params("SELECT seq, text FROM session_events WHERE seq > ? ORDER BY seq LIMIT ?", page.view_of())?
-        for r in rs.rows {
+        let page: Vec<sql.Val> = [.Int(last), .Int(INDEX_PAGE)]
+        let rs = db_query("SELECT seq, text FROM session_events WHERE seq > ? ORDER BY seq LIMIT ?", page.view_of())?
+        for r in rs.items {
             last = val_int(r.vals[0])
-            db_index_event(mut db, last, val_text(r.vals[1]))?
+            db_index_event(last, val_text(r.vals[1]))?
         }
-        if rs.rows.len().to_i64() < INDEX_PAGE {
+        if rs.items.len().to_i64() < INDEX_PAGE {
             break
         }
     }
 }
 
-priv fn db_index_event(mut db: bsqlite.Database, seq: i64, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_index_event(seq: i64, text: str) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let plain = md_to_search_text(text, 0u64)
-    let params: Vec<bsqlite.OwnedVal> = [.Int(seq), sql_text(plain.headings), sql_text(plain.body)]
-    let _ = db.exec_params("INSERT INTO session_events_fts (rowid, headings, body) VALUES (?, ?, ?)", params.view_of())?
+    let params: Vec<sql.Val> = [.Int(seq), sql_text(plain.headings), sql_text(plain.body)]
+    let _ = db_exec("INSERT INTO session_events_fts (rowid, headings, body) VALUES (?, ?, ?)", params.view_of())?
 }
 
 /// Deletes the events `filter` selects, and their index entries with them.
-priv fn db_delete_events(mut db: bsqlite.Database, filter: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec_params("DELETE FROM session_events_fts WHERE rowid IN (SELECT seq FROM session_events WHERE ${filter})", params)?
-    let _ = db.exec_params("DELETE FROM session_events WHERE ${filter}", params)?
+priv fn db_delete_events(filter: str, params: [sql.Val]) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let _ = db_exec("DELETE FROM session_events_fts WHERE rowid IN (SELECT seq FROM session_events WHERE ${filter})", params)?
+    let _ = db_exec("DELETE FROM session_events WHERE ${filter}", params)?
 }
 
 /// Indexes a document in place of what the index held for it. Runs inside the transaction that writes the document.
-priv fn db_index_document(mut db: bsqlite.Database, id: str, title: str, content: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_unindex_document(mut db, id)?
-    let key: Vec<bsqlite.OwnedVal> = [sql_text(id)]
-    let _ = db.exec_params("INSERT INTO documents_fts_map (doc_id) VALUES (?)", key.view_of())?
+priv fn db_index_document(id: str, title: str, content: str) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_unindex_document(id)?
+    let key: Vec<sql.Val> = [sql_text(id)]
+    let _ = db_exec("INSERT INTO documents_fts_map (doc_id) VALUES (?)", key.view_of())?
     let plain = md_to_search_text(content, 0u64)
-    let params: Vec<bsqlite.OwnedVal> = [.Int(db.last_insert_rowid()), sql_text(title), sql_text(plain.headings), sql_text(plain.body)]
-    let _ = db.exec_params("INSERT INTO documents_fts (rowid, title, headings, body) VALUES (?, ?, ?, ?)", params.view_of())?
+    let params: Vec<sql.Val> = [.Int(db_last_insert_rowid()?), sql_text(title), sql_text(plain.headings), sql_text(plain.body)]
+    let _ = db_exec("INSERT INTO documents_fts (rowid, title, headings, body) VALUES (?, ?, ?, ?)", params.view_of())?
 }
 
-priv fn db_unindex_document(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let key: Vec<bsqlite.OwnedVal> = [sql_text(id)]
-    let _ = db.exec_params("DELETE FROM documents_fts WHERE rowid IN (SELECT id FROM documents_fts_map WHERE doc_id = ?)", key.view_of())?
-    let _ = db.exec_params("DELETE FROM documents_fts_map WHERE doc_id = ?", key.view_of())?
+priv fn db_unindex_document(id: str) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let key: Vec<sql.Val> = [sql_text(id)]
+    let _ = db_exec("DELETE FROM documents_fts WHERE rowid IN (SELECT id FROM documents_fts_map WHERE doc_id = ?)", key.view_of())?
+    let _ = db_exec("DELETE FROM documents_fts_map WHERE doc_id = ?", key.view_of())?
 }

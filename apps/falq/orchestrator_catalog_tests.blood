@@ -13,7 +13,16 @@ test "default_harnesses includes native codex-app-server and all major zero-conf
 }
 
 test "MCP orchestrator exposes falq_tool_search, falq_tool_call, and schedule_task with full deferred execution and safety" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -69,10 +78,21 @@ test "MCP orchestrator exposes falq_tool_search, falq_tool_call, and schedule_ta
             assert !ps.is_error && ps.text.contains("\"available\":")
         }
     }
+        }
+    }
 }
 
 test "plan mode blocks mutating deferred tools via falq_tool_call while allowing read-only tools" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -85,10 +105,21 @@ test "plan mode blocks mutating deferred tools via falq_tool_call while allowing
             assert !allowed.is_error && allowed.text.contains("\"ok\":true")
         }
     }
+        }
+    }
 }
 
 test "MCP orchestrator keeps schedule_task tools off eager list while supporting direct/deferred CRUD, run, and plan-mode safety" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -122,10 +153,21 @@ test "MCP orchestrator keeps schedule_task tools off eager list while supporting
             assert !allowed_direct.is_error && allowed_direct.text.contains("\"ok\":true")
         }
     }
+        }
+    }
 }
 
 test "orchestrator phone_* MCP tools are dynamically gated on connected phone capabilities and route via reverse RPC" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -166,10 +208,21 @@ test "orchestrator phone_* MCP tools are dynamically gated on connected phone ca
             }
         }
     }
+        }
+    }
 }
 
 test "orchestrator phone_* MCP tools enforce plan mode and complete reverse RPC round-trips" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -223,10 +276,21 @@ test "orchestrator phone_* MCP tools enforce plan mode and complete reverse RPC 
             assert std.tasks.Task.join_ok(move responder)
         }
     }
+        }
+    }
 }
 
 test "neovim control plane MCP tools set theme, patch settings, open mode, and enforce plan mode" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -272,10 +336,21 @@ test "neovim control plane MCP tools set theme, patch settings, open mode, and e
         assert expand_home_path("~/projects/falq", "/home/ubuntu") == "/home/ubuntu/projects/falq"
         assert expand_home_path("~", "/home/ubuntu/") == "/home/ubuntu"
     }
+        }
+    }
 }
 
 test "phase 1b expanded deferred MCP catalog exposes PR, CI, checkpoint, review annotations, html_preview, and secret tools" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -322,6 +397,8 @@ test "phase 1b expanded deferred MCP catalog exposes PR, CI, checkpoint, review 
         let instr = falq_harness_instructions()
         assert instr.contains("delegate_task") && instr.contains("falq_tool_search") && instr.contains("falq_tool_call")
         assert instr.contains("pull_request_create") && instr.contains("html_preview") && instr.contains("falq plugin")
+    }
+        }
     }
 }
 

@@ -561,7 +561,7 @@ priv fn run_orchestrator_catalog_tool(
     job: agent.TurnJob,
     thread_cwd: str,
     call: agent.ToolCall,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     if call.name == FALQ_TOOL_SEARCH {
         return .Some(run_falq_tool_search(job, call)?)
     }
@@ -628,7 +628,7 @@ priv fn run_falq_tool_call(
     job: agent.TurnJob,
     thread_cwd: str,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let target = agent.arg_req_str(a, "name")?.trim()
     let raw_args = agent.arg_raw_json(a, "arguments", "{}")?
@@ -653,7 +653,7 @@ priv fn execute_deferred_entry(
     thread_cwd: str,
     entry: DeferredToolEntry,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let name = entry.spec.name
     match name {
         "falq_set_theme" => run_control_set_theme(fx, call)?
@@ -711,7 +711,7 @@ priv fn execute_deferred_entry(
 
 // ---- Pack 0: Neovim Control Plane ----
 
-priv fn run_control_set_theme(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_control_set_theme(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let theme = agent.arg_req_str(a, "theme")?.trim()
     let appearance = agent.arg_str(a, "appearance")?.trim()
@@ -721,13 +721,13 @@ priv fn run_control_set_theme(fx: FalqRuntime, call: agent.ToolCall) -> str need
     }
 }
 
-priv fn run_control_settings_patch(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_control_settings_patch(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let patch_raw = agent.arg_raw_json(a, "patch", "{}")?
     if patch_raw.trim().is_empty() || patch_raw.trim() == "null" {
         fail tool_error(call.name, "provide a non-empty 'patch' JSON object")
     }
-    let res: Result<str, str> = std.sync.Shared.with_mutex<store.Store, Result<str, str>>(fx.db) { mut s =>
+    let res: Result<str, str> = store.run_store< Result<str, str>>(fx.db) { mut s =>
         let cur = (try s.get_meta(WEB_SETTINGS_KEY)).ok() ?? .None
         let cur_json = cur ?? "{}"
         match protocol.merge_settings_json(cur_json, patch_raw) {
@@ -767,12 +767,12 @@ priv fn run_control_open_mode(fx: FalqRuntime, call: agent.ToolCall) -> str need
     w.finish()
 }
 
-priv fn run_control_app_state(fx: FalqRuntime) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn run_control_app_state(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let cfg = fx.current_config()
     let exts = installed_extensions_v2(fx, "")
     let phones = connected_phone_capabilities(fx)
     let settings_json = web_settings(fx) ?? "{}"
-    let (proj_count, thread_count) = std.sync.Shared.with_mutex<store.Store, (u64, u64)>(fx.db) { mut s =>
+    let (proj_count, thread_count) = store.run_store< (u64, u64)>(fx.db) { mut s =>
         ((s.list_projects() ?? []).len(), (s.list_threads(5000i64) ?? []).len())
     }
     let w = std.json.Writer.new()
@@ -810,7 +810,7 @@ priv fn run_control_app_state(fx: FalqRuntime) -> str needs { std.sys.Fs, std.sy
 
 // ---- Pack 1: Scheduling ----
 
-priv fn run_deferred_schedule_task(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_deferred_schedule_task(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let name = agent.arg_req_str(a, "name")?.trim()
     let prompt = agent.arg_req_str(a, "prompt")?.trim()
@@ -842,20 +842,20 @@ priv fn run_deferred_schedule_task(fx: FalqRuntime, job: agent.TurnJob, call: ag
         thread_id: tid,
         timezone_offset_min: tz,
     }
-    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_routine(row.clone())).is_ok() }
+    let ok = store.run_store< bool>(fx.db) { mut s => (try s.upsert_routine(row.clone())).is_ok() }
     if !ok { fail tool_error(call.name, "failed to save scheduled task") }
     "{\"ok\":true,\"task\":${std.json.encode(row)}}"
 }
 
-priv fn run_deferred_list_schedules(fx: FalqRuntime) -> str needs { std.sys.Fs } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(fx.db) { mut s => s.list_routines() ?? [] }
+priv fn run_deferred_list_schedules(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } {
+    let rows = store.run_store< Vec<store.RoutineRow>>(fx.db) { mut s => s.list_routines() ?? [] }
     "{\"ok\":true,\"tasks\":${std.json.encode(rows)}}"
 }
 
-priv fn run_deferred_update_schedule(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_deferred_update_schedule(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let id = agent.arg_req_str(a, "id")?.trim()
-    let existing = std.sync.Shared.with_mutex<store.Store, Option<store.RoutineRow>>(fx.db) { mut s =>
+    let existing = store.run_store< Option<store.RoutineRow>>(fx.db) { mut s =>
         let rows = s.list_routines() ?? []
         for r in rows {
             if r.id == id { return .Some(r.clone()) }
@@ -881,23 +881,23 @@ priv fn run_deferred_update_schedule(fx: FalqRuntime, call: agent.ToolCall) -> s
         updated_at: wall_ms(),
         ..cur
     }
-    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_routine(updated.clone())).is_ok() }
+    let ok = store.run_store< bool>(fx.db) { mut s => (try s.upsert_routine(updated.clone())).is_ok() }
     if !ok { fail tool_error(call.name, "failed to update scheduled task '${id}'") }
     "{\"ok\":true,\"task\":${std.json.encode(updated)}}"
 }
 
-priv fn run_deferred_delete_schedule(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn run_deferred_delete_schedule(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let a = tool_args(call)?
     let id = agent.arg_req_str(a, "id")?.trim()
-    let gone = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => s.delete_routine(id) ?? false }
+    let gone = store.run_store< bool>(fx.db) { mut s => s.delete_routine(id) ?? false }
     if !gone { fail tool_error(call.name, "no scheduled task '${id}'") }
     "{\"ok\":true,\"deleted\":${std.json.encode(id)}}"
 }
 
-priv fn run_deferred_run_schedule(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_deferred_run_schedule(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let id = agent.arg_req_str(a, "id")?.trim()
-    let found = std.sync.Shared.with_mutex<store.Store, Option<store.RoutineRow>>(fx.db) { mut s =>
+    let found = store.run_store< Option<store.RoutineRow>>(fx.db) { mut s =>
         for r in s.list_routines() ?? [] {
             if r.id == id { return .Some(r.clone()) }
         }
@@ -923,7 +923,7 @@ priv fn run_deferred_run_schedule(fx: FalqRuntime, call: agent.ToolCall) -> str 
 
 // ---- Pack 2: Threads, Queues & Projects ----
 
-priv fn run_deferred_thread_launch(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_deferred_thread_launch(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let cwd = agent.arg_req_str(a, "cwd")?.trim()
     let title = agent.arg_str(a, "title")?.trim()
@@ -949,7 +949,7 @@ priv fn run_deferred_thread_launch(fx: FalqRuntime, call: agent.ToolCall) -> str
         created_at: now_ms,
         updated_at: now_ms,
     }
-    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let ok = store.run_store< bool>(fx.db) { mut s =>
         if (try s.upsert_thread(row.clone())).is_ok() {
             publish_whole_thread(fx.hub, mut s, row.clone())
             true
@@ -975,14 +975,14 @@ priv fn run_deferred_thread_launch(fx: FalqRuntime, call: agent.ToolCall) -> str
     "{\"ok\":true,\"thread_id\":${std.json.encode(id)},\"turn_id\":${std.json.encode(turn_id)}}"
 }
 
-priv fn run_deferred_thread_fork(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_deferred_thread_fork(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let source_id = agent.arg_req_str(a, "source_thread_id")?.trim()
     let title = agent.arg_str(a, "title")?.trim()
     let cwd = agent.arg_str(a, "cwd")?.trim()
     let now_ms = wall_ms()
     let new_id = "fork-${now_ms}-${std.sync.next_unique_id()}"
-    let forked = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s =>
+    let forked = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s =>
         let res = (try s.fork_thread(store.ForkThreadInput {
             source_id: source_id.clone(),
             new_id: new_id.clone(),
@@ -1001,17 +1001,17 @@ priv fn run_deferred_thread_fork(fx: FalqRuntime, call: agent.ToolCall) -> str n
     "{\"ok\":true,\"thread\":${std.json.encode(row)}}"
 }
 
-priv fn run_deferred_thread_search(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn run_deferred_thread_search(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let a = tool_args(call)?
     let query = agent.arg_req_str(a, "query")?.trim()
     let limit = agent.arg_i64(a, "limit", 20i64)?
-    let hits = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadSearchHit>>(fx.db) { mut s =>
+    let hits = store.run_store< Vec<store.ThreadSearchHit>>(fx.db) { mut s =>
         s.search_threads_rich(query, if limit <= 0i64 { 20i64 } else { limit }) ?? []
     }
     "{\"ok\":true,\"hits\":${std.json.encode(hits)}}"
 }
 
-priv fn run_deferred_thread_organize(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_deferred_thread_organize(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let raw_obj = (try std.json.Value.parse(call.args_json)).ok() ?? fail tool_error(call.name, "invalid json args")
     let tid = agent.arg_req_str(a, "thread_id")?.trim()
@@ -1024,7 +1024,7 @@ priv fn run_deferred_thread_organize(fx: FalqRuntime, call: agent.ToolCall) -> s
         let tags = agent.arg_str_vec(a, "tags")?
         patch.tags_json = .Some(std.json.encode(tags))
     }
-    let updated = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s =>
+    let updated = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s =>
         if (try s.update_thread_meta(tid, patch)) is .Ok(.Some(row)) {
             publish_whole_thread(fx.hub, mut s, row)
             .Some(row)
@@ -1036,7 +1036,7 @@ priv fn run_deferred_thread_organize(fx: FalqRuntime, call: agent.ToolCall) -> s
     "{\"ok\":true,\"thread\":${std.json.encode(row)}}"
 }
 
-priv fn run_deferred_thread_update(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_deferred_thread_update(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let raw_obj = (try std.json.Value.parse(call.args_json)).ok() ?? fail tool_error(call.name, "invalid json args")
     let tid = agent.arg_req_str(a, "thread_id")?.trim()
@@ -1070,7 +1070,7 @@ priv fn run_deferred_thread_update(fx: FalqRuntime, call: agent.ToolCall) -> str
             goal_changed = true
         }
     }
-    let updated = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s =>
+    let updated = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s =>
         if (try s.update_thread_meta(tid, patch)) is .Ok(.Some(row)) {
             publish_whole_thread(fx.hub, mut s, row)
             .Some(row)
@@ -1085,17 +1085,17 @@ priv fn run_deferred_thread_update(fx: FalqRuntime, call: agent.ToolCall) -> str
     "{\"ok\":true,\"thread\":${std.json.encode(row)}}"
 }
 
-priv fn run_deferred_queue_list(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn run_deferred_queue_list(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let a = tool_args(call)?
     let raw_tid = agent.arg_str(a, "thread_id")?.trim()
     let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
-    let (items, held) = std.sync.Shared.with_mutex<store.Store, (Vec<store.QueuedMessageRow>, bool)>(fx.db) { mut s =>
+    let (items, held) = store.run_store< (Vec<store.QueuedMessageRow>, bool)>(fx.db) { mut s =>
         (s.list_queued_messages(tid) ?? [], s.is_queue_held(tid) ?? false)
     }
     "{\"ok\":true,\"thread_id\":${std.json.encode(tid)},\"held\":${held},\"items\":${std.json.encode(items)}}"
 }
 
-priv fn run_deferred_queue_enqueue(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_deferred_queue_enqueue(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let raw_tid = agent.arg_str(a, "thread_id")?.trim()
     let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
@@ -1109,16 +1109,16 @@ priv fn run_deferred_queue_enqueue(fx: FalqRuntime, job: agent.TurnJob, call: ag
         created_at: now_ms,
         updated_at: now_ms,
     }
-    let saved = std.sync.Shared.with_mutex<store.Store, Option<store.QueuedMessageRow>>(fx.db) { mut s =>
+    let saved = store.run_store< Option<store.QueuedMessageRow>>(fx.db) { mut s =>
         (try s.enqueue_message(row)).ok()
     }
     let .Some(item) = saved else { fail tool_error(call.name, "failed to enqueue message") }
-    let all = std.sync.Shared.with_mutex<store.Store, Vec<store.QueuedMessageRow>>(fx.db) { mut s => s.list_queued_messages(tid) ?? [] }
+    let all = store.run_store< Vec<store.QueuedMessageRow>>(fx.db) { mut s => s.list_queued_messages(tid) ?? [] }
     publish_thread_event(fx, tid, "queue_updated", "{\"thread_id\":${std.json.encode(tid)},\"items\":${std.json.encode(all)}}")
     "{\"ok\":true,\"item\":${std.json.encode(item)}}"
 }
 
-priv fn run_deferred_queue_resume(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_deferred_queue_resume(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let raw_tid = agent.arg_str(a, "thread_id")?.trim()
     let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
@@ -1126,12 +1126,12 @@ priv fn run_deferred_queue_resume(fx: FalqRuntime, job: agent.TurnJob, call: age
     "{\"ok\":true,\"thread_id\":${std.json.encode(tid)},\"held\":false}"
 }
 
-priv fn run_deferred_project_list(fx: FalqRuntime) -> str needs { std.sys.Fs } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+priv fn run_deferred_project_list(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } {
+    let rows = store.run_store< Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
     "{\"ok\":true,\"projects\":${std.json.encode(rows)}}"
 }
 
-priv fn run_deferred_project_create(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_deferred_project_create(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let name = agent.arg_req_str(a, "name")?.trim()
     let cwd = agent.arg_req_str(a, "cwd")?.trim()
@@ -1154,7 +1154,7 @@ priv fn run_deferred_project_create(fx: FalqRuntime, call: agent.ToolCall) -> st
         default_model: agent.arg_str(a, "default_model")?.trim(),
         default_harness: agent.arg_str(a, "default_harness")?.trim(),
     }
-    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let ok = store.run_store< bool>(fx.db) { mut s =>
         if (try s.upsert_project(row.clone())).is_ok() {
             agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row.clone() }))
             true
@@ -1264,15 +1264,15 @@ priv fn run_deferred_worktree_remove(thread_cwd: str, call: agent.ToolCall) -> s
     "{\"ok\":true,\"removed\":${std.json.encode(path)},\"output\":${std.json.encode(out)}}"
 }
 
-priv fn run_deferred_pr_list(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn run_deferred_pr_list(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let a = tool_args(call)?
     let raw_tid = agent.arg_str(a, "thread_id")?.trim()
     let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
-    let links = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadPrLink>>(fx.db) { mut s => s.list_thread_prs(tid) ?? [] }
+    let links = store.run_store< Vec<store.ThreadPrLink>>(fx.db) { mut s => s.list_thread_prs(tid) ?? [] }
     "{\"ok\":true,\"thread_id\":${std.json.encode(tid)},\"pull_requests\":${std.json.encode(links)}}"
 }
 
-priv fn run_deferred_link_pr(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_deferred_link_pr(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let url = agent.arg_req_str(a, "url")?.trim()
     let raw_tid = agent.arg_str(a, "thread_id")?.trim()
@@ -1281,7 +1281,7 @@ priv fn run_deferred_link_pr(fx: FalqRuntime, job: agent.TurnJob, call: agent.To
     if refs.is_empty() { fail tool_error(call.name, "invalid pull request URL '${url}'") }
     let p = refs[0].clone()
     let now_ms = wall_ms()
-    let linked = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let linked = store.run_store< bool>(fx.db) { mut s =>
         let .Some(row) = s.get_thread(tid) ?? .None else { return false }
         let ok = s.link_thread_pr(store.ThreadPrLink {
             thread_id: tid.clone(),
@@ -1306,7 +1306,7 @@ priv fn run_deferred_worktree_checkpoint(
     job: agent.TurnJob,
     thread_cwd: str,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let action = agent.arg_str(a, "action")?.trim().lower()
     let raw_wt = agent.arg_str(a, "worktree_path")?.trim()
@@ -1316,7 +1316,7 @@ priv fn run_deferred_worktree_checkpoint(
     let raw_status = agent.arg_str(a, "status")?.trim().lower()
     let comment = agent.arg_str(a, "comment")?.trim()
     if action == "list" || (action.is_empty() && raw_status.is_empty() && comment.is_empty()) {
-        let all = std.sync.Shared.with_mutex<store.Store, Result<Vec<WorktreeCheckpoint>, bsqlite.Error>>(fx.db) { mut s =>
+        let all = store.run_store< Result<Vec<WorktreeCheckpoint>, sql.Error>>(fx.db) { mut s =>
             try load_wt_checkpoints(mut s)
         }
         let rows = match all {
@@ -1343,7 +1343,7 @@ priv fn run_deferred_worktree_checkpoint(
         status: status,
         updated_at_ms: wall_ms(),
     }
-    let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             let cur = load_wt_checkpoints(mut s)?
             let replaced = for i in 0u64..cur.len() {
@@ -1366,7 +1366,7 @@ priv fn run_deferred_pr_create(
     job: agent.TurnJob,
     thread_cwd: str,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let title = agent.arg_req_str(a, "title")?.trim()
     let body = agent.arg_str(a, "body")?
@@ -1399,7 +1399,7 @@ priv fn run_deferred_pr_create(
     if !refs.is_empty() {
         let p = refs[0].clone()
         let now_ms = wall_ms()
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let _ = store.run_store< bool>(fx.db) { mut s =>
             if (s.get_thread(tid) ?? .None) is .Some(row) {
                 let linked = s.link_thread_pr(store.ThreadPrLink {
                     thread_id: tid.clone(),
@@ -1491,7 +1491,7 @@ priv fn run_deferred_link_issue(
     fx: FalqRuntime,
     job: agent.TurnJob,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let url = agent.arg_req_str(a, "url")?.trim()
     if !valid_preview_url(url) || !url.contains("/issues/") {
@@ -1500,7 +1500,7 @@ priv fn run_deferred_link_issue(
     let raw_tid = agent.arg_str(a, "thread_id")?.trim()
     let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
     let meta_key = "thread_linked_issues:${tid}"
-    let urls = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+    let urls = store.run_store< Vec<str>>(fx.db) { mut s =>
         let cur_json = ((try s.get_meta(meta_key)).ok() ?? .None) ?? "[]"
         let list = (try std.json.decode<Vec<str>>(cur_json)).ok() ?? []
         if !list.contains(url) {
@@ -1517,13 +1517,13 @@ priv fn run_deferred_review_annotations_list(
     fx: FalqRuntime,
     job: agent.TurnJob,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let a = tool_args(call)?
     let raw_tid = agent.arg_str(a, "thread_id")?.trim()
     let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
     let file_filter = agent.arg_str(a, "file_path")?.trim()
     let status_filter = agent.arg_str(a, "status")?.trim().lower()
-    let loaded = std.sync.Shared.with_mutex<store.Store, Result<Vec<ReviewAnnotation>, bsqlite.Error>>(fx.db) { mut s =>
+    let loaded = store.run_store< Result<Vec<ReviewAnnotation>, sql.Error>>(fx.db) { mut s =>
         try load_review_annotations(mut s)
     }
     let all = match loaded {
@@ -1544,7 +1544,7 @@ priv fn run_deferred_review_annotations_send_batch(
     fx: FalqRuntime,
     job: agent.TurnJob,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let raw_obj = (try std.json.Value.parse(call.args_json)).ok() ?? fail tool_error(call.name, "invalid json args")
     let raw_tid = agent.arg_str(a, "thread_id")?.trim()
@@ -1556,7 +1556,7 @@ priv fn run_deferred_review_annotations_send_batch(
         []
     }
     let now = wall_ms()
-    let res = std.sync.Shared.with_mutex<store.Store, Result<(Vec<ReviewAnnotation>, u64), bsqlite.Error>>(fx.db) { mut s =>
+    let res = store.run_store< Result<(Vec<ReviewAnnotation>, u64), sql.Error>>(fx.db) { mut s =>
         try {
             let cur = load_review_annotations(mut s)?
             let selected: Vec<ReviewAnnotation> = []
@@ -1591,7 +1591,7 @@ priv fn run_deferred_review_annotations_send_batch(
     "{\"ok\":true,\"count\":${ids.len()},\"annotation_ids\":${std.json.encode(ids)},\"prompt\":${std.json.encode(prompt)}}"
 }
 
-priv fn run_deferred_html_preview(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_deferred_html_preview(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let html = agent.arg_str(a, "html")?
     let path = agent.arg_str(a, "path")?.trim()
@@ -1628,7 +1628,7 @@ priv fn run_deferred_html_preview(fx: FalqRuntime, call: agent.ToolCall) -> str 
 
 // ---- Pack 4: Docs, Memory & Admin ----
 
-priv fn run_deferred_doc_write(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_deferred_doc_write(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let id = agent.arg_req_str(a, "id")?.trim()
     let title = agent.arg_req_str(a, "title")?.trim()
@@ -1636,7 +1636,7 @@ priv fn run_deferred_doc_write(fx: FalqRuntime, job: agent.TurnJob, call: agent.
     let kind = agent.arg_str(a, "kind")?.trim()
     let project_id = agent.arg_str(a, "project_id")?.trim()
     let now_ms = wall_ms()
-    let saved = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s =>
+    let saved = store.run_store< Option<store.DocumentRow>>(fx.db) { mut s =>
         (try s.upsert_document(store.DocumentRow {
             id: id,
             project_id: project_id,
@@ -1652,64 +1652,64 @@ priv fn run_deferred_doc_write(fx: FalqRuntime, job: agent.TurnJob, call: agent.
     "{\"ok\":true,\"document\":${std.json.encode(doc)}}"
 }
 
-priv fn run_deferred_doc_read(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn run_deferred_doc_read(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let a = tool_args(call)?
     let id = agent.arg_req_str(a, "id")?.trim()
-    let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s => s.get_document(id) ?? .None }
+    let found = store.run_store< Option<store.DocumentRow>>(fx.db) { mut s => s.get_document(id) ?? .None }
     let .Some(doc) = found else { fail tool_error(call.name, "no document '${id}'") }
     "{\"ok\":true,\"document\":${std.json.encode(doc)}}"
 }
 
-priv fn run_deferred_doc_list(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn run_deferred_doc_list(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let a = tool_args(call)?
     let project_id = agent.arg_str(a, "project_id")?.trim()
     let limit = agent.arg_i64(a, "limit", 50i64)?
-    let docs = std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRow>>(fx.db) { mut s =>
+    let docs = store.run_store< Vec<store.DocumentRow>>(fx.db) { mut s =>
         s.list_documents(project_id, if limit <= 0i64 { 50i64 } else { limit }) ?? []
     }
     "{\"ok\":true,\"documents\":${std.json.encode(docs)}}"
 }
 
-priv fn run_deferred_memory_search(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn run_deferred_memory_search(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     let a = tool_args(call)?
     let query = agent.arg_req_str(a, "query")?.trim()
     let limit = agent.arg_i64(a, "limit", 10i64)?
     let lim = if limit <= 0i64 { 10i64 } else { limit }
-    let (memories, threads) = std.sync.Shared.with_mutex<store.Store, (Vec<store.ArchivalMemoryRow>, Vec<store.ThreadSearchHit>)>(fx.db) { mut s =>
+    let (memories, threads) = store.run_store< (Vec<store.ArchivalMemoryRow>, Vec<store.ThreadSearchHit>)>(fx.db) { mut s =>
         (s.search_archival_memory(query, lim) ?? [], s.search_threads_rich(query, lim) ?? [])
     }
     "{\"ok\":true,\"memories\":${std.json.encode(memories)},\"threads\":${std.json.encode(threads)}}"
 }
 
-priv fn run_deferred_memory_save(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_deferred_memory_save(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let content = agent.arg_req_str(a, "content")?.trim()
     let tags = agent.arg_str(a, "tags")?.trim()
     let now_ms = wall_ms()
     let id = "mem-${now_ms}-${std.sync.next_unique_id()}"
     let row = store.ArchivalMemoryRow { id: id.clone(), tags: tags, content: content, created_at: now_ms }
-    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.archive_memory(row)).is_ok() }
+    let ok = store.run_store< bool>(fx.db) { mut s => (try s.archive_memory(row)).is_ok() }
     if !ok { fail tool_error(call.name, "failed to save archival memory") }
     "{\"ok\":true,\"id\":${std.json.encode(id)}}"
 }
 
-priv fn run_deferred_core_memory_set(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_deferred_core_memory_set(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let key = agent.arg_req_str(a, "key")?.trim()
     let content = agent.arg_req_str(a, "content")?
     let block = store.CoreMemoryBlock { key: key.clone(), content: content, updated_at: wall_ms() }
-    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.set_core_memory(block)).is_ok() }
+    let ok = store.run_store< bool>(fx.db) { mut s => (try s.set_core_memory(block)).is_ok() }
     if !ok { fail tool_error(call.name, "failed to set core memory '${key}'") }
     "{\"ok\":true,\"key\":${std.json.encode(key)}}"
 }
 
-priv fn run_deferred_core_memory_list(fx: FalqRuntime) -> str needs { std.sys.Fs } {
-    let blocks = std.sync.Shared.with_mutex<store.Store, Vec<store.CoreMemoryBlock>>(fx.db) { mut s => s.list_core_memory() ?? [] }
+priv fn run_deferred_core_memory_list(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } {
+    let blocks = store.run_store< Vec<store.CoreMemoryBlock>>(fx.db) { mut s => s.list_core_memory() ?? [] }
     "{\"ok\":true,\"blocks\":${std.json.encode(blocks)}}"
 }
 
-priv fn run_deferred_mcp_servers_list(fx: FalqRuntime) -> str needs { std.sys.Fs } {
-    let tools = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(fx.db) { mut s => s.list_mcp_tools() ?? [] }
+priv fn run_deferred_mcp_servers_list(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } {
+    let tools = store.run_store< Vec<store.McpToolRow>>(fx.db) { mut s => s.list_mcp_tools() ?? [] }
     let counts: Map<str, i64> = Map.new()
     for t in tools {
         let prev = counts.lookup_str(t.server) ?? 0i64
@@ -1731,8 +1731,8 @@ priv fn run_deferred_mcp_servers_list(fx: FalqRuntime) -> str needs { std.sys.Fs
     w.finish()
 }
 
-priv fn run_deferred_machines_list(fx: FalqRuntime) -> str needs { std.sys.Fs } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.MachineRow>>(fx.db) { mut s => s.list_machines() ?? [] }
+priv fn run_deferred_machines_list(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } {
+    let rows = store.run_store< Vec<store.MachineRow>>(fx.db) { mut s => s.list_machines() ?? [] }
     "{\"ok\":true,\"machines\":${std.json.encode(rows)}}"
 }
 
@@ -1882,7 +1882,7 @@ priv fn phone_error_json(err: PhoneRpcErrorWire) -> str {
     std.json.encode(err)
 }
 
-priv fn run_deferred_phone_bridge(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_deferred_phone_bridge(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let op = agent.arg_req_str(a, "op")?.trim()
     let device_id = agent.arg_req_str(a, "device_id")?.trim()
@@ -1919,7 +1919,7 @@ priv fn run_deferred_phone_bridge(fx: FalqRuntime, call: agent.ToolCall) -> str 
     }
 }
 
-priv fn load_phone_caps_locked(mut s: store.Store, now_ms: i64) -> Vec<PhoneDeviceCapability> needs { std.sys.Fs } {
+priv fn load_phone_caps_locked(mut s: store.Store, now_ms: i64) -> Vec<PhoneDeviceCapability> needs { store.FalqDb, std.sys.Fs } {
     let raw = (try s.get_meta(PHONE_CAPS_META_KEY)).ok() ?? .None
     let .Some(json_str) = raw else { return [] }
     let parsed = (try std.json.decode<Vec<PhoneDeviceCapability>>(json_str)).ok() ?? []
@@ -1932,7 +1932,7 @@ priv fn load_phone_caps_locked(mut s: store.Store, now_ms: i64) -> Vec<PhoneDevi
     live
 }
 
-priv fn save_phone_caps_locked(mut s: store.Store, caps: Vec<PhoneDeviceCapability>) -> bool needs { std.sys.Fs } {
+priv fn save_phone_caps_locked(mut s: store.Store, caps: Vec<PhoneDeviceCapability>) -> bool needs { store.FalqDb, std.sys.Fs } {
     (try s.set_meta(PHONE_CAPS_META_KEY, std.json.encode(caps))).is_ok()
 }
 
@@ -1943,7 +1943,7 @@ pub fn register_phone_capabilities(
     device_id: str,
     platform: str,
     capabilities: Vec<str>,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let dev = device_id.trim()
     if dev.is_empty() { return false }
     let clean_caps: Vec<str> = []
@@ -1954,7 +1954,7 @@ pub fn register_phone_capabilities(
         }
     }
     let now_ms = wall_ms()
-    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    store.run_store< bool>(fx.db) { mut s =>
         let live = load_phone_caps_locked(mut s, now_ms)
         live.retain({ d => d.device_id != dev })
         if !clean_caps.is_empty() {
@@ -1970,12 +1970,12 @@ pub fn register_phone_capabilities(
 }
 
 /// Removes a disconnected mobile device and wakes any pending `phone_*` reverse RPC calls waiting on it.
-pub fn disconnect_phone_device(fx: FalqRuntime, device_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn disconnect_phone_device(fx: FalqRuntime, device_id: str) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let dev = device_id.trim()
     if dev.is_empty() { return false }
     let now_ms = wall_ms()
     let pending_req_ids: Vec<str> = []
-    let removed = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let removed = store.run_store< bool>(fx.db) { mut s =>
         let live = load_phone_caps_locked(mut s, now_ms)
         let before = live.len()
         live.retain({ d => d.device_id != dev })
@@ -1995,16 +1995,16 @@ pub fn disconnect_phone_device(fx: FalqRuntime, device_id: str) -> bool needs { 
 }
 
 /// Lists live mobile devices that have announced at least one `phone_*` capability.
-pub fn connected_phone_capabilities(fx: FalqRuntime) -> Vec<PhoneDeviceCapability> needs { std.sys.Fs, std.sys.Clock } {
+pub fn connected_phone_capabilities(fx: FalqRuntime) -> Vec<PhoneDeviceCapability> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
-    std.sync.Shared.with_mutex<store.Store, Vec<PhoneDeviceCapability>>(fx.db) { mut s =>
+    store.run_store< Vec<PhoneDeviceCapability>>(fx.db) { mut s =>
         load_phone_caps_locked(mut s, now_ms)
     }
 }
 
 /// Returns only the `phone_*` tool specs supported by at least one live connected mobile device.
 /// Returns an empty list (0 wasted prompt tokens) when no phone is connected.
-pub fn advertised_phone_tool_specs(fx: FalqRuntime) -> Vec<agent.ToolSpec> needs { std.sys.Fs, std.sys.Clock } {
+pub fn advertised_phone_tool_specs(fx: FalqRuntime) -> Vec<agent.ToolSpec> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let devices = connected_phone_capabilities(fx)
     if devices.is_empty() {
         return []
@@ -2019,29 +2019,29 @@ pub fn advertised_phone_tool_specs(fx: FalqRuntime) -> Vec<agent.ToolSpec> needs
 }
 
 /// Returns pending reverse RPC requests queued for `device_id` (consumed once dequeued).
-pub fn dequeue_phone_rpc_requests(fx: FalqRuntime, device_id: str) -> Vec<PhoneRpcRequest> needs { std.sys.Fs } {
+pub fn dequeue_phone_rpc_requests(fx: FalqRuntime, device_id: str) -> Vec<PhoneRpcRequest> needs { store.FalqDb, std.sys.Fs } {
     let dev = device_id.trim()
     if dev.is_empty() { return [] }
     let wf = phone_req_workflow(dev)
-    std.sync.Shared.with_mutex<store.Store, Vec<PhoneRpcRequest>>(fx.db) { mut s =>
+    store.run_store< Vec<PhoneRpcRequest>>(fx.db) { mut s =>
         let rows = s.pending_workflow_mail(wf, PHONE_RPC_REQ_TOPIC) ?? []
         let out: Vec<PhoneRpcRequest> = []
         for r in rows {
             if (try std.json.decode<PhoneRpcRequest>(r.payload_json)) is .Ok(req) {
                 out.push(req)
             }
-            let mark: Vec<bsqlite.OwnedVal> = [.Int(r.id)]
-            let _ = (try s.db.exec_params("UPDATE workflow_mail SET consumed = 1 WHERE id = ?", mark.view_of())).is_ok()
+            let mark: Vec<sql.Val> = [.Int(r.id)]
+            let _ = (try store.db_exec("UPDATE workflow_mail SET consumed = 1 WHERE id = ?", mark.view_of())).is_ok()
         }
         out
     }
 }
 
 /// Records the connected phone's reverse RPC response and wakes the waiting MCP tool call.
-pub fn complete_phone_rpc(fx: FalqRuntime, reply: PhoneRpcResponse) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn complete_phone_rpc(fx: FalqRuntime, reply: PhoneRpcResponse) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     if reply.request_id.trim().is_empty() { return false }
     let now_ms = wall_ms()
-    let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let saved = store.run_store< bool>(fx.db) { mut s =>
         (try s.send_workflow_mail(phone_res_workflow(reply.request_id), PHONE_RPC_RES_TOPIC, std.json.encode(reply), now_ms)).is_ok()
     }
     if saved {
@@ -2050,14 +2050,14 @@ pub fn complete_phone_rpc(fx: FalqRuntime, reply: PhoneRpcResponse) -> bool need
     saved
 }
 
-priv fn take_phone_rpc_reply(fx: FalqRuntime, request_id: str) -> Option<PhoneRpcResponse> needs { std.sys.Fs } {
+priv fn take_phone_rpc_reply(fx: FalqRuntime, request_id: str) -> Option<PhoneRpcResponse> needs { store.FalqDb, std.sys.Fs } {
     let wf = phone_res_workflow(request_id)
-    std.sync.Shared.with_mutex<store.Store, Option<PhoneRpcResponse>>(fx.db) { mut s =>
+    store.run_store< Option<PhoneRpcResponse>>(fx.db) { mut s =>
         let rows = s.pending_workflow_mail(wf, PHONE_RPC_RES_TOPIC) ?? []
         if rows.is_empty() { return .None }
         let last = rows[rows.len() - 1u64].clone()
-        let mark: Vec<bsqlite.OwnedVal> = [.Int(last.id)]
-        let _ = (try s.db.exec_params("UPDATE workflow_mail SET consumed = 1 WHERE id = ?", mark.view_of())).is_ok()
+        let mark: Vec<sql.Val> = [.Int(last.id)]
+        let _ = (try store.db_exec("UPDATE workflow_mail SET consumed = 1 WHERE id = ?", mark.view_of())).is_ok()
         (try std.json.decode<PhoneRpcResponse>(last.payload_json)).ok()
     }
 }
@@ -2066,7 +2066,7 @@ priv fn find_phone_target(
     fx: FalqRuntime,
     requested_device_id: str,
     tool_name: str,
-) -> Option<PhoneDeviceCapability> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<PhoneDeviceCapability> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let live = connected_phone_capabilities(fx)
     for d in live {
         if !requested_device_id.is_empty() && d.device_id != requested_device_id {
@@ -2085,7 +2085,7 @@ priv fn run_phone_mcp_tool(
     fx: FalqRuntime,
     job: agent.TurnJob,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let req_dev = agent.arg_str(a, "device_id")?.trim()
     let raw_timeout = agent.arg_u64(a, "timeout_ms", PHONE_RPC_DEFAULT_TIMEOUT_MS)?
@@ -2114,7 +2114,7 @@ priv fn run_phone_mcp_tool(
         created_at_ms: now_ms,
     }
     let payload = std.json.encode(rpc_req)
-    let enqueued = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let enqueued = store.run_store< bool>(fx.db) { mut s =>
         (try s.send_workflow_mail(phone_req_workflow(target.device_id), PHONE_RPC_REQ_TOPIC, payload.clone(), now_ms)).is_ok()
     }
     if !enqueued {

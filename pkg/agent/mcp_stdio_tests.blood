@@ -57,14 +57,22 @@ priv fn call_named(state: std.sync.Shared<std.sync.Mutex<McpClientState>>, name:
 }
 
 test "a cancelled turn stops waiting for a busy server, a silent server and a human, and slow humans do not time a call out" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-mcp-wait")?
         defer { td.close() ?? () }
         let script = "${td.path()}/server.sh"
         let log = "${td.path()}/seen.log"
         std.sys.Fs.write_atomic(script, std.bytes.of_str(MOCK_WAITING_MCP).view_of())?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let shared = store.Store.open_memory()?
         let specs: Vec<(str, McpServerSpec)> = [("mock", .Stdio { command: "/bin/sh", args: [script.clone(), log.clone()], env: [], cwd: "" })]
         let state = std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(specs))
         defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
@@ -108,5 +116,7 @@ test "a cancelled turn stops waiting for a busy server, a silent server and a hu
         assert seen.contains("\"action\":\"accept\"") && seen.contains("\"result\":{\"action\":\"cancel\"}")
         assert seen.split("\"method\":\"initialize\"").len() == 2u64
         assert seen.split("\"reason\":\"cancelled\"").len() == 3u64
+    }
+        }
     }
 }

@@ -162,13 +162,13 @@ priv fn publish_goal_updated(
 
 /// Saves `goal` (or clears it when `.None`) on `thread_id` and broadcasts `goal_updated` + `thread_updated`.
 priv fn save_thread_goal(
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     thread_id: str,
     goal: Option<ThreadGoal>,
-) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let encoded = if goal is .Some(g) { std.json.encode(g) } else { "" }
-    let updated = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+    let updated = store.run_store< bool>(db) { mut s =>
         if (try s.update_thread_meta(thread_id, store.ThreadPatch { goal_json: .Some(encoded) })) is .Ok(.Some(row)) {
             publish_whole_thread(hub, mut s, row)
             true
@@ -224,14 +224,14 @@ priv fn handle_goal_send(
     turn_id: str,
     harness: str,
     body: SendRequest,
-) -> Option<SendReply> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> Option<SendReply> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if !body.attachment_ids.is_empty() {
         return .None
     }
     let .Some(cmd) = parse_goal_slash(body.prompt) else {
         return .None
     }
-    let existing = std.sync.Shared.with_mutex<store.Store, Option<ThreadGoal>>(fx.db) { mut s =>
+    let existing = store.run_store< Option<ThreadGoal>>(fx.db) { mut s =>
         if (s.get_thread(thread_id) ?? .None) is .Some(row) {
             decode_thread_goal(row.goal_json)
         } else {
@@ -277,8 +277,8 @@ priv fn update_goal_after_turn(
     outcome: GoalTurnOutcome,
     spent: agent.TokenUsage,
     ran_ns: u64,
-) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let existing = std.sync.Shared.with_mutex<store.Store, Option<ThreadGoal>>(fx.db) { mut s =>
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let existing = store.run_store< Option<ThreadGoal>>(fx.db) { mut s =>
         if (s.get_thread(thread_id) ?? .None) is .Some(row) {
             decode_thread_goal(row.goal_json)
         } else {
@@ -322,11 +322,11 @@ priv fn update_goal_after_turn(
 
 /// Absorbs an ACP `goal_updated` payload (`{"session_id":...,"goal":...}`) into `threads.goal_json`.
 priv fn merge_acp_goal_update(
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     thread_id: str,
     payload_json: str,
-) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if thread_id.is_empty() { return }
     let val = (try std.json.Value.parse(payload_json)).ok() ?? return
     let .Some(goal_val) = val.get_view("goal") else { return }

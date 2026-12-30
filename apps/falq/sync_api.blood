@@ -68,7 +68,7 @@ priv fn handle_thread_read(
     fx: FalqRuntime,
     thread_id: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if thread_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "thread_id is required")
     }
@@ -80,7 +80,7 @@ priv fn handle_thread_read(
         }
     }
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-    let updated: Result<Option<i64>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<i64>, bsqlite.Error>>(fx.db) { mut s =>
+    let updated: Result<Option<i64>, sql.Error> = store.run_store< Result<Option<i64>, sql.Error>>(fx.db) { mut s =>
         try s.mark_thread_read(thread_id, body.last_read_seq, now_ms)
     }
     match updated {
@@ -142,7 +142,7 @@ priv fn handle_presence_list(
 priv fn handle_pairing_create(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let body: protocol.PairingCreateReq = if req.body_bytes().is_empty() {
         protocol.PairingCreateReq {}
     } else {
@@ -165,7 +165,7 @@ priv fn handle_pairing_create(
         return http.Response.error_json(500u16, "entropy_error", "failed to generate pairing token")
     }
     let token_hash = sha256_hex_str(token)
-    let res: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let res: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try s.create_pairing_token(token_hash, body.label, server_url, now_ms, expires_at_ms)
     }
     match res {
@@ -187,7 +187,7 @@ priv fn handle_pairing_redeem(
     fx: FalqRuntime,
     req: http.Request,
     access_key: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let body = std.json.decode_bytes<protocol.PairingRedeemReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -197,7 +197,7 @@ priv fn handle_pairing_redeem(
     }
     let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
     let token_hash = sha256_hex_str(token)
-    let redeemed: Result<Option<str>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<str>, bsqlite.Error>>(fx.db) { mut s =>
+    let redeemed: Result<Option<str>, sql.Error> = store.run_store< Result<Option<str>, sql.Error>>(fx.db) { mut s =>
         try s.redeem_pairing_token(token_hash, now_ms)
     }
     match redeemed {
@@ -220,7 +220,7 @@ priv fn handle_pairing_redeem(
 priv fn handle_push_register(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let body = std.json.decode_bytes<protocol.PushRegisterReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -244,7 +244,7 @@ priv fn handle_push_register(
         created_at_ms: now_ms,
         last_seen_ms: now_ms,
     }
-    let saved: Result<protocol.PushDevice, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<protocol.PushDevice, bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<protocol.PushDevice, sql.Error> = store.run_store< Result<protocol.PushDevice, sql.Error>>(fx.db) { mut s =>
         try s.upsert_push_device(dev)
     }
     match saved {
@@ -254,8 +254,8 @@ priv fn handle_push_register(
 }
 
 /// `GET /api/v1/push/devices`: lists registered push devices.
-priv fn handle_push_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
-    let listed: Result<Vec<protocol.PushDevice>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<protocol.PushDevice>, bsqlite.Error>>(fx.db) { mut s =>
+priv fn handle_push_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let listed: Result<Vec<protocol.PushDevice>, sql.Error> = store.run_store< Result<Vec<protocol.PushDevice>, sql.Error>>(fx.db) { mut s =>
         try s.list_push_devices()
     }
     match listed {
@@ -265,11 +265,11 @@ priv fn handle_push_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } 
 }
 
 /// `DELETE /api/v1/push/{device_id}`: unregisters a push device.
-priv fn handle_push_delete(fx: FalqRuntime, device_id: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_push_delete(fx: FalqRuntime, device_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     if device_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "device_id is required")
     }
-    let deleted: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+    let deleted: Result<bool, sql.Error> = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
         try s.delete_push_device(device_id)
     }
     match deleted {
@@ -290,7 +290,7 @@ priv fn invoke_ext_lua_ui(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     fx: FalqRuntime,
     call: LuaUiCall,
-) -> Result<protocol.LuaUiTree, http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> Result<protocol.LuaUiTree, http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let id = call.ext_id
     let installed = installed_extensions(fx, "")
     let grants = user_trust_grants(fx, installed.view_of())
@@ -342,7 +342,7 @@ priv fn handle_ext_lua_ui_get(
     fx: FalqRuntime,
     req: http.Request,
     id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let surface = query_value(req, "surface")
     let thread_id = query_value(req, "thread_id")
     let params_json = "{\"surface\":${std.json.encode(surface)},\"thread_id\":${std.json.encode(thread_id)}}"
@@ -360,7 +360,7 @@ priv fn handle_ext_lua_ui_action(
     fx: FalqRuntime,
     req: http.Request,
     id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let body = std.json.decode_bytes<protocol.LuaUiActionReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -405,7 +405,7 @@ priv fn handle_settings_schema() -> http.Response {
 priv fn handle_settings_patch(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let raw_patch = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "settings patch must be valid UTF-8")
     }
@@ -418,7 +418,7 @@ priv fn handle_settings_patch(
     } else {
         raw_patch
     }
-    let result: Result<str, str> = std.sync.Shared.with_mutex<store.Store, Result<str, str>>(fx.db) { mut s =>
+    let result: Result<str, str> = store.run_store< Result<str, str>>(fx.db) { mut s =>
         let cur = match try s.get_meta(WEB_SETTINGS_KEY) {
             .Ok(.Some(v)) => v
             .Ok(.None) => "{}"
@@ -538,10 +538,10 @@ priv fn env_value_from_list(env: [str], key: str) -> str {
 }
 
 /// Looks up a speech API key from vault first, then `config.toml` `[providers.<provider>]`, then `base_child_env`.
-priv fn lookup_voice_key(fx: FalqRuntime, vault_names: [str], provider_id: str, env_names: [str]) -> str needs { std.sys.Fs } {
+priv fn lookup_voice_key(fx: FalqRuntime, vault_names: [str], provider_id: str, env_names: [str]) -> str needs { store.FalqDb, std.sys.Fs } {
     if !fx.vault_key.is_empty() {
         let vk = fx.vault_key.clone()
-        let found: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+        let found: Option<str> = store.run_store< Option<str>>(fx.db) { mut s =>
             for vn in vault_names {
                 let got: Option<Option<str>> = try s.vault_get(vk.view_of(), vn)
                 if got is .Some(.Some(secret)) && !secret.trim().is_empty() {
@@ -564,7 +564,7 @@ priv fn lookup_voice_key(fx: FalqRuntime, vault_names: [str], provider_id: str, 
 }
 
 /// Resolves the speech-to-text upstream (OpenAI or Groq Whisper-compatible) from vault, config, or env.
-pub fn resolve_voice_transcribe_config(fx: FalqRuntime, req: VoiceTranscribeReq) -> Result<VoiceUpstreamConfig, (u16, str, str)> needs { std.sys.Fs } {
+pub fn resolve_voice_transcribe_config(fx: FalqRuntime, req: VoiceTranscribeReq) -> Result<VoiceUpstreamConfig, (u16, str, str)> needs { store.FalqDb, std.sys.Fs } {
     let wanted = std.text.ascii_lower_str(req.provider.trim())
     let custom_url = env_value_from_list(fx.base_child_env.view_of(), "FALQ_VOICE_TRANSCRIBE_URL")
     let openai_key = lookup_voice_key(fx, ["OPENAI_API_KEY", "openai_api_key"], "openai", ["OPENAI_API_KEY"])
@@ -590,7 +590,7 @@ pub fn resolve_voice_transcribe_config(fx: FalqRuntime, req: VoiceTranscribeReq)
 }
 
 /// Resolves the text-to-speech upstream (OpenAI or ElevenLabs) from vault, config, or env.
-pub fn resolve_voice_speak_config(fx: FalqRuntime, req: VoiceSpeakReq) -> Result<VoiceUpstreamConfig, (u16, str, str)> needs { std.sys.Fs } {
+pub fn resolve_voice_speak_config(fx: FalqRuntime, req: VoiceSpeakReq) -> Result<VoiceUpstreamConfig, (u16, str, str)> needs { store.FalqDb, std.sys.Fs } {
     let wanted = std.text.ascii_lower_str(req.provider.trim())
     let fmt = if req.format.trim().is_empty() { "mp3" } else { std.text.ascii_lower_str(req.format.trim()) }
     if voice_audio_content_type(fmt).is_none() {
@@ -826,7 +826,7 @@ priv fn run_local_tts_fallback(
 priv fn handle_voice_transcribe(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let ct = std.text.ascii_lower_str(req.header("Content-Type") ?? "")
     let raw_body = req.body_bytes()
     if raw_body.is_empty() {
@@ -955,7 +955,7 @@ priv fn handle_voice_transcribe(
 priv fn handle_voice_speak(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let body = std.json.decode_bytes<VoiceSpeakReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -1137,7 +1137,7 @@ pub struct PhoneRpcReplyRes {
 priv fn handle_phone_capabilities(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let body = std.json.decode_bytes<PhoneCapabilitiesReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -1167,7 +1167,7 @@ priv fn handle_phone_capabilities(
 priv fn handle_phone_rpc_poll(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let device_id = query_value(req, "device_id").trim()
     if device_id.is_empty() || device_id.len() > 128u64 {
         return http.Response.error_json(400u16, "bad_request", "device_id query parameter is required")
@@ -1180,7 +1180,7 @@ priv fn handle_phone_rpc_poll(
 priv fn handle_phone_rpc_reply(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let body = std.json.decode_bytes<PhoneRpcReplyReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }

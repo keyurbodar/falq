@@ -232,7 +232,7 @@ pub struct WorktreeConfigReply {
 
 // ---- Persistence helpers ----
 
-priv fn load_wt_checkpoints(mut s: store.Store) -> Vec<WorktreeCheckpoint> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn load_wt_checkpoints(mut s: store.Store) -> Vec<WorktreeCheckpoint> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let raw = s.get_meta(WT_CHECKPOINTS_META_KEY)?
     match raw {
         .Some(txt) if !txt.trim().is_empty() => {
@@ -245,11 +245,11 @@ priv fn load_wt_checkpoints(mut s: store.Store) -> Vec<WorktreeCheckpoint> needs
     }
 }
 
-priv fn save_wt_checkpoints(mut s: store.Store, list: Vec<WorktreeCheckpoint>) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn save_wt_checkpoints(mut s: store.Store, list: Vec<WorktreeCheckpoint>) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     s.set_meta(WT_CHECKPOINTS_META_KEY, std.json.encode(list))?
 }
 
-priv fn load_preserved_branches(mut s: store.Store) -> Vec<PreservedBranchRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn load_preserved_branches(mut s: store.Store) -> Vec<PreservedBranchRecord> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let raw = s.get_meta(WT_PRESERVED_BRANCHES_META_KEY)?
     match raw {
         .Some(txt) if !txt.trim().is_empty() => {
@@ -262,7 +262,7 @@ priv fn load_preserved_branches(mut s: store.Store) -> Vec<PreservedBranchRecord
     }
 }
 
-priv fn save_preserved_branches(mut s: store.Store, list: Vec<PreservedBranchRecord>) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn save_preserved_branches(mut s: store.Store, list: Vec<PreservedBranchRecord>) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     s.set_meta(WT_PRESERVED_BRANCHES_META_KEY, std.json.encode(list))?
 }
 
@@ -509,10 +509,10 @@ priv fn evaluate_worktree_cleanup(
 // ---- Handlers: 1. Checkpoints ----
 
 /// `GET /api/v1/worktrees/checkpoints`
-pub fn handle_worktree_checkpoints_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+pub fn handle_worktree_checkpoints_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let wt_filter = query_value(req, "worktree").trim().clone()
     let thread_filter = query_value(req, "thread_id").trim().clone()
-    let res: Result<Vec<WorktreeCheckpoint>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<WorktreeCheckpoint>, bsqlite.Error>>(fx.db) { mut s =>
+    let res: Result<Vec<WorktreeCheckpoint>, sql.Error> = store.run_store< Result<Vec<WorktreeCheckpoint>, sql.Error>>(fx.db) { mut s =>
         try load_wt_checkpoints(mut s)
     }
     match res {
@@ -537,7 +537,7 @@ pub fn handle_worktree_checkpoints_get(fx: FalqRuntime, req: http.Request) -> ht
 pub fn handle_worktree_checkpoints_post(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let body = std.json.decode_bytes<WorktreeCheckpointReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -557,7 +557,7 @@ pub fn handle_worktree_checkpoints_post(
         status: status,
         updated_at_ms: now,
     }
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             let cur = load_wt_checkpoints(mut s)?
             let replaced = for i in 0u64..cur.len() {
@@ -611,7 +611,7 @@ pub fn handle_worktree_cleanup_preview(req: http.Request) -> http.Response needs
 }
 
 /// `POST /api/v1/worktrees/cleanup/run`
-pub fn handle_worktree_cleanup_run(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn handle_worktree_cleanup_run(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let body = std.json.decode_bytes<WorktreeCleanupReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -670,7 +670,7 @@ pub fn handle_worktree_cleanup_run(fx: FalqRuntime, req: http.Request) -> http.R
     }
 
     if !newly_preserved.is_empty() {
-        let _ = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        let _ = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
             try {
                 let cur = load_preserved_branches(mut s)?
                 for rec in newly_preserved {
@@ -702,9 +702,9 @@ pub fn handle_worktree_cleanup_run(fx: FalqRuntime, req: http.Request) -> http.R
 }
 
 /// `GET /api/v1/worktrees/preserved-branches`
-pub fn handle_preserved_branches_list(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+pub fn handle_preserved_branches_list(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let repo_filter = query_value(req, "repo_path").trim().clone()
-    let res: Result<Vec<PreservedBranchRecord>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<PreservedBranchRecord>, bsqlite.Error>>(fx.db) { mut s =>
+    let res: Result<Vec<PreservedBranchRecord>, sql.Error> = store.run_store< Result<Vec<PreservedBranchRecord>, sql.Error>>(fx.db) { mut s =>
         try load_preserved_branches(mut s)
     }
     match res {
@@ -726,7 +726,7 @@ pub fn handle_preserved_branches_list(fx: FalqRuntime, req: http.Request) -> htt
 pub fn handle_preserved_branches_resolve(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Process } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
     let body = std.json.decode_bytes<PreservedBranchResolveReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -749,7 +749,7 @@ pub fn handle_preserved_branches_resolve(
     }
 
     let real_repo = (try std.sys.Fs.resolve(repo_path)).ok() ?? repo_path.clone()
-    let res: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+    let res: Result<bool, sql.Error> = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
         try {
             let cur = load_preserved_branches(mut s)?
             let next: Vec<PreservedBranchRecord> = []
@@ -1217,7 +1217,7 @@ priv fn discover_worktree_ports(
 }
 
 /// `GET /api/v1/worktrees/ports` (optional `?worktree=...`)
-pub fn handle_worktree_ports_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+pub fn handle_worktree_ports_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let filter_raw = query_value(req, "worktree").trim().clone()
     let filter_wt = if filter_raw.is_empty() {
         ""
@@ -1227,7 +1227,7 @@ pub fn handle_worktree_ports_get(fx: FalqRuntime, req: http.Request) -> http.Res
 
     let known_worktrees: Vec<str> = []
     if filter_wt.is_empty() {
-        let projects = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(fx.db) { mut s =>
+        let projects = store.run_store< Vec<store.ProjectRow>>(fx.db) { mut s =>
             s.list_projects() ?? []
         }
         for p in projects {
@@ -1238,7 +1238,7 @@ pub fn handle_worktree_ports_get(fx: FalqRuntime, req: http.Request) -> http.Res
                 }
             }
         }
-        let threads = std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(fx.db) { mut s =>
+        let threads = store.run_store< Vec<store.ThreadRow>>(fx.db) { mut s =>
             s.list_threads(200i64) ?? []
         }
         for t in threads {
@@ -1258,7 +1258,7 @@ pub fn handle_worktree_ports_get(fx: FalqRuntime, req: http.Request) -> http.Res
 // ---- Handlers: 5. Worktree Config (`GET /api/v1/worktrees/config?root=...`) ----
 
 /// `GET /api/v1/worktrees/config?root=...`
-pub fn handle_worktree_config_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+pub fn handle_worktree_config_get(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let root = query_value(req, "root").trim().clone()
     if root.is_empty() || root.contains("\0") {
         return http.Response.error_json(400u16, "bad_request", "'root' query parameter is required")
@@ -1305,7 +1305,7 @@ pub fn handle_worktree_config_get(fx: FalqRuntime, req: http.Request) -> http.Re
     }
 
     let canonical = (try std.sys.Fs.resolve(root)).ok() ?? root.clone()
-    let approved_raw = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+    let approved_raw = store.run_store< Option<str>>(fx.db) { mut s =>
         (try s.get_meta("worktree_layout_approved:${canonical}")).ok() ?? .None
     }
     let layout_approved = false
@@ -1358,7 +1358,7 @@ pub fn dispatch_worktree_ops_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_WT_CHECKPOINTS_GET => .Some(handle_worktree_checkpoints_get(fx, req))
         ROUTE_WT_CHECKPOINTS_POST => .Some(handle_worktree_checkpoints_post(fx, req))

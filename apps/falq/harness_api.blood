@@ -400,9 +400,9 @@ priv fn program_version(fx: FalqRuntime, program: str) -> str needs { std.sys.Pr
 }
 
 /// Starts the harness once to learn what it offers, and remembers the answer, failures too.
-priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> HarnessStatusReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> HarnessStatusReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
     let h = known_harness(fx, id)?
-    let known = std.sync.Shared.with_mutex<store.Store, Option<store.ProviderStatusRow>>(fx.db) { mut s => s.get_provider_status(id) ?? .None }
+    let known = store.run_store< Option<store.ProviderStatusRow>>(fx.db) { mut s => s.get_provider_status(id) ?? .None }
     // What an earlier version stored of a program says nothing of its commands.
     let is_acp = h.driver == "acp" || h.driver == "acp-jsonrpc"
     let now_ms = wall_ms()
@@ -453,18 +453,16 @@ priv fn probe_harness(fx: FalqRuntime, id: str, body: HarnessProbeRequest) -> Ha
             row.error = "'${h.command}' is not installed"
         }
     }
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_provider_status(row)).is_ok() }
+    let _ = store.run_store< bool>(fx.db) { mut s => (try s.upsert_provider_status(row)).is_ok() }
     announce_harness(fx.hub, id, row.ok, stored_commands(row.payload_json))
     status_reply(row, false, wall_ms())
 }
 
 /// What the last probe of every configured harness found, for those that had one. Reads beside the writer where the
 /// database is a file, as the bootstrap may not wait for it.
-priv fn harness_statuses(fx: FalqRuntime) -> Vec<HarnessStatusReply> needs { std.sys.Fs } {
+priv fn harness_statuses(fx: FalqRuntime) -> Vec<HarnessStatusReply> needs { store.FalqDb, std.sys.Fs } {
     let ids = [id.clone() for (id, _) in fx.current_config().effective_harnesses()]
-    let db = if fx.snapshot_db is .Some(beside) { beside.share() } else { fx.db.share() }
-    defer std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
-    std.sync.Shared.with_mutex<store.Store, Vec<HarnessStatusReply>>(db) { mut s =>
+    store.run_store< Vec<HarnessStatusReply>>(fx.db) { mut s =>
         let out: Vec<HarnessStatusReply> = []
         for id in ids {
             if (s.get_provider_status(id) ?? .None) is .Some(row) { out.push(status_reply(row, true)) }
@@ -475,7 +473,7 @@ priv fn harness_statuses(fx: FalqRuntime) -> Vec<HarnessStatusReply> needs { std
 
 /// Offers configured `[harnesses.<id>].models` and models cached from earlier probes, without starting any agent.
 /// Runs synchronously at server boot so the model picker is populated at 0 ms.
-priv fn restore_harness_models(fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn restore_harness_models(fx: FalqRuntime) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     for (id, h) in fx.current_config().effective_harnesses() {
         if !h.models.is_empty() {
             offer_harness_catalog_models(fx, id, config_harness_models(id, h.models))
@@ -493,7 +491,7 @@ priv fn restore_harness_models(fx: FalqRuntime) needs { std.sys.Fs, std.sys.Cloc
 priv fn probe_installed_harnesses_boot(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     for h in look_for_harnesses(fx) {
@@ -705,7 +703,7 @@ priv struct StoredSessionQuery {
 }
 
 /// The conversations the agent has stored, through the idle agent of the thread when it has one.
-priv fn list_harness_sessions(fx: FalqRuntime, id: str, q: StoredSessionQuery) -> agent.AcpSessionPage needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
+priv fn list_harness_sessions(fx: FalqRuntime, id: str, q: StoredSessionQuery) -> agent.AcpSessionPage needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
     let _ = known_harness(fx, id)?
     let dir = if q.cwd.is_empty() && !q.thread_id.is_empty() { existing_thread(fx, q.thread_id)?.cwd } else { q.cwd.clone() }
     let req = idle_agent_request(fx, id, IdleAgent { cwd: idle_agent_cwd(fx, dir)?, thread_id: q.thread_id.clone() })?
@@ -721,7 +719,7 @@ priv fn list_harness_sessions(fx: FalqRuntime, id: str, q: StoredSessionQuery) -
 }
 
 /// Has the next turn of a thread go on with `session_id`.
-priv fn bind_session(fx: FalqRuntime, thread_id: str, harness: str, session_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
+priv fn bind_session(fx: FalqRuntime, thread_id: str, harness: str, session_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
     let _ = existing_thread(fx, thread_id)?
     if fx.turns.active_turn(thread_id) is .Some(_) {
         fail answered(409u16, "thread_busy", "thread '${thread_id}' is still running")
@@ -730,7 +728,7 @@ priv fn bind_session(fx: FalqRuntime, thread_id: str, harness: str, session_id: 
     remember_provider_session(fx.db, thread_id, harness, session_id, true)
 }
 
-priv fn use_harness_session(fx: FalqRuntime, id: str, body: HarnessSessionRequest) -> HarnessSessionReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
+priv fn use_harness_session(fx: FalqRuntime, id: str, body: HarnessSessionRequest) -> HarnessSessionReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
     let _ = known_harness(fx, id)?
     let t = existing_thread(fx, body.thread_id)?
     let own = provider_session_of(t, id)
@@ -760,7 +758,7 @@ priv fn use_harness_session(fx: FalqRuntime, id: str, body: HarnessSessionReques
 }
 
 /// Deletes a conversation the agent has stored. A thread that was in it starts a new one.
-priv fn delete_harness_session(fx: FalqRuntime, id: str, session_id: str, thread_id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
+priv fn delete_harness_session(fx: FalqRuntime, id: str, session_id: str, thread_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } fails { http.Answered } {
     let _ = known_harness(fx, id)?
     let thr: Option<store.ThreadRow> = if thread_id.is_empty() { .None } else { .Some(existing_thread(fx, thread_id)?) }
     if thr is .Some(t) && fx.turns.active_turn(t.id) is .Some(_) {

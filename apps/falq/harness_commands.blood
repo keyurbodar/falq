@@ -97,7 +97,7 @@ priv fn stored_commands(payload_json: str) -> Vec<HarnessSlashCommand> {
 }
 
 /// The commands of every configured harness that ever named any, by its id.
-priv fn harness_commands(fx: FalqRuntime) -> Map<str, Vec<HarnessSlashCommand>> needs { std.sys.Fs } {
+priv fn harness_commands(fx: FalqRuntime) -> Map<str, Vec<HarnessSlashCommand>> needs { store.FalqDb, std.sys.Fs } {
     let out: Map<str, Vec<HarnessSlashCommand>> = Map.new()
     for s in harness_statuses(fx) {
         if !s.commands.is_empty() { out.insert(s.harness_id.clone(), s.commands.clone()) }
@@ -121,11 +121,11 @@ priv fn announce_harness(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState
 /// Keeps the commands that `harness` announced in the middle of a turn as if a probe had found them, and tells every client
 /// when they are new. An agent announces an empty list before it knows its commands, so that one says nothing.
 priv fn learn_harness_commands(
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     harness: str,
     announced: str,
-) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let told = std.json.Value.parse(announced) ?? return
     let list_opt: Option<std.json.Value> = if told.get_view("commands") is .Some(c) {
         .Some(c.to_owned())
@@ -137,7 +137,7 @@ priv fn learn_harness_commands(
     let .Some(list) = list_opt else { return }
     let commands = commands_in(list)
     if commands.is_empty() { return }
-    let saved = std.sync.Shared.with_mutex<store.Store, Option<bool>>(db) { mut s =>
+    let saved = store.run_store< Option<bool>>(db) { mut s =>
         // Without a probe there is no telling when it was, so the next boot still asks.
         let row = (s.get_provider_status(harness) ?? .None) ?? store.ProviderStatusRow { harness_id: harness.clone(), ok: true, payload_json: "{}", probed_at_ms: 0i64 }
         if stored_commands(row.payload_json) == commands { return .None }
@@ -153,11 +153,11 @@ priv fn learn_harness_commands(
 
 /// Learns the commands of `harness` from what its turn reports. Empty for an agent on another machine, which has its own.
 priv layer HarnessCommandSink(
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     harness: str,
     thread_id: str,
-): agent.EventSink needs { agent.EventSink, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+): agent.EventSink needs { store.FalqDb, agent.EventSink, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     fn emit(ev: agent.Event) {
         // The call id tells it from the output of a tool that has this name.
         if ev is .ToolOutputDelta { call_id, name, chunk, .. } && call_id.starts_with("acp:") {
@@ -415,7 +415,7 @@ priv fn skill_matches_harness(source: str, harness_id: str) -> bool {
 }
 
 /// What the harnesses offer for work in `cwd`, which must be an existing directory unless it is empty.
-priv fn harness_catalog(fx: FalqRuntime, cwd: str) -> HarnessCatalogReply needs { std.sys.Fs, std.sys.Clock } fails { http.Answered } {
+priv fn harness_catalog(fx: FalqRuntime, cwd: str) -> HarnessCatalogReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { http.Answered } {
     let dir = if cwd.is_empty() { "" } else { idle_agent_cwd(fx, cwd)? }
     let installed = installed_extensions(fx, "")
     let stored = decode_plugins(stored_plugin_rows(fx))

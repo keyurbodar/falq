@@ -34,15 +34,15 @@ priv fn fail_routine(
     id: str,
     why: str,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let _ = store.run_store< bool>(fx.db) { mut s =>
         (try s.record_routine_result(id, false, now_ms.to_i64())).is_ok()
     }
     publish_routine(fx, id, "routine_failed", RoutineFrame { routine_id: id.clone(), fired: false, error: why.clone() })
 }
 
 /// Where a routine's Lua watch script reads files: the directory of its thread, else the configured default.
-priv fn routine_cwd(fx: FalqRuntime, r: store.RoutineRow) -> str needs { std.sys.Fs } {
+priv fn routine_cwd(fx: FalqRuntime, r: store.RoutineRow) -> str needs { store.FalqDb, std.sys.Fs } {
     let local = if load_thread(fx, r.thread_id) is .Some(t) && (t.machine_id.is_empty() || t.machine_id == "local") { t.cwd.clone() } else { "" }
     skill_root(fx, local)
 }
@@ -52,7 +52,7 @@ priv fn run_routine(
     r: store.RoutineRow,
     now_ms: u64,
     is_forced: bool = false,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let rst = agent.routine_state(r)
     if !rst.can_fire() && !is_forced {
         return ""
@@ -78,10 +78,10 @@ priv fn run_routine(
         return ""
     }
     // Before the turn is queued: a turn that fails at once clears the hash again to ask for a retry.
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let _ = store.run_store< bool>(fx.db) { mut s =>
         (try s.set_routine_hash(r.id, "${ev.content_hash}", now_ms.to_i64(), output)).is_ok()
     }
-    let ext_opt = std.sync.Shared.with_mutex<store.Store, Option<store.RoutineScheduleExtRow>>(fx.db) { mut s =>
+    let ext_opt = store.run_store< Option<store.RoutineScheduleExtRow>>(fx.db) { mut s =>
         (try s.get_routine_schedule_ext(r.id)).ok() ?? .None
     }
     let base_tid = if r.thread_id.is_empty() { "routine:${r.id}" } else { r.thread_id.clone() }
@@ -126,12 +126,12 @@ priv fn run_routine_tick(
     fx: FalqRuntime,
     last_tick: std.sync.Atomic<u64>,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let last_ms = last_tick.swap(now_ms, std.sync.Ordering.Relaxed)
     let now_i64 = now_ms.to_i64()
 
     // 1. Claim and wake all due durable workflow clocks (sleeps, retry backoffs, SuspendOnFailure auto-resumes).
-    let due_clocks = std.sync.Shared.with_mutex<store.Store, Vec<store.WfClockRow>>(fx.db) { mut s =>
+    let due_clocks = store.run_store< Vec<store.WfClockRow>>(fx.db) { mut s =>
         (try s.wf_claim_due_clocks(now_i64, 50i64)).ok() ?? []
     }
     for clk in due_clocks {
@@ -139,7 +139,7 @@ priv fn run_routine_tick(
     }
 
     // 2. Evaluate due scheduled routines with single-lock batch ext load, persisted next_run_at_ms, circuit breaker, and guard commands.
-    let (rs, exts) = std.sync.Shared.with_mutex<store.Store, (Vec<store.RoutineRow>, Vec<store.RoutineScheduleExtRow>)>(fx.db) { mut s =>
+    let (rs, exts) = store.run_store< (Vec<store.RoutineRow>, Vec<store.RoutineScheduleExtRow>)>(fx.db) { mut s =>
         (s.list_routines() ?? [], (try s.list_routine_schedule_exts()).ok() ?? [])
     }
     let ext_map: Map<str, store.RoutineScheduleExtRow> = Map.new()
@@ -170,7 +170,7 @@ priv fn run_routine_tick(
         let is_once = ext.schedule_kind == "once" || (agent.parse_routine_schedule(r.schedule, r.timezone_offset_min) is .Once { .. })
         if is_once {
             // Before it runs: once means at most once.
-            let off = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            let off = store.run_store< bool>(fx.db) { mut s =>
                 (try disable_once_routine_before_dispatch(mut s, r.id, now_i64)).ok() ?? false
             }
             if !off { continue }
@@ -179,7 +179,7 @@ priv fn run_routine_tick(
             let (guard_ok, _, _) = evaluate_routine_guard(fx, ext.guard_command, routine_cwd(fx, r))
             if !guard_ok {
                 let next_ms = compute_next_routine_run_ms(ext.clone(), r.schedule, r.timezone_offset_min, now_i64)
-                let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                let _ = store.run_store< bool>(fx.db) { mut s =>
                     (try s.set_routine_schedule_ext(store.RoutineScheduleExtRow { last_run_at_ms: now_i64, next_run_at_ms: next_ms, ..ext.clone() })).is_ok()
                 }
                 continue
@@ -187,7 +187,7 @@ priv fn run_routine_tick(
         }
         if has_ext {
             let next_ms = compute_next_routine_run_ms(ext.clone(), r.schedule, r.timezone_offset_min, now_i64)
-            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            let _ = store.run_store< bool>(fx.db) { mut s =>
                 (try s.set_routine_schedule_ext(store.RoutineScheduleExtRow { last_run_at_ms: now_i64, next_run_at_ms: next_ms, ..ext.clone() })).is_ok()
             }
         }
@@ -199,7 +199,7 @@ priv fn run_routine_tick(
 priv fn routine_loop(
     fx: FalqRuntime,
     stop: std.sync.WaitFlag,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let last_tick = std.sync.Atomic.new<u64>(0u64)
     let last_prune = std.sync.Atomic.new<u64>(0u64)
     let last_hib = std.sync.Atomic.new<u64>(0u64)
@@ -219,7 +219,7 @@ priv fn routine_loop(
 priv fn routine_task(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     stop: std.sync.WaitFlag,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     routine_loop(fx, stop)
@@ -229,7 +229,7 @@ priv fn routine_task(
 priv fn turn_worker_task(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     workers: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     scope {
@@ -241,7 +241,7 @@ priv fn turn_worker_task(
     }
 }
 
-priv fn run_turn_workers(fx: FalqRuntime, workers: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+priv fn run_turn_workers(fx: FalqRuntime, workers: u64) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
     std.tasks.parallel_for(workers) { _ =>
         fx.turns.work { job => execute_turn(fx, job) }
     }
@@ -256,7 +256,7 @@ priv fn watcher_tasks(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     watch_dir: str,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.os.Libc, pty.PtySys, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.os.Libc, pty.PtySys, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.NodeTunnel } {
     scope {
         let t_shell = fork { prewarm_first_terminal(cell, terms, watch_dir) }
         let t_cfg = fork { run_config_watcher(cell, stop) }
@@ -278,13 +278,13 @@ priv fn watcher_tasks(
     }
 }
 
-priv fn files_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, watch_dir: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, prompts: std.sync.Shared<PromptDiscoveryCache>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
+priv fn files_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, watch_dir: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, prompts: std.sync.Shared<PromptDiscoveryCache>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
-    run_multi_project_watch_cached(fx.db, watch_dir, fx.hub, stop, prompts, .None, .Some(fx.scm.share()), share_readers(fx.readers))
+    run_multi_project_watch_cached(fx.db, watch_dir, fx.hub, stop, prompts, .None, .Some(fx.scm.share()))
 }
 
-priv fn vcs_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, watch_dir: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
+priv fn vcs_task(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, watch_dir: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     run_vcs_watch(fx, watch_dir, stop)
@@ -344,14 +344,13 @@ priv fn ws_tasks(
 priv fn memory_worker_task(
     lane: std.sync.Channel<MemoryJob>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, agent.Embedder, agent.Llm } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Process, std.sys.Clock, agent.Embedder, agent.Llm } {
     let fx = FalqRuntime.from_cell(cell)
-    let db = fx.db.share()
+    let db = fx.db.clone()
     let vc = fx.vec_cache.share()
     FalqRuntime.close(move fx)
     defer {
         std.sync.Shared.release_mutex<store.VectorCache>(move vc)
-        std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
     }
     run_memory_worker(lane, db, vc)
 }
@@ -381,7 +380,7 @@ priv layer FalqServeWorker(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     access_key: str,
     jwt_secret: str,
-): http.WorkerHandler needs { FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
+): http.WorkerHandler needs { store.FalqDb, FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         provide { FalqCombinedApp } {
             .Reply(handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req))
@@ -686,8 +685,8 @@ priv fn release_tls(move server: Option<tls.TlsServer>) {
 /// Serves HTTP, SSE and WebSocket traffic until SIGTERM or SIGINT, then drains.
 pub fn serve_falq(
     settings: ServeSettings,
-    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    shared: store.Store,
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     let tls_files = tls_paths(std.os.args().view_of())?
     // Held only to block the signals before any thread starts, so that `stop_on_signal` alone sees them.
     let signals = std.sys.Signals.open([.Term, .Int])?
@@ -699,10 +698,10 @@ pub fn serve_falq(
 /// should be a database of its own, while `secrets_db` has the vault and the tools of the MCP servers.
 pub fn ask_falq(
     settings: ServeSettings,
-    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    secrets_db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    shared: store.Store,
+    secrets_db: store.Store,
     ask: AskRequest,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     run_falq(settings, shared, secrets_db, .Some(ask.clone()), .None)?
 }
 
@@ -720,8 +719,8 @@ priv fn close_mcp_clients(move mcp: std.sync.Shared<std.sync.Mutex<agent.McpClie
     std.sync.Shared.release_mutex_with<agent.McpClientState>(move mcp, { move st => st.close_all() })
 }
 
-priv fn rename_scratch_project(db: std.sync.Shared<std.sync.Mutex<store.Store>>, logs: Option<FalqLogs>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let renamed = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db) { mut s => try rename_old_scratch(mut s) }
+priv fn rename_scratch_project(db: store.Store, logs: Option<FalqLogs>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let renamed = store.run_store< Result<(), sql.Error>>(db) { mut s => try rename_old_scratch(mut s) }
     if renamed is .Err(e) { log_event(logs, .Warn, "falq.serve", "cannot rename the scratch project: ${std.text.show(e)}") }
 }
 
@@ -745,11 +744,11 @@ priv fn raise_flag(flag: std.sync.Shared<std.sync.Atomic<bool>>) {
 /// connections.
 priv fn run_falq(
     settings: ServeSettings,
-    shared: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    secrets_db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    shared: store.Store,
+    secrets_db: store.Store,
     ask: Option<AskRequest>,
     tls_files: Option<(str, str)>,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     let secure = tls_files is .Some(_)
     let otlp = OtlpSettings.from_env()
     let inotify_ok = check_linux_inotify_ready()
@@ -811,7 +810,7 @@ priv fn run_falq(
         let fx = FalqRuntime.open(shared, hub, subagents, settings.jwt_secret, turn_workers, .Some(move mem_sink), settings.config, settings.db_path, config_source.encode(), home_dir, agent.sanitized_child_env(), settings.vault_key, .Some(telemetry.share()), (std.sys.Env.var("FALQ_TRUST_WORKSPACE_PLUGINS") ?? "") == "1", std.sys.Env.var("FALQ_DATA_DIR") ?? "")?
         defer { FalqRuntime.close(move fx) }
         // Nobody listens yet.
-        if ask is .None { provide { http.SseHub.None, agent.LiveFanout.None } { reset_stale_tunnels(shared, fx.readers, registry, hub) } }
+        if ask is .None { provide { http.SseHub.None, agent.LiveFanout.None } { reset_stale_tunnels(shared, registry, hub) } }
         rename_scratch_project(shared, logs)
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
@@ -1191,14 +1190,14 @@ priv const ASK_POLL_MS: i64 = 25i64
 
 /// Queues the turn, prints it as it runs, and waits for its end. Nobody is there to answer the turn's questions, so
 /// approvals and secrets are denied and questions go back to the model.
-priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
+priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
     let now_ms = wall_ms()
     let row = store.ThreadRow {
         id: ASK_THREAD, title: "falq ask", cwd: a.cwd.clone(), model: a.model.clone(), harness: if a.harness.is_empty() { "adk" } else { a.harness.clone() },
         machine_id: "local", interaction_mode: a.interaction_mode.clone(), runtime_mode: "full-access", status: "idle", brief: "",
         provider_session_ids_json: "{}", created_at: now_ms, updated_at: now_ms,
     }
-    let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.upsert_thread(row.clone())).is_ok() }
+    let saved = store.run_store< bool>(fx.db) { mut s => (try s.upsert_thread(row.clone())).is_ok() }
     let sent = if saved {
         send_queued(fx, a)
     } else {
@@ -1215,7 +1214,7 @@ priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { std.sys.Fs, s
     let done = AskProgress {}
     let end = if sent.ok { follow_ask(fx, a, sent.turn_id, mut done) } else { ThreadReply { turn_id: sent.turn_id, phase: "failed", error: sent.error } }
     let ok = end.phase == "done"
-    let used = std.sync.Shared.with_mutex<store.Store, store.UsageSummary>(fx.db) { mut s => s.total_usage_summary() ?? no_usage() }
+    let used = store.run_store< store.UsageSummary>(fx.db) { mut s => s.total_usage_summary() ?? no_usage() }
     if a.stream_json {
         // A failed turn leaves its usage out of the database.
         let usage = if end.phase == "failed" && used.input_tokens < done.used.input_tokens { usage_summary(done.used) } else { used }
@@ -1246,7 +1245,7 @@ priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { std.sys.Fs, s
     cli_print("${shown}\n") && ok
 }
 
-priv fn send_queued(fx: FalqRuntime, a: AskRequest) -> SendReply needs { std.sys.Fs, std.sys.Clock } {
+priv fn send_queued(fx: FalqRuntime, a: AskRequest) -> SendReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let op_id = "ask"
     let turn_id = "turn:${ASK_THREAD}:${op_id}"
     let harness = resolved_harness(fx, ASK_THREAD, a.harness)
@@ -1267,7 +1266,7 @@ priv fn send_queued(fx: FalqRuntime, a: AskRequest) -> SendReply needs { std.sys
 }
 
 /// Prints the turn as it goes, its text or its events, and returns how it ended.
-priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskProgress) -> ThreadReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
+priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskProgress) -> ThreadReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
     let topic = agent.thread_topic(ASK_THREAD)
     let seen: u64 = 0u64
     let streamed = false

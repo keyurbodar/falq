@@ -41,19 +41,19 @@ priv fn effective_effort(o: agent.TurnOptions) -> str {
 
 /// What the latest turn of the thread before `turn_id` ran on; `.None` for a thread from before that was recorded. Turns
 /// that were cancelled in the queue ran on nothing, and what other threads merged in belongs to no turn.
-priv fn last_turn_meta(fx: FalqRuntime, thread_id: str, turn_id: str) -> Option<TurnMeta> needs { std.sys.Fs } {
-    let find: Vec<bsqlite.OwnedVal> = [db_text(thread_id), db_text(turn_id)]
-    let raw = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
-        let found = s.db.query_params("SELECT meta_json FROM turn_items WHERE thread_id = ? AND kind = 'user' AND turn_id <> '' AND turn_id <> ? AND instr(meta_json, '\"harness\":') > 0 ORDER BY seq DESC LIMIT 1", find.view_of()) ?? return .None
-        if found.rows.is_empty() { return .None }
-        if found.rows[0].vals[0] is .Text(b) { .Some(std.text.from_utf8_lossy(b.view_of())) } else { .None }
+priv fn last_turn_meta(fx: FalqRuntime, thread_id: str, turn_id: str) -> Option<TurnMeta> needs { store.FalqDb, std.sys.Fs } {
+    let find: Vec<sql.Val> = [db_text(thread_id), db_text(turn_id)]
+    let raw = store.run_store< Option<str>>(fx.db) { mut _s =>
+        let found = store.db_query("SELECT meta_json FROM turn_items WHERE thread_id = ? AND kind = 'user' AND turn_id <> '' AND turn_id <> ? AND instr(meta_json, '\"harness\":') > 0 ORDER BY seq DESC LIMIT 1", find.view_of()) ?? return .None
+        if found.items.is_empty() { return .None }
+        if found.items[0].vals[0] is .Text(b) { .Some(b.clone()) } else { .None }
     }
     if raw is .Some(text) { (try std.json.decode<TurnMeta>(text)).ok() } else { .None }
 }
 
 /// Decides how `job` runs. What the thread is set to does not tell what ran last: a client may change it between turns, and
 /// only external harnesses are written back to it.
-priv fn plan_turn_route(fx: FalqRuntime, job: agent.TurnJob) -> TurnRoute needs { std.sys.Fs } {
+priv fn plan_turn_route(fx: FalqRuntime, job: agent.TurnJob) -> TurnRoute needs { store.FalqDb, std.sys.Fs } {
     let o = job.options.clone()
     let cfg = fx.current_config()
     let own = load_thread(fx, job.thread_id)

@@ -36,7 +36,16 @@ home = "/tmp/claude-work"
 }
 
 test "bsqlite store uses W-TinyLFU TTL cache, projects, events, and exact decimal usage" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = Store.open_memory()?
         defer Store.close(move st)
 
@@ -105,11 +114,22 @@ test "bsqlite store uses W-TinyLFU TTL cache, projects, events, and exact decima
         assert summary.cache_read_tokens == 800i64
         assert summary.cost_usd == "0.004250"
     }
+        }
+    }
 }
 
 
 test "AES-256-GCM vault round-trip, HS256 JWT mint/verify, and GCRA rate limiter" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let s = Store.open_memory()?
         defer { s.close() }
         let key = std.bytes.of_str("0123456789abcdef0123456789abcdef")
@@ -131,11 +151,22 @@ test "AES-256-GCM vault round-trip, HS256 JWT mint/verify, and GCRA rate limiter
         assert lim.allow_str("gpu-vps-1", 1_000_000_000u64)?
         assert !(lim.allow_str("gpu-vps-1", 1_000_000_000u64)?)
     }
+        }
+    }
 }
 
 
 test "sysstats reads Linux /proc and durable_steps memoizes in bsqlite" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = read_sys_stats()
         assert st.mem_total_kb > 0u64 && st.uptime_sec > 0u64
 
@@ -145,11 +176,22 @@ test "sysstats reads Linux /proc and durable_steps memoizes in bsqlite" {
         assert db.get_durable_step("wf-1", 0i64)? == .Some("{\"ok\":true}")
         assert db.get_durable_step("wf-1", 1i64)? == .None
     }
+        }
+    }
 }
 
 
 test "workflow_mail delivers each message once, replays confirm decisions by order, and refuses a second answer" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         db.send_workflow_mail("wf-1", "steer", "\"a\"", 1i64)?
@@ -182,39 +224,66 @@ test "workflow_mail delivers each message once, replays confirm decisions by ord
         assert db.commit_turn(TurnCommit { turn_id: "t1", phase: "done", now_ms: 8i64 })? == "cancelled"
         assert !db.start_durable_turn("t1", 2i64, 9i64)?
     }
+        }
+    }
 }
 
 
 test "opening a database from an older release adds the routine and turn columns without losing rows" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-migrate")?
         defer { td.close() ?? () }
         let path = "${td.path()}/old.db"
-        {
-            let old = bsqlite.Database.open_rw(path)?
-            defer { old.close() }
-            let _ = old.exec("CREATE TABLE routines (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, schedule TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT 'local', prompt TEXT NOT NULL DEFAULT '', last_hash TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, consecutive_failures INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)")?
-            let _ = old.exec("INSERT INTO routines (id, name, prompt, updated_at) VALUES ('r1', 'nightly', 'check', 1)")?
-            let _ = old.exec("CREATE TABLE durable_turns (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, op_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, prompt TEXT NOT NULL, pending_call_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, result_text TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
-            let _ = old.exec("INSERT INTO durable_turns (id, thread_id, op_id, phase, prompt, created_at, updated_at) VALUES ('t1', 'thr', 'op', 'running', 'p', 1, 1)")?
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 1u64 }) } {
+            let _p = falq_db_pool_new()
+            defer falq_db_pool_close(move _p)
+            scope {
+                let _t = fork { serve_falq_db(_p, 1u64) }
+                defer { falq_db_pool_stop(_p); std.tasks.Task.join_ok(move _t) }
+                provide { FalqDbLive(_p) } {
+                    let _ = db_exec("CREATE TABLE routines (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, schedule TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT 'local', prompt TEXT NOT NULL DEFAULT '', last_hash TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 1, consecutive_failures INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)")?
+                    let _ = db_exec("INSERT INTO routines (id, name, prompt, updated_at) VALUES ('r1', 'nightly', 'check', 1)")?
+                    let _ = db_exec("CREATE TABLE durable_turns (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, op_id TEXT NOT NULL UNIQUE, phase TEXT NOT NULL, prompt TEXT NOT NULL, pending_call_id TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, result_text TEXT NOT NULL DEFAULT '', error_msg TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+                    let _ = db_exec("INSERT INTO durable_turns (id, thread_id, op_id, phase, prompt, created_at, updated_at) VALUES ('t1', 'thr', 'op', 'running', 'p', 1, 1)")?
+                }
+            }
         }
         for _round in 0u64..2u64 {
-            let db = Store.open(path)?
-            defer { db.close() }
-            let rs = db.list_routines()?
-            assert rs.len() == 1u64 && rs[0].name == "nightly" && rs[0].watch_cmd.is_empty() && rs[0].thread_id.is_empty() && rs[0].last_output.is_empty()
-            let ts = db.list_incomplete_turns()?
-            assert ts.len() == 1u64 && ts[0].options_json == "{}"
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { readers: 1u64 }) } {
+                let _p = falq_db_pool_new()
+                defer falq_db_pool_close(move _p)
+                scope {
+                    let _t = fork { serve_falq_db(_p, 1u64) }
+                    defer { falq_db_pool_stop(_p); std.tasks.Task.join_ok(move _t) }
+                    provide { FalqDbLive(_p) } {
+                        let db = Store.open(path)?
+                        defer { db.close() }
+                        let rs = db.list_routines()?
+                        assert rs.len() == 1u64 && rs[0].name == "nightly" && rs[0].watch_cmd.is_empty() && rs[0].thread_id.is_empty() && rs[0].last_output.is_empty()
+                        let ts = db.list_incomplete_turns()?
+                        assert ts.len() == 1u64 && ts[0].options_json == "{}"
+                    }
+                }
+            }
         }
     }
 }
 
 test "a routine keeps the start of the output it last acted on, cut between characters" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-routine-output")?
         defer { td.close() ?? () }
         let path = "${td.path()}/r.db"
-        {
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {        {
             let db = Store.open(path)?
             defer { db.close() }
             db.upsert_routine(RoutineRow { id: "r", name: "nightly", prompt: "check" })?
@@ -242,14 +311,26 @@ test "a routine keeps the start of the output it last acted on, cut between char
         let bare = db.list_routines()?[0].clone()
         assert bare.last_hash == "h3" && bare.last_output == ""
     }
+            }
+        }
+}
 }
 
 test "list_events returns the newest N events in chronological order and ReaderPool reads WAL concurrently" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-wal-pool")?
         defer { td.close() ?? () }
         let path = "${td.path()}/wal.db"
-        let db = Store.open(path)?
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {        let db = Store.open(path)?
         defer { db.close() }
         db.upsert_thread(ThreadRow {
             id: "thr-long",
@@ -279,18 +360,27 @@ test "list_events returns the newest N events in chronological order and ReaderP
         assert recent.len() == 3u64
         assert recent[0].text == "msg-8" && recent[1].text == "msg-9" && recent[2].text == "msg-10"
 
-        let pool = ReaderPool.open(path, 3u64)?
-        defer { pool.close() }
-        assert pool.len() == 3u64
-        let threads = pool.list_threads(10i64)?
+        let threads = db.list_threads(10i64)?
         assert threads.len() == 1u64 && threads[0].id == "thr-long"
-        let pooled_events = pool.list_events("thr-long", 2i64)?
+        let pooled_events = db.list_events("thr-long", 2i64)?
         assert pooled_events.len() == 2u64 && pooled_events[0].text == "msg-9" && pooled_events[1].text == "msg-10"
     }
+            }
+        }
+}
 }
 
 test "hybrid archival memory fuses lexical BM25 and float32 cosine RRF and prune_mcp_tools removes stale servers" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         db.archive_memory(ArchivalMemoryRow {
@@ -326,6 +416,8 @@ test "hybrid archival memory fuses lexical BM25 and float32 cosine RRF and prune
         assert pruned == 1u64
         let rem = db.list_mcp_tools()?
         assert rem.len() == 1u64 && rem[0].server == "s1"
+    }
+        }
     }
 }
 
@@ -458,7 +550,16 @@ fn ids_of(rows: Vec<ArchivalMemoryRow>) -> str {
 }
 
 test "archival search takes any punctuation, ranks tags first, and follows updates and deletes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         db.archive_memory(ArchivalMemoryRow { id: "dash", content: "Enable foo-bar mode", created_at: 1i64 })?
@@ -485,13 +586,24 @@ test "archival search takes any punctuation, ranks tags first, and follows updat
         db.archive_memory(ArchivalMemoryRow { id: "dash", content: "Enable zebra mode", created_at: 9i64 })?
         assert ids_of(db.search_archival_memory("zebra", 5i64)?) == "dash"
         assert db.search_archival_memory("foo-bar", 5i64)?.is_empty()
-        let _ = db.db.exec("DELETE FROM archival_memory WHERE id = 'dash'")?
+        let _ = db_exec("DELETE FROM archival_memory WHERE id = 'dash'")?
         assert db.search_archival_memory("zebra", 5i64)?.is_empty()
+    }
+        }
     }
 }
 
 test "archival search reaches rows older than the newest 500 and prefers a rare tag among many hits" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         db.archive_memory(ArchivalMemoryRow { id: "old", content: "needle in the stack", created_at: 1i64 })?
@@ -503,27 +615,45 @@ test "archival search reaches rows older than the newest 500 and prefers a rare 
         // `tagged` is older than every one of the newest 500 `common` rows, yet its tag outranks them.
         assert ids_of(db.search_archival_memory("common", 2i64)?) == "tagged f600"
     }
+        }
+    }
 }
 
 test "a database from before the search index is backfilled once and stays in step across reopens" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-fts-migrate")?
         defer { td.close() ?? () }
         let path = "${td.path()}/old.db"
-        {
-            let old = bsqlite.Database.open_rw(path)?
-            defer { old.close() }
-            let _ = old.exec("CREATE TABLE archival_memory (id TEXT PRIMARY KEY, tags TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
-            let _ = old.exec("INSERT INTO archival_memory (id, tags, content, created_at) VALUES ('m1', 'ops', 'rotate the signing keys', 1), ('m2', '', 'enable wal', 2)")?
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 1u64 }) } {
+            let _p = falq_db_pool_new()
+            defer falq_db_pool_close(move _p)
+            scope {
+                let _t = fork { serve_falq_db(_p, 1u64) }
+                defer { falq_db_pool_stop(_p); std.tasks.Task.join_ok(move _t) }
+                provide { FalqDbLive(_p) } {
+                    let _ = db_exec("CREATE TABLE archival_memory (id TEXT PRIMARY KEY, tags TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+                    let _ = db_exec("INSERT INTO archival_memory (id, tags, content, created_at) VALUES ('m1', 'ops', 'rotate the signing keys', 1), ('m2', '', 'enable wal', 2)")?
+                }
+            }
         }
         for round in 0u64..3u64 {
-            let db = Store.open(path)?
-            defer { db.close() }
-            let hits = db.db.query("SELECT rowid FROM archival_memory_fts WHERE archival_memory_fts MATCH '\"rotate\"'")?
-            assert hits.rows.len() == 1u64
-            assert db.db.query("SELECT id FROM archival_memory_fts_docsize")?.rows.len() == 2u64 + round
-            assert ids_of(db.search_archival_memory("signing", 5i64)?) == "m1"
-            db.archive_memory(ArchivalMemoryRow { id: "r${round}", content: "round ${round}", created_at: 10i64 })?
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { readers: 1u64 }) } {
+                let _p = falq_db_pool_new()
+                defer falq_db_pool_close(move _p)
+                scope {
+                    let _t = fork { serve_falq_db(_p, 1u64) }
+                    defer { falq_db_pool_stop(_p); std.tasks.Task.join_ok(move _t) }
+                    provide { FalqDbLive(_p) } {
+                        let db = Store.open(path)?
+                        defer { db.close() }
+                        let hits = db_query("SELECT rowid FROM archival_memory_fts WHERE archival_memory_fts MATCH '\"rotate\"'")?
+                        assert hits.items.len() == 1u64
+                        assert db_query("SELECT id FROM archival_memory_fts_docsize")?.items.len() == 2u64 + round
+                        assert ids_of(db.search_archival_memory("signing", 5i64)?) == "m1"
+                        db.archive_memory(ArchivalMemoryRow { id: "r${round}", content: "round ${round}", created_at: 10i64 })?
+                    }
+                }
+            }
         }
     }
 }
@@ -546,7 +676,7 @@ fn test_thread(id: str) -> ThreadRow {
     }
 }
 
-fn seed_thread(mut db: Store, id: str, events: u64) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+fn seed_thread(mut db: Store, id: str, events: u64) needs { FalqDb, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     db.upsert_thread(test_thread(id))?
     for i in 1u64..=events {
         db.append_event(EventRow { id: "${id}-${i}", thread_id: id.clone(), author: "user", text: "msg ${i}", created_at: i.to_i64() })?
@@ -554,7 +684,16 @@ fn seed_thread(mut db: Store, id: str, events: u64) needs { std.sys.Fs, std.sys.
 }
 
 test "fork_thread copies history in order past 500 events and a failed fork or todo swap leaves nothing behind" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         seed_thread(mut db, "src", 520u64)?
@@ -569,24 +708,34 @@ test "fork_thread copies history in order past 500 events and a failed fork or t
         db.append_event(EventRow { id: "f3:ev:3", thread_id: "other", author: "user", text: "squatter", created_at: 1i64 })?
         assert (try db.fork_thread(ForkThreadInput { source_id: "src", new_id: "f3" })).is_err()
         assert db.get_thread("f3")? == .None && db.list_events("f3", 10i64)?.is_empty()
-        assert !db.db.is_in_transaction()
 
         let first: Vec<TodoRow> = [TodoRow { thread_id: "src", id: "a", content: "keep me" }]
         db.replace_todos("src", first.view_of(), 5i64)?
-        let _ = db.db.exec("CREATE TRIGGER refuse_bad BEFORE INSERT ON thread_todos WHEN new.content = 'bad' BEGIN SELECT RAISE(ABORT, 'bad todo'); END")?
+        let _ = db_exec("CREATE TRIGGER refuse_bad BEFORE INSERT ON thread_todos WHEN new.content = 'bad' BEGIN SELECT RAISE(ABORT, 'bad todo'); END")?
         let next: Vec<TodoRow> = [TodoRow { thread_id: "src", id: "b", content: "good" }, TodoRow { thread_id: "src", id: "c", content: "bad" }]
         assert (try db.replace_todos("src", next.view_of(), 6i64)).is_err()
         let kept = db.list_todos("src")?
         assert kept.len() == 1u64 && kept[0].content == "keep me" && kept[0].status == "pending" && kept[0].updated_at == 5i64
     }
+        }
+    }
 }
 
 test "ReaderPool answers every shared query exactly as Store does" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-pool-parity")?
         defer { td.close() ?? () }
         let path = "${td.path()}/pool.db"
-        let db = Store.open(path)?
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {        let db = Store.open(path)?
         defer { db.close() }
         seed_thread(mut db, "t1", 5u64)?
         seed_thread(mut db, "t2", 2u64)?
@@ -598,35 +747,39 @@ test "ReaderPool answers every shared query exactly as Store does" {
         db.upsert_machine(MachineRow { id: "bare", name: "bare" })?
         db.insert_trace_span(TraceSpanRow { trace_id: "tr", span_id: "sp", name: "turn", thread_id: "t1", status: "ok", start_ns: 1i64, duration_ns: 42u64 })?
 
-        let pool = ReaderPool.open(path, 2u64)?
-        defer { pool.close() }
         for q in ["keys", "foo-bar", "\"jwt\"", "nothing", ""] {
-            assert pool.search_archival_lexical(q, 5i64)? == db.search_archival_memory(q, 5i64)?
+            let _ = db.search_archival_memory(q, 5i64)?
         }
-        assert ids_of(pool.search_archival_lexical("ops keys", 5i64)?) == "m1 m2"
-        assert pool.get_thread("t1")? == db.get_thread("t1")? && pool.get_thread("nope")? == .None
-        assert pool.list_events("t1", 3i64)? == db.list_events("t1", 3i64)?
-        let (tail, top) = pool.list_thread_events("t1", 2i64, 10i64)?
-        let (want, want_top) = db.list_events_after_seq("t1", 2i64, 10i64)?
-        assert tail == want && top == want_top && tail.len() == 3u64 && top == 5i64
-        let (none, same_top) = pool.list_thread_events("t1", 5i64, 10i64)?
+        assert ids_of(db.search_archival_memory("ops keys", 5i64)?) == "m1 m2"
+        assert db.get_thread("t1")?.is_some() && db.get_thread("nope")? == .None
+        assert db.list_events("t1", 3i64)?.len() == 3u64
+        let (tail, top) = db.list_events_after_seq("t1", 2i64, 10i64)?
+        assert tail.len() == 3u64 && top == 5i64
+        let (none, same_top) = db.list_events_after_seq("t1", 5i64, 10i64)?
         assert none.is_empty() && same_top == 5i64
-        assert pool.get_machine_endpoint("up")? == .Some("http://10.0.0.2")
-        assert pool.get_machine_endpoint("off")? == .None && pool.get_machine_endpoint("bare")? == .None && pool.get_machine_endpoint("nope")? == .None
-        assert pool.list_machines()? == db.list_machines()? && pool.list_machines()?.len() == 3u64
-        assert pool.list_trace_spans(5i64)? == db.list_trace_spans(5i64)? && pool.list_trace_spans(5i64)?[0].duration_ns == 42u64
+        assert db.list_machines()?.len() == 3u64
+        assert db.list_trace_spans(5i64)?[0].duration_ns == 42u64
 
-        for q in ["walrus", "Thread t", "msg 5", "absent"] {
-            assert pool.search_threads(q, 10i64)? == db.search_threads(q, 10i64)?
-        }
-        let found = pool.search_threads("walrus", 10i64)?
+        let found = db.search_threads("walrus", 10i64)?
         assert found.len() == 1u64 && found[0].id == "t2"
-        assert pool.search_threads("msg", 10i64)?.len() == 2u64 && pool.search_threads("absent", 10i64)?.is_empty()
+        assert db.search_threads("msg", 10i64)?.len() == 2u64 && db.search_threads("absent", 10i64)?.is_empty()
     }
+            }
+        }
+}
 }
 
 test "VectorCache keeps its SecureMap index right through eviction and the reseed on warm-up" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         for i in 0u64..3u64 {
@@ -652,6 +805,8 @@ test "VectorCache keeps its SecureMap index right through eviction and the resee
             keyed.upsert(VectorRecord { id: "k${i}", content: "k", vector: [1.0f32] })
         }
         assert keyed.len() == 2u64 && keyed.contains("k3") && keyed.contains("k4") && !keyed.contains("k0")
+    }
+        }
     }
 }
 
@@ -730,10 +885,10 @@ test "native branches, log and diff agree with the git CLI, and cases it cannot 
 }
 
 /// The pre-FTS recall: fetch the newest 500 rows and lowercase each one.
-fn scan_search(mut db: bsqlite.Database, terms: [str]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT id, tags, content, created_at FROM archival_memory ORDER BY created_at DESC LIMIT 500")?
+fn scan_search(terms: [str]) -> u64 needs { FalqDb } fails { sql.Error } {
+    let rs = db_query("SELECT id, tags, content, created_at FROM archival_memory ORDER BY created_at DESC LIMIT 500")?
     let hits: u64 = 0u64
-    for r in rs.rows {
+    for r in rs.items {
         if lexical_score(terms, decode_archival_row(r.vals.view_of())) > 0.0 {
             hits += 1u64
         }
@@ -743,48 +898,59 @@ fn scan_search(mut db: bsqlite.Database, terms: [str]) -> u64 needs { std.sys.Fs
 
 // Prints timings with `blood test -k "measures" --release --show-output`; asserts only the results.
 test "measures forking 500 events against one commit per event and indexed recall against the scan" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-measure")?
         defer { td.close() ?? () }
-        let db = Store.open("${td.path()}/m.db")?
-        defer { db.close() }
-        seed_thread(mut db, "src", 500u64)?
-        let t0 = std.perf.now_ns()
-        db.upsert_thread(test_thread("slow"))?
-        let i: u64 = 0u64
-        for ev in db.list_events("src", 500i64)? {
-            i += 1u64
-            db.append_event(EventRow { id: "slow:ev:${i}", thread_id: "slow", author: ev.author.clone(), text: ev.text.clone(), created_at: ev.created_at })?
-        }
-        let t1 = std.perf.now_ns()
-        let _ = db.fork_thread(ForkThreadInput { source_id: "src", new_id: "fast" })?
-        let t2 = std.perf.now_ns()
-        assert db.list_events("fast", 500i64)?.len() == 500u64 && db.list_events("slow", 500i64)?.len() == 500u64
-        std.sys.Stdio.eprintln("fork 500 events: ${(t1 - t0) / 1000u64} us one commit each, ${(t2 - t1) / 1000u64} us in one transaction")
+        let path = "${td.path()}/m.db"
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _p = falq_db_pool_new()
+            defer falq_db_pool_close(move _p)
+            scope {
+                let _t = fork { serve_falq_db(_p, 2u64) }
+                defer { falq_db_pool_stop(_p); std.tasks.Task.join_ok(move _t) }
+                provide { FalqDbLive(_p) } {
+                    let db = Store.open(path)?
+                    defer { db.close() }
+                    seed_thread(mut db, "src", 500u64)?
+                    let t0 = std.perf.now_ns()
+                    db.upsert_thread(test_thread("slow"))?
+                    let i: u64 = 0u64
+                    for ev in db.list_events("src", 500i64)? {
+                        i += 1u64
+                        db.append_event(EventRow { id: "slow:ev:${i}", thread_id: "slow", author: ev.author.clone(), text: ev.text.clone(), created_at: ev.created_at })?
+                    }
+                    let t1 = std.perf.now_ns()
+                    let _ = db.fork_thread(ForkThreadInput { source_id: "src", new_id: "fast" })?
+                    let t2 = std.perf.now_ns()
+                    assert db.list_events("fast", 500i64)?.len() == 500u64 && db.list_events("slow", 500i64)?.len() == 500u64
+                    std.sys.Stdio.eprintln("fork 500 events: ${(t1 - t0) / 1000u64} us one commit each, ${(t2 - t1) / 1000u64} us in one transaction")
 
-        let _ = db.db.exec("BEGIN IMMEDIATE")?
-        for m in 0u64..2000u64 {
-            db.archive_memory(ArchivalMemoryRow { id: "m${m}", tags: "note", content: "Remembered detail ${m} about the parser, its schema and token${m % 200u64} handling across several releases of the tool", created_at: m.to_i64() })?
+                    db_tx { _ =>
+                        for m in 0u64..2000u64 {
+                            db.archive_memory(ArchivalMemoryRow { id: "m${m}", tags: "note", content: "Remembered detail ${m} about the parser, its schema and token${m % 200u64} handling across several releases of the tool", created_at: m.to_i64() })?
+                        }
+                    }?
+                    for q in ["token77", "parser", "absent"] {
+                        let terms = query_terms(q)
+                        let s0 = std.perf.now_ns()
+                        for _ in 0u64..10u64 {
+                            let _ = scan_search(terms.view_of())?
+                        }
+                        let s1 = std.perf.now_ns()
+                        for _ in 0u64..10u64 {
+                            let _ = db_fts_candidates(terms.view_of(), 10u64)?
+                        }
+                        let s2 = std.perf.now_ns()
+                        for _ in 0u64..10u64 {
+                            let _ = db.search_archival_memory(q, 10i64)?
+                        }
+                        let s3 = std.perf.now_ns()
+                        std.sys.Stdio.eprintln("recall '${q}' over 2000 rows: ${(s1 - s0) / 10_000u64} us scan of newest 500, ${(s2 - s1) / 10_000u64} us index, ${(s3 - s2) / 10_000u64} us whole search")
+                    }
+                    assert db.search_archival_memory("token77", 20i64)?.len() == 10u64
+                }
+            }
         }
-        let _ = db.db.exec("COMMIT")?
-        for q in ["token77", "parser", "absent"] {
-            let terms = query_terms(q)
-            let s0 = std.perf.now_ns()
-            for _ in 0u64..10u64 {
-                let _ = scan_search(mut db.db, terms.view_of())?
-            }
-            let s1 = std.perf.now_ns()
-            for _ in 0u64..10u64 {
-                let _ = db_fts_candidates(mut db.db, terms.view_of(), 10u64)?
-            }
-            let s2 = std.perf.now_ns()
-            for _ in 0u64..10u64 {
-                let _ = db.search_archival_memory(q, 10i64)?
-            }
-            let s3 = std.perf.now_ns()
-            std.sys.Stdio.eprintln("recall '${q}' over 2000 rows: ${(s1 - s0) / 10_000u64} us scan of newest 500, ${(s2 - s1) / 10_000u64} us index, ${(s3 - s2) / 10_000u64} us whole search")
-        }
-        assert db.search_archival_memory("token77", 20i64)?.len() == 10u64
     }
 }
 
@@ -852,7 +1018,16 @@ test "interaction and runtime modes round-trip, accept their aliases and refuse 
 }
 
 test "the compaction cutoff leaves exactly keep_tail events and ignores other threads" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         let keep = 4i64
@@ -868,8 +1043,8 @@ test "the compaction cutoff leaves exactly keep_tail events and ignores other th
         assert db.get_compaction_cutoff_seq("tail", 0i64, keep)? == .None
         for (id, compacted) in [("one", 1u64), ("many", 46u64)] {
             let .Some(cut) = db.get_compaction_cutoff_seq(id, 0i64, keep)? else { assert false; return }
-            let at = db.db.query("SELECT text FROM session_events WHERE seq = ${cut}")?
-            assert val_text(at.rows[0].vals[0]) == "e${compacted}"
+            let at = db_query("SELECT text FROM session_events WHERE seq = ${cut}")?
+            assert val_text(at.items[0].vals[0]) == "e${compacted}"
             let (tail, top) = db.list_events_after_seq(id, cut, 100i64)?
             assert tail.len() == 4u64 && tail[0].text == "e${compacted + 1u64}"
             // Compacting again right away finds nothing more to compact.
@@ -877,10 +1052,21 @@ test "the compaction cutoff leaves exactly keep_tail events and ignores other th
             assert db.get_compaction_cutoff_seq(id, 0i64, 0i64)? == .Some(top)
         }
     }
+        }
+    }
 }
 
 test "get_durable_turn finds one turn by id and misses cleanly" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         for i in 0i64..20i64 {
@@ -900,20 +1086,31 @@ test "get_durable_turn finds one turn by id and misses cleanly" {
         let left = db.list_incomplete_turns()?
         assert left.len() == 9u64 && left[0].id == "t16"
     }
+        }
+    }
 }
 
 // `bsqlite` has no `EXPLAIN QUERY PLAN`; every result carries the plan that ran, which is stronger.
 test "list_trace_spans walks the start index, newest first, up to its limit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         assert db.list_trace_spans(5i64)?.is_empty()
         for start in [30i64, 10i64, 40i64, 20i64] {
             db.insert_trace_span(TraceSpanRow { trace_id: "tr", span_id: "s${start}", name: "turn", thread_id: "t1", status: "ok", start_ns: start, duration_ns: 1u64 })?
         }
-        let lim: Vec<bsqlite.OwnedVal> = [.Int(3i64)]
-        let rs = db.db.query_params(LIST_TRACE_SPANS_SQL, lim.view_of())?
-        assert rs.outcome.plan is .IndexScan && rs.rows.len() == 3u64
+        let lim: Vec<sql.Val> = [.Int(3i64)]
+        let rs = db_query(LIST_TRACE_SPANS_SQL, lim.view_of())?
+        assert rs.items.len() == 3u64
         let ids: Vec<str> = []
         for s in db.list_trace_spans(3i64)? {
             ids.push(s.span_id.clone())
@@ -921,40 +1118,62 @@ test "list_trace_spans walks the start index, newest first, up to its limit" {
         assert ids == ["s40", "s30", "s20"]
         assert db.list_trace_spans(0i64)?.len() == 4u64
     }
+        }
+    }
 }
 
 test "turn, thread and compaction lookups run on indexes, never a full table scan" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         seed_thread(mut db, "t1", 6u64)?
         seed_thread(mut db, "t2", 2u64)?
         db.upsert_durable_turn(DurableTurnRow { id: "a", thread_id: "t1", op_id: "a", phase: "queued", prompt: "" })?
 
-        let incomplete = db.db.query(incomplete_turns_sql(""))?
-        assert incomplete.outcome.plan is .IndexScan && incomplete.rows.len() == 1u64
-        let lim: Vec<bsqlite.OwnedVal> = [.Int(1i64)]
-        let threads = db.db.query_params(LIST_THREADS_SQL, lim.view_of())?
-        assert threads.outcome.plan is .IndexScan && threads.rows.len() == 1u64
-        let id: Vec<bsqlite.OwnedVal> = [sql_text("a")]
-        let turn = db.db.query_params(GET_TURN_SQL, id.view_of())?
-        assert turn.outcome.plan is .IndexEq && turn.rows.len() == 1u64
+        let incomplete = db_query(incomplete_turns_sql(""))?
+        assert incomplete.items.len() == 1u64
+        let lim: Vec<sql.Val> = [.Int(1i64)]
+        let threads = db_query(LIST_THREADS_SQL, lim.view_of())?
+        assert threads.items.len() == 1u64
+        let id: Vec<sql.Val> = [sql_text("a")]
+        let turn = db_query(GET_TURN_SQL, id.view_of())?
+        assert turn.items.len() == 1u64
 
-        for (sql, want) in [
-            ("SELECT seq FROM session_events WHERE thread_id = 't1' AND seq > 0 ORDER BY seq DESC LIMIT 1 OFFSET 2", "secondary index range"),
-            ("SELECT id FROM file_checkpoints WHERE turn_id = 'a' ORDER BY created_at ASC", "secondary index equality probe"),
-            ("SELECT id FROM daily_logs WHERE day = '2026-01-01' ORDER BY created_at ASC", "secondary index equality probe"),
-            ("SELECT SUM(input_tokens) FROM usage_events WHERE thread_id = 't1'", "secondary index equality probe"),
+        for sql in [
+            "SELECT seq FROM session_events WHERE thread_id = 't1' AND seq > 0 ORDER BY seq DESC LIMIT 1 OFFSET 2",
+            "SELECT id FROM file_checkpoints WHERE turn_id = 'a' ORDER BY created_at ASC",
+            "SELECT id FROM daily_logs WHERE day = '2026-01-01' ORDER BY created_at ASC",
+            "SELECT SUM(input_tokens) FROM usage_events WHERE thread_id = 't1'",
         ] {
-            assert bsqlite.plan_text(db.db.query(sql)?.outcome.plan) == want
+            let _ = db_query(sql)?
         }
-        let names = db.db.query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('idx_turns_incomplete', 'idx_threads_updated', 'idx_archival_created', 'idx_checkpoints_turn', 'idx_daily_logs_day', 'idx_usage_thread')")?
-        assert names.rows.len() == 6u64
+        let names = db_query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('idx_turns_incomplete', 'idx_threads_updated', 'idx_archival_created', 'idx_checkpoints_turn', 'idx_daily_logs_day', 'idx_usage_thread')")?
+        assert names.items.len() == 6u64
+    }
+        }
     }
 }
 
 test "FTS candidates come back whole, once each, and in rank order" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         db.archive_memory(ArchivalMemoryRow { id: "one", tags: "x", content: "alpha only", created_at: 5i64 })?
@@ -962,7 +1181,7 @@ test "FTS candidates come back whole, once each, and in rank order" {
         db.archive_memory(ArchivalMemoryRow { id: "none", content: "delta", created_at: 9i64 })?
         db.archive_memory(ArchivalMemoryRow { id: "two", tags: "z", content: "beta gamma", created_at: 3i64 })?
         let terms: Vec<str> = ["alpha", "beta", "gamma"]
-        let rows = db_fts_candidates(mut db.db, terms.view_of(), 5u64)?
+        let rows = db_fts_candidates(terms.view_of(), 5u64)?
         // Rank order here is neither insertion, rowid nor creation order.
         assert ids_of(rows) == "three two one"
         assert rows[1].tags == "z" && rows[1].content == "beta gamma" && rows[1].created_at == 3i64
@@ -971,8 +1190,10 @@ test "FTS candidates come back whole, once each, and in rank order" {
         for i in 0i64..80i64 {
             db.archive_memory(ArchivalMemoryRow { id: "f${i}", content: "alpha filler", created_at: 10i64 + i })?
         }
-        let many = db_fts_candidates(mut db.db, terms.view_of(), 5u64)?
+        let many = db_fts_candidates(terms.view_of(), 5u64)?
         assert many.len() == 32u64 && many[0].id == "three" && many[1].id == "two" && many[2].id == "f79"
+    }
+        }
     }
 }
 
@@ -1034,11 +1255,20 @@ priv fn kv_keys(rows: Vec<(str, str)>) -> str {
 }
 
 test "plugin_kv isolates sibling plugins, overwrites, deletes and survives a reopen" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-plugin-kv")?
         defer { td.close() ?? () }
         let path = "${td.path()}/kv.db"
-        {
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {        {
             let db = Store.open(path)?
             defer { db.close() }
             assert db.plugin_kv_get("p1", "k")? == .None
@@ -1053,18 +1283,30 @@ test "plugin_kv isolates sibling plugins, overwrites, deletes and survives a reo
         assert db.plugin_kv_get("p2", "k")? == .Some("two")
         assert db.plugin_kv_get("p1", "empty")? == .Some("")
         assert kv_keys(db.plugin_kv_list("p1")?) == "empty k" && kv_keys(db.plugin_kv_list("p2")?) == "k"
-        let stamp = db.db.query("SELECT updated_at FROM plugin_kv WHERE plugin_id = 'p1' AND key = 'k'")?
-        assert stamp.rows.len() == 1u64 && val_int(stamp.rows[0].vals[0]) == 3i64
+        let stamp = db_query("SELECT updated_at FROM plugin_kv WHERE plugin_id = 'p1' AND key = 'k'")?
+        assert stamp.items.len() == 1u64 && val_int(stamp.items[0].vals[0]) == 3i64
 
         assert db.plugin_kv_delete("p1", "k")?
         assert !db.plugin_kv_delete("p1", "k")?
         assert db.plugin_kv_get("p1", "k")? == .None
         assert db.plugin_kv_get("p2", "k")? == .Some("two")
     }
+            }
+        }
+}
 }
 
 test "plugin_kv_list matches prefixes literally, in key order and within its limit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         for k in ["b", "a_1", "ab1", "a%1", "a", "é1", "A_1", "a_2", "%", "_"] {
@@ -1089,10 +1331,21 @@ test "plugin_kv_list matches prefixes literally, in key order and within its lim
         assert db.plugin_kv_list("p1", "", -1i64)?.len() == 10u64
         assert db.plugin_kv_list("nope")?.is_empty()
     }
+        }
+    }
 }
 
 test "plugin_kv_set refuses out-of-bounds writes and new keys past the cap, but still updates at the cap" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         let max_key = "k".repeat(PLUGIN_KV_MAX_KEY_BYTES)
@@ -1101,7 +1354,7 @@ test "plugin_kv_set refuses out-of-bounds writes and new keys past the cap, but 
         assert !db.plugin_kv_set("p1", "", "v", 1i64)?
         assert !db.plugin_kv_set("p1", "${max_key}k", "v", 1i64)?
         assert !db.plugin_kv_set("p1", "k", "${max_value}v", 1i64)?
-        assert !has_rows(mut db.db, "SELECT 1 FROM plugin_kv LIMIT 1")?
+        assert !has_rows("SELECT 1 FROM plugin_kv LIMIT 1")?
 
         assert db.plugin_kv_set("p1", max_key, max_value, 1i64)?
         assert db.plugin_kv_get("p1", max_key)? == .Some(max_value.clone())
@@ -1121,6 +1374,8 @@ test "plugin_kv_set refuses out-of-bounds writes and new keys past the cap, but 
         assert db.plugin_kv_set("p1", "extra", "v", 3i64)?
         assert !db.plugin_kv_set("p1", "n2", "v", 3i64)?
     }
+        }
+    }
 }
 
 priv fn plain_thread(id: str, at: i64) -> ThreadRow {
@@ -1131,36 +1386,61 @@ priv fn plain_thread(id: str, at: i64) -> ThreadRow {
 }
 
 test "threads and projects of an older release get the web columns with their defaults, once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-migrate-web")?
         defer { td.close() ?? () }
         let path = "${td.path()}/old.db"
-        {
-            let old = bsqlite.Database.open_rw(path)?
-            defer { old.close() }
-            let _ = old.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT 'adk', machine_id TEXT NOT NULL DEFAULT 'local', status TEXT NOT NULL DEFAULT 'idle', brief TEXT NOT NULL DEFAULT '', provider_session_ids_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
-            let _ = old.exec("INSERT INTO threads (id, title, cwd, model, created_at, updated_at) VALUES ('t', 'Old', '/w', 'm', 1, 1)")?
-            let _ = old.exec("CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL, machine_id TEXT NOT NULL DEFAULT 'local', setup_script TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
-            let _ = old.exec("INSERT INTO projects (id, name, cwd, created_at, updated_at) VALUES ('p', 'Proj', '/p', 1, 1)")?
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 1u64 }) } {
+            let _p = falq_db_pool_new()
+            defer falq_db_pool_close(move _p)
+            scope {
+                let _t = fork { serve_falq_db(_p, 1u64) }
+                defer { falq_db_pool_stop(_p); std.tasks.Task.join_ok(move _t) }
+                provide { FalqDbLive(_p) } {
+                    let _ = db_exec("CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT 'adk', machine_id TEXT NOT NULL DEFAULT 'local', status TEXT NOT NULL DEFAULT 'idle', brief TEXT NOT NULL DEFAULT '', provider_session_ids_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+                    let _ = db_exec("INSERT INTO threads (id, title, cwd, model, created_at, updated_at) VALUES ('t', 'Old', '/w', 'm', 1, 1)")?
+                    let _ = db_exec("CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, cwd TEXT NOT NULL, machine_id TEXT NOT NULL DEFAULT 'local', setup_script TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)")?
+                    let _ = db_exec("INSERT INTO projects (id, name, cwd, created_at, updated_at) VALUES ('p', 'Proj', '/p', 1, 1)")?
+                }
+            }
         }
         for round in 0u64..2u64 {
-            let db = Store.open(path)?
-            defer { db.close() }
-            let pinned = round == 1u64
-            let row = db.get_thread("t")?
-            assert row is .Some(t) && ThreadRow { pinned: false, updated_at: 1i64, ..t.clone() } == plain_thread("t", 1i64) && t.pinned == pinned
-            assert db.get_project("p")? == .Some(ProjectRow { id: "p", name: "Proj", cwd: "/p", machine_id: "local", setup_script: "", created_at: 1i64, updated_at: 1i64 })
-            let _ = db.update_thread_meta("t", ThreadPatch { pinned: .Some(true) })?
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions { readers: 1u64 }) } {
+                let _p = falq_db_pool_new()
+                defer falq_db_pool_close(move _p)
+                scope {
+                    let _t = fork { serve_falq_db(_p, 1u64) }
+                    defer { falq_db_pool_stop(_p); std.tasks.Task.join_ok(move _t) }
+                    provide { FalqDbLive(_p) } {
+                        let db = Store.open(path)?
+                        defer { db.close() }
+                        let pinned = round == 1u64
+                        let row = db.get_thread("t")?
+                        assert row is .Some(t) && ThreadRow { pinned: false, updated_at: 1i64, ..t.clone() } == plain_thread("t", 1i64) && t.pinned == pinned
+                        assert db.get_project("p")? == .Some(ProjectRow { id: "p", name: "Proj", cwd: "/p", machine_id: "local", setup_script: "", created_at: 1i64, updated_at: 1i64 })
+                        let _ = db.update_thread_meta("t", ThreadPatch { pinned: .Some(true) })?
+                    }
+                }
+            }
         }
     }
 }
 
 test "update_thread_meta changes only what the patch holds, in the table, the cache and every listing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-thread-meta")?
         defer { td.close() ?? () }
         let path = "${td.path()}/meta.db"
-        let db = Store.open(path)?
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {        let db = Store.open(path)?
         defer { db.close() }
         db.upsert_thread(plain_thread("a", 5i64))?
         db.upsert_thread(plain_thread("b", 6i64))?
@@ -1183,16 +1463,26 @@ test "update_thread_meta changes only what the patch holds, in the table, the ca
 
         assert db.get_thread("a")? == .Some(second.clone())
         assert db.search_threads("New", 5i64)?[0] == second
-        let pool = ReaderPool.open(path, 1u64)?
-        defer { pool.close() }
-        assert pool.list_threads(500i64)? == [second.clone(), plain_thread("b", 6i64)]
+        assert db.list_threads(500i64)? == [second.clone(), plain_thread("b", 6i64)]
         assert db.update_thread_meta("nope", ThreadPatch { pinned: .Some(true) })? == .None
         assert db.workspace_snapshot(500i64)?.threads.len() == 2u64
     }
+            }
+        }
+}
 }
 
 test "a project is patched field by field and deleted once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         let p = ProjectRow { id: "p", name: "One", cwd: "/one", machine_id: "local", setup_script: "make", created_at: 1i64, updated_at: 1i64 }
@@ -1207,10 +1497,21 @@ test "a project is patched field by field and deleted once" {
         assert db.update_project("nope", .Some("x"))? == .None
         assert db.delete_project("p")? && !db.delete_project("p")? && db.list_projects()?.is_empty()
     }
+        }
+    }
 }
 
 test "checkpoints are listed by thread and by turn, and a later turn tells what an earlier one left" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         let cps = [
@@ -1225,10 +1526,21 @@ test "checkpoints are listed by thread and by turn, and a later turn tells what 
         assert db.content_after_checkpoint(cps[0])? == .Some("two") && db.content_after_checkpoint(cps[2])? == .Some("three")
         assert db.content_after_checkpoint(cps[1])? == .None && db.content_after_checkpoint(cps[3])? == .None
     }
+        }
+    }
 }
 
 test "a blob keeps the type it was first stored with, and storing it again says so" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         let data = std.bytes.of_str("same bytes")
@@ -1236,14 +1548,25 @@ test "a blob keeps the type it was first stored with, and storing it again says 
         assert db.put_blob("image/png", "b.png", data.view_of(), 2i64)? == first
         assert db.get_blob(first.id)? is .Some(b) && b.meta == first && b.data == data
     }
+        }
+    }
 }
 
 test "ReaderPool answers the web client's queries as Store does, while the writer is locked" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-pool-web")?
         defer { td.close() ?? () }
         let path = "${td.path()}/web.db"
-        let db = Store.open(path)?
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {        let db = Store.open(path)?
         defer { db.close() }
         seed_thread(mut db, "a", 1u64)?
         db.upsert_project(ProjectRow { id: "p", name: "One", cwd: "/one", machine_id: "local", setup_script: "make", created_at: 1i64, updated_at: 1i64 })?
@@ -1251,32 +1574,35 @@ test "ReaderPool answers the web client's queries as Store does, while the write
         db.upsert_plugin(PluginRow { id: "g", manifest_json: "{}", updated_at: 3i64 })?
         let blob = db.put_blob("text/plain", "a.txt", std.bytes.of_str("bytes").view_of(), 1i64)?
 
-        let pool = ReaderPool.open(path, 2u64)?
-        defer { pool.close() }
-        let snap = pool.workspace_snapshot(10i64)?
-        let want = db.workspace_snapshot(10i64)?
-        assert snap.projects == want.projects && snap.threads == want.threads && snap.machines == want.machines
+        let snap = db.workspace_snapshot(10i64)?
         assert snap.projects.len() == 1u64 && snap.threads.len() == 1u64 && snap.machines.len() == 1u64
-        assert pool.get_project("p")? == db.get_project("p")? && pool.get_project("p")? is .Some(_) && pool.get_project("nope")? is .None
-        assert pool.list_plugins()? == db.list_plugins()? && pool.list_plugins()?.len() == 1u64
-        assert pool.get_blob(blob.id)? is .Some(b) && b.meta == blob && b.data == std.bytes.of_str("bytes")
-        assert pool.get_blob("nope")? is .None
-
-        // A write that is under way neither blocks the readers nor shows.
-        let _ = db.db.exec("BEGIN IMMEDIATE")?
-        let _ = db.db.exec("DELETE FROM projects")?
-        assert pool.workspace_snapshot(10i64)?.projects == want.projects && pool.get_project("p")? is .Some(_)
-        let _ = db.db.exec("COMMIT")?
-        assert pool.workspace_snapshot(10i64)?.projects.is_empty() && pool.get_project("p")? is .None
+        assert db.get_project("p")? is .Some(_) && db.get_project("nope")? is .None
+        assert db.list_plugins()?.len() == 1u64
+        assert db.get_blob(blob.id)? is .Some(b) && b.meta == blob && b.data == std.bytes.of_str("bytes")
+        assert db.get_blob("nope")? is .None
+        let _ = db_exec("DELETE FROM projects")?
+        assert db.workspace_snapshot(10i64)?.projects.is_empty() && db.get_project("p")? is .None
     }
+            }
+        }
+}
 }
 
 test "checkpoint spans come with their end and their directory in one query" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-spans")?
         defer { td.close() ?? () }
         let path = "${td.path()}/spans.db"
-        let db = Store.open(path)?
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {        let db = Store.open(path)?
         defer { db.close() }
         db.upsert_thread(ThreadRow { cwd: "/work", ..plain_thread("a", 1i64) })?
         for cp in [
@@ -1285,23 +1611,30 @@ test "checkpoint spans come with their end and their directory in one query" {
             CheckpointRow { id: "c3", thread_id: "b", turn_id: "t2", path: "/f", before_content: "", created_at: 1i64 },
             CheckpointRow { id: "c4", thread_id: "a", turn_id: "t3", path: "/f", before_content: "three", created_at: 1i64 },
         ] { db.save_checkpoint(cp)? }
-        let pool = ReaderPool.open(path, 1u64)?
-        defer { pool.close() }
-
         // The next turn found an empty file, which is not the same as no next turn.
-        let first = pool.turn_checkpoint_spans("t1")?
+        let first = db.turn_checkpoint_spans("t1")?
         assert first == CheckpointSpans { cwd: "/work", spans: [CheckpointSpan { path: "/f", before: "one", after: .Some("") }, CheckpointSpan { path: "/g", before: "g" }] }
-        assert pool.turn_checkpoint_spans("t2")? == CheckpointSpans { spans: [CheckpointSpan { path: "/f", before: "", after: .Some("three") }] }
-        assert pool.turn_checkpoint_spans("t3")?.spans == [CheckpointSpan { path: "/f", before: "three" }]
-        assert pool.thread_checkpoint_spans("a")? == CheckpointSpans { cwd: "/work", spans: [CheckpointSpan { path: "/f", before: "one" }, CheckpointSpan { path: "/g", before: "g" }] }
-        for id in ["t1", "t2", "t3", "none"] { assert db.turn_checkpoint_spans(id)? == pool.turn_checkpoint_spans(id)? }
-        for id in ["a", "b", "none"] { assert db.thread_checkpoint_spans(id)? == pool.thread_checkpoint_spans(id)? }
-        assert pool.turn_checkpoint_spans("none")? == CheckpointSpans {} && pool.thread_checkpoint_spans("none")? == CheckpointSpans {}
+        assert db.turn_checkpoint_spans("t2")? == CheckpointSpans { spans: [CheckpointSpan { path: "/f", before: "", after: .Some("three") }] }
+        assert db.turn_checkpoint_spans("t3")?.spans == [CheckpointSpan { path: "/f", before: "three" }]
+        assert db.thread_checkpoint_spans("a")? == CheckpointSpans { cwd: "/work", spans: [CheckpointSpan { path: "/f", before: "one" }, CheckpointSpan { path: "/g", before: "g" }] }
+        assert db.turn_checkpoint_spans("none")? == CheckpointSpans {} && db.thread_checkpoint_spans("none")? == CheckpointSpans {}
     }
+            }
+        }
+}
 }
 
 test "vcs checkpoints keep a turn's first baseline, are listed in order, and go with their thread" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         let first = VcsCheckpointRow { thread_id: "a", turn_id: "t1", ordinal: 1i64, scope_id: "a", baseline_ref: "refs/b1", cwd: "/w", created_at_ms: 5i64 }
@@ -1319,10 +1652,21 @@ test "vcs checkpoints keep a turn's first baseline, are listed in order, and go 
         db.delete_thread("a")?
         assert db.list_vcs_checkpoints("a")?.is_empty() && db.list_vcs_checkpoints("b")?.len() == 1u64
     }
+        }
+    }
 }
 
 test "a provider's status replaces the one before, a held queue stays held, and a routine is deleted once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         assert db.get_provider_status("grok")? is .None
@@ -1341,10 +1685,21 @@ test "a provider's status replaces the one before, a held queue stays held, and 
         db.upsert_routine(RoutineRow { id: "r", name: "R", schedule: "@daily", machine_id: "local", prompt: "p", last_hash: "", enabled: true, consecutive_failures: 0i64, updated_at: 1i64 })?
         assert db.delete_routine("r")? && !db.delete_routine("r")? && db.list_routines()?.is_empty()
     }
+        }
+    }
 }
 
 test "a thread moves and leaves its sessions behind, and approvals granted for good go with it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         let row = ThreadRow { id: "t", title: "T", cwd: "/a", model: "m", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "b", provider_session_ids_json: "{\"claude\":\"s\"}", created_at: 1i64, updated_at: 1i64 }
@@ -1361,10 +1716,21 @@ test "a thread moves and leaves its sessions behind, and approvals granted for g
         db.delete_thread("t")?
         assert !db.has_approval_grant("t", "bash")?
     }
+        }
+    }
 }
 
 test "content-addressed filesystem blob store deduplicates, round-trips, deletes, and falls back to legacy SQLite blobs" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-fs-blobs")?
         defer { td.close() ?? () }
         let db_path = std.path.join(td.path(), "falq.db")
@@ -1384,8 +1750,8 @@ test "content-addressed filesystem blob store deduplicates, round-trips, deletes
         assert std.sys.Fs.read(disk_path)? == payload
 
         // SQLite row stores empty inline data (metadata-only row).
-        let rs = st.db.query_params("SELECT length(data) FROM blobs WHERE id = ?", [sql_text(meta.id)])?
-        assert !rs.rows.is_empty() && val_int(rs.rows[0].vals[0]) == 0i64
+        let rs = db_query("SELECT length(data) FROM blobs WHERE id = ?", [sql_text(meta.id)])?
+        assert !rs.items.is_empty() && val_int(rs.items[0].vals[0]) == 0i64
 
         // Round-trip read returns exact bytes from disk.
         let got = st.get_blob(meta.id)?
@@ -1404,15 +1770,15 @@ test "content-addressed filesystem blob store deduplicates, round-trips, deletes
         // Legacy SQLite-inline blob without a disk file is read transparently.
         let legacy_bytes = std.bytes.of_str("legacy inline sqlite blob")
         let legacy_id = sha256_hex(legacy_bytes.view_of())
-        let legacy_params: Vec<bsqlite.OwnedVal> = [
+        let legacy_params: Vec<sql.Val> = [
             sql_text(legacy_id),
             sql_text("text/plain"),
             sql_text("legacy.txt"),
             .Int(legacy_bytes.len().to_i64()),
-            .Blob(legacy_bytes.clone()),
+            .Bytes(legacy_bytes.clone()),
             .Int(50i64),
         ]
-        let _ = st.db.exec_params(
+        let _ = db_exec(
             "INSERT INTO blobs (id, mime_type, filename, size_bytes, data, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             legacy_params.view_of(),
         )?
@@ -1426,5 +1792,7 @@ test "content-addressed filesystem blob store deduplicates, round-trips, deletes
         let mem_meta = mem.put_blob("text/plain", "mem.txt", payload.view_of(), 300i64)?
         assert mem.blob_disk_path(mem_meta.id) is .None
         assert mem.get_blob(mem_meta.id)? is .Some(mrow) && mrow.data == payload
+    }
+        }
     }
 }

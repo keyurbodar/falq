@@ -106,8 +106,8 @@ pub fn emit_live_commit(
 pub fn maybe_tick_durable_v2_sleepers(
     fx: FalqRuntime,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let woken = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let woken = store.run_store< Vec<str>>(fx.db) { mut s =>
         s.tick_sleeping_phased_tasks(now_ms) ?? []
     }
     for task_id in woken {
@@ -122,14 +122,14 @@ pub fn maybe_tick_durable_v2_sleepers(
         })
     }
     // Claim and advance `.Ready` Durable v2 tasks that carry `auto_complete: true` (autonomous micro-phases).
-    let ready_tasks = std.sync.Shared.with_mutex<store.Store, Vec<durable.PhasedTask>>(fx.db) { mut s =>
+    let ready_tasks = store.run_store< Vec<durable.PhasedTask>>(fx.db) { mut s =>
         s.list_phased_tasks(32i64) ?? []
     }
     for task in ready_tasks {
         if task.phase == .Ready && task.state_json.contains("\"auto_complete\":true") {
             let next = task.clone()
             if next.claim() && next.complete(next.state_json.clone()) {
-                let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+                let ok = store.run_store< bool>(fx.db) { mut s =>
                     (try s.upsert_phased_task(next, now_ms)).is_ok()
                 }
                 if ok {
@@ -430,7 +430,7 @@ priv struct LiveViewCreateReply {
     pub rows: Vec<live.WindowRow>
 }
 
-priv fn handle_live_views_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+priv fn handle_live_views_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let body = match le_parse_obj(req) {
         .Ok(v) => v
         .Err(r) => return r
@@ -458,7 +458,7 @@ priv fn handle_live_views_post(fx: FalqRuntime, req: http.Request) -> http.Respo
     }
 
     // Consistent lock order (`fx.db` -> `fx.live_hub`) eliminates the race between SQLite snapshot and view registration!
-    let (vid, cursor, rows) = std.sync.Shared.with_mutex<store.Store, (u64, live.Cursor, Vec<live.WindowRow>)>(fx.db) { mut s =>
+    let (vid, cursor, rows) = store.run_store< (u64, live.Cursor, Vec<live.WindowRow>)>(fx.db) { mut s =>
         let seed: Vec<live.WindowRow> = []
         if !plugin_id.is_empty() && !table_name.is_empty() {
             let db_rows = s.list_ext_plugin_rows(plugin_id, table_name, backing_limit) ?? []
@@ -564,7 +564,7 @@ priv struct DurableTickReply {
     pub woken: Vec<str> = []
 }
 
-priv fn handle_durable_tasks_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_durable_tasks_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if !check_builtin_module_enabled(fx, "workflows") {
         return http.Response.error_json(503u16, "module_disabled", "built-in module 'workflows' is disabled")
     }
@@ -590,7 +590,7 @@ priv fn handle_durable_tasks_post(fx: FalqRuntime, req: http.Request) -> http.Re
         let _ = task.claim()
         let _ = task.wait_signal(wait_sig, state_json)
     }
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try s.upsert_phased_task(task, now_ms)
     }
     match saved {
@@ -610,17 +610,17 @@ priv fn handle_durable_tasks_post(fx: FalqRuntime, req: http.Request) -> http.Re
     }
 }
 
-priv fn handle_durable_tasks_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+priv fn handle_durable_tasks_get(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     if !check_builtin_module_enabled(fx, "workflows") {
         return http.Response.error_json(503u16, "module_disabled", "built-in module 'workflows' is disabled")
     }
-    let tasks = std.sync.Shared.with_mutex<store.Store, Vec<durable.PhasedTask>>(fx.db) { mut s =>
+    let tasks = store.run_store< Vec<durable.PhasedTask>>(fx.db) { mut s =>
         s.list_phased_tasks(100i64) ?? []
     }
     http.Response.json(200u16, DurableTasksListReply { ok: true, tasks: tasks })
 }
 
-priv fn handle_durable_task_signal(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_durable_task_signal(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if !check_builtin_module_enabled(fx, "workflows") {
         return http.Response.error_json(503u16, "module_disabled", "built-in module 'workflows' is disabled")
     }
@@ -639,7 +639,7 @@ priv fn handle_durable_task_signal(fx: FalqRuntime, raw_id: str, req: http.Reque
     let payload_json = le_str(body, "payload_json", "{}")
     let now_ms = wall_ms()
 
-    let updated: Result<Option<durable.PhasedTask>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<durable.PhasedTask>, bsqlite.Error>>(fx.db) { mut s =>
+    let updated: Result<Option<durable.PhasedTask>, sql.Error> = store.run_store< Result<Option<durable.PhasedTask>, sql.Error>>(fx.db) { mut s =>
         try {
             let .Some(t) = s.get_phased_task(task_id)? else { return .Ok(.None) }
             let next = t.clone()
@@ -666,7 +666,7 @@ priv fn handle_durable_task_signal(fx: FalqRuntime, raw_id: str, req: http.Reque
     }
 }
 
-priv fn handle_durable_tasks_tick(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_durable_tasks_tick(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if !check_builtin_module_enabled(fx, "workflows") {
         return http.Response.error_json(503u16, "module_disabled", "built-in module 'workflows' is disabled")
     }
@@ -675,7 +675,7 @@ priv fn handle_durable_tasks_tick(fx: FalqRuntime, req: http.Request) -> http.Re
         .Err(r) => return r
     }
     let now_ms = le_i64(body, "now_ms", wall_ms())
-    let woken: Result<Vec<str>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<str>, bsqlite.Error>>(fx.db) { mut s =>
+    let woken: Result<Vec<str>, sql.Error> = store.run_store< Result<Vec<str>, sql.Error>>(fx.db) { mut s =>
         try s.tick_sleeping_phased_tasks(now_ms)
     }
     match woken {
@@ -717,7 +717,7 @@ priv fn handle_ext_modules_get(fx: FalqRuntime) -> http.Response {
     http.Response.json(200u16, BuiltinModulesReply { ok: true, modules: mods })
 }
 
-priv fn handle_ext_module_toggle(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+priv fn handle_ext_module_toggle(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let id = raw_id.trim()
     let body = match le_parse_obj(req) {
         .Ok(v) => v
@@ -730,7 +730,7 @@ priv fn handle_ext_module_toggle(fx: FalqRuntime, raw_id: str, req: http.Request
     match updated {
         .Some(m) => {
             // Persist toggled state to SQLite `falq_meta` so it survives restarts.
-            let _ = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+            let _ = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
                 try s.set_meta("builtin_modules_json", state_json)
             }
             http.Response.json(200u16, BuiltinModuleReply { ok: true, module: m })
@@ -779,13 +779,13 @@ priv struct PluginRowsReply {
     pub rows: Vec<store.ExtPluginRow> = []
 }
 
-priv fn handle_ext_plugin_table_list(fx: FalqRuntime, raw_plugin: str, raw_table: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_ext_plugin_table_list(fx: FalqRuntime, raw_plugin: str, raw_table: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let pid = raw_plugin.trim()
     let tbl = raw_table.trim()
     if !ext.is_valid_ident(pid) || !ext.is_valid_ident(tbl) {
         return http.Response.error_json(400u16, "bad_request", "valid plugin_id and table_name required")
     }
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ExtPluginRow>>(fx.db) { mut s =>
+    let rows = store.run_store< Vec<store.ExtPluginRow>>(fx.db) { mut s =>
         s.list_ext_plugin_rows(pid, tbl, 200i64) ?? []
     }
     http.Response.json(200u16, PluginRowsReply {
@@ -810,7 +810,7 @@ priv fn handle_ext_plugin_table_upsert(
     raw_plugin: str,
     raw_table: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let pid = raw_plugin.trim()
     let tbl = raw_table.trim()
     if !ext.is_valid_ident(pid) || !ext.is_valid_ident(tbl) {
@@ -838,7 +838,7 @@ priv fn handle_ext_plugin_table_upsert(
         payload_json: payload_json.clone(),
         updated_at_ms: now_ms,
     }
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try s.upsert_ext_plugin_row(row)
     }
     if saved is .Err(e) {
@@ -862,14 +862,14 @@ priv fn handle_ext_plugin_table_delete(
     raw_plugin: str,
     raw_table: str,
     raw_row: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let pid = raw_plugin.trim()
     let tbl = raw_table.trim()
     let rid = raw_row.trim()
     if !ext.is_valid_ident(pid) || !ext.is_valid_ident(tbl) || rid.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "valid plugin_id, table_name, and row_id required")
     }
-    let deleted: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+    let deleted: Result<bool, sql.Error> = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
         try s.delete_ext_plugin_row(pid, tbl, rid)
     }
     if deleted is .Err(e) {
@@ -894,7 +894,7 @@ priv struct PluginPrefsReply {
     pub values: Vec<store.ExtPluginPrefRow> = []
 }
 
-priv fn handle_ext_plugin_prefs_get(fx: FalqRuntime, raw_plugin: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_ext_plugin_prefs_get(fx: FalqRuntime, raw_plugin: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let pid = raw_plugin.trim()
     if !ext.is_valid_ident(pid) {
         return http.Response.error_json(400u16, "bad_request", "valid plugin_id required")
@@ -911,7 +911,7 @@ priv fn handle_ext_plugin_prefs_get(fx: FalqRuntime, raw_plugin: str) -> http.Re
         .Some(d) => d.preferences
         .None => []
     }
-    let values = std.sync.Shared.with_mutex<store.Store, Vec<store.ExtPluginPrefRow>>(fx.db) { mut s =>
+    let values = store.run_store< Vec<store.ExtPluginPrefRow>>(fx.db) { mut s =>
         s.list_ext_plugin_prefs(pid) ?? []
     }
     let encoded = std.json.encode(PluginPrefsReply { ok: true, plugin_id: pid, schema: schema, values: values })
@@ -921,7 +921,7 @@ priv fn handle_ext_plugin_prefs_get(fx: FalqRuntime, raw_plugin: str) -> http.Re
     http.Response.ok(encoded).with_content_type("application/json; charset=utf-8")
 }
 
-priv fn handle_ext_plugin_prefs_patch(fx: FalqRuntime, raw_plugin: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_ext_plugin_prefs_patch(fx: FalqRuntime, raw_plugin: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let pid = raw_plugin.trim()
     if !ext.is_valid_ident(pid) {
         return http.Response.error_json(400u16, "bad_request", "valid plugin_id required")
@@ -934,7 +934,7 @@ priv fn handle_ext_plugin_prefs_patch(fx: FalqRuntime, raw_plugin: str, req: htt
     let .Object { keys, values } = body else {
         return http.Response.error_json(400u16, "bad_request", "JSON object required")
     }
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             for i in 0u64..keys.len() {
                 if ext.is_valid_ident(keys[i]) {
@@ -1024,7 +1024,7 @@ priv fn handle_ext_plugin_action(
     raw_plugin: str,
     raw_action: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let acquired_mod = std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, bool>(fx.builtin_modules) { mut r =>
         r.acquire("ts_plugins")
     }
@@ -1066,7 +1066,7 @@ priv fn handle_ext_plugin_action(
         .Some(av) => std.json.encode(av)
         .None => std.json.encode(body)
     }
-    let prefs_rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ExtPluginPrefRow>>(fx.db) { mut s =>
+    let prefs_rows = store.run_store< Vec<store.ExtPluginPrefRow>>(fx.db) { mut s =>
         s.list_ext_plugin_prefs(pid) ?? []
     }
     let prefs_w = std.json.Writer.new()
@@ -1090,7 +1090,7 @@ priv fn handle_ext_plugin_action(
     let rows_w = std.json.Writer.new()
     rows_w.begin_object()
     if !declared_tables.is_empty() {
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        store.run_store< ()>(fx.db) { mut s =>
             for tname in declared_tables {
                 let db_rows = s.list_ext_plugin_rows(pid, tname, 500i64) ?? []
                 rows_w.key(tname)
@@ -1166,9 +1166,9 @@ priv fn handle_ext_plugin_action(
     let applied: u64 = if tx_muts.is_empty() {
         0u64
     } else {
-        let committed: Result<u64, str> = std.sync.Shared.with_mutex<store.Store, Result<u64, str>>(fx.db) { mut s =>
+        let committed: Result<u64, str> = store.run_store< Result<u64, str>>(fx.db) { mut s =>
             if !s.db_path.trim().is_empty() && s.db_path != ":memory:" {
-                store.sql_commit_plugin_mutations_file(s.db_path, pid, tx_muts.view_of(), now_ms)
+                store.sql_commit_plugin_mutations(pid, tx_muts.view_of(), now_ms)
             } else {
                 match try s.apply_ext_plugin_mutations_tx(pid, tx_muts.view_of(), now_ms) {
                     .Ok(n) => .Ok(n)
@@ -1212,7 +1212,7 @@ priv fn handle_ext_plugin_action(
 /// Live in-process `ext.CodeModeDispatch` host for Blood `pkg/lua` Code Mode (`eval_lua_script_with_dispatch`).
 /// Lets Lua scripts dynamically query SQLite threads/tasks/plugin rows, inspect Magpie modules & LiveGrid stats,
 /// and invoke supervised Bun plugin actions mid-script with zero static snapshot bloat!
-priv layer FalqCodeModeDispatch(fx: FalqRuntime): ext.CodeModeDispatch needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv layer FalqCodeModeDispatch(fx: FalqRuntime): ext.CodeModeDispatch needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     fn dispatch(tool: str, raw_args: str) -> str {
         let parsed = (try std.json.Value.parse(raw_args)).ok()
         if tool == "list_threads" {
@@ -1220,7 +1220,7 @@ priv layer FalqCodeModeDispatch(fx: FalqRuntime): ext.CodeModeDispatch needs { s
                 .Some(v) => le_i64(v, "limit", 50i64)
                 .None => 50i64
             }
-            std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+            store.run_store< str>(fx.db) { mut s =>
                 std.json.encode(s.list_threads(lim) ?? [])
             }
         } else if tool == "get_thread" {
@@ -1228,7 +1228,7 @@ priv layer FalqCodeModeDispatch(fx: FalqRuntime): ext.CodeModeDispatch needs { s
                 .Some(v) => le_str(v, "thread_id", le_str(v, "id"))
                 .None => ""
             }
-            std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+            store.run_store< str>(fx.db) { mut s =>
                 match s.get_thread(tid) ?? .None {
                     .Some(t) => std.json.encode(t)
                     .None => "null"
@@ -1243,7 +1243,7 @@ priv layer FalqCodeModeDispatch(fx: FalqRuntime): ext.CodeModeDispatch needs { s
                 .Some(v) => le_i64(v, "limit", 50i64)
                 .None => 50i64
             }
-            std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+            store.run_store< str>(fx.db) { mut s =>
                 std.json.encode(s.list_phased_tasks(lim) ?? [])
             }
         } else if tool == "live_stats" {
@@ -1259,7 +1259,7 @@ priv layer FalqCodeModeDispatch(fx: FalqRuntime): ext.CodeModeDispatch needs { s
             if !ext.is_valid_ident(pid) || !ext.is_valid_ident(tbl) {
                 "{\"error\":\"invalid_plugin_or_table\"}"
             } else {
-                std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+                store.run_store< str>(fx.db) { mut s =>
                     std.json.encode(s.list_ext_plugin_rows(pid, tbl, lim) ?? [])
                 }
             }
@@ -1268,7 +1268,7 @@ priv layer FalqCodeModeDispatch(fx: FalqRuntime): ext.CodeModeDispatch needs { s
             if !ext.is_valid_ident(pid) {
                 "{\"error\":\"invalid_plugin_id\"}"
             } else {
-                std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+                store.run_store< str>(fx.db) { mut s =>
                     std.json.encode(s.list_ext_plugin_prefs(pid) ?? [])
                 }
             }
@@ -1303,7 +1303,7 @@ priv layer FalqCodeModeDispatch(fx: FalqRuntime): ext.CodeModeDispatch needs { s
     }
 }
 
-priv fn handle_ext_codemode_lua(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+priv fn handle_ext_codemode_lua(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let acquired_mod = std.sync.Shared.with_mutex<ext.BuiltinModuleRegistry, bool>(fx.builtin_modules) { mut r =>
         r.acquire("lua_codemode")
     }
@@ -1380,25 +1380,25 @@ priv struct ExtSourceDocsReply {
     pub docs: Vec<ext.PluginDocFile> = []
 }
 
-priv fn load_ext_sources(fx: FalqRuntime) -> Vec<ext.PluginSourceRecord> needs { std.sys.Fs } {
-    let raw = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+priv fn load_ext_sources(fx: FalqRuntime) -> Vec<ext.PluginSourceRecord> needs { store.FalqDb, std.sys.Fs } {
+    let raw = store.run_store< str>(fx.db) { mut s =>
         (s.get_meta(EXT_SOURCES_META_KEY) ?? .None) ?? ""
     }
     if raw.trim().is_empty() { return [] }
     std.json.decode<Vec<ext.PluginSourceRecord>>(raw) ?? []
 }
 
-priv fn save_ext_sources(fx: FalqRuntime, rows: Vec<ext.PluginSourceRecord>) -> Result<(), bsqlite.Error> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+priv fn save_ext_sources(fx: FalqRuntime, rows: Vec<ext.PluginSourceRecord>) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try s.set_meta(EXT_SOURCES_META_KEY, std.json.encode(rows))
     }
 }
 
-priv fn handle_ext_sources_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+priv fn handle_ext_sources_get(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     http.Response.json(200u16, ExtSourcesListReply { ok: true, sources: load_ext_sources(fx) })
 }
 
-priv fn handle_ext_sources_install(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn handle_ext_sources_install(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let body = match le_parse_obj(req) {
         .Ok(v) => v
         .Err(r) => return r
@@ -1467,7 +1467,7 @@ priv fn handle_ext_sources_install(fx: FalqRuntime, req: http.Request) -> http.R
     http.Response.json(200u16, ExtSourceInstallReply { ok: true, source: rec, docs_count: docs.len() })
 }
 
-priv fn handle_ext_sources_update(fx: FalqRuntime, raw_id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn handle_ext_sources_update(fx: FalqRuntime, raw_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let pid = raw_id.trim()
     let all = load_ext_sources(fx)
     let next: Vec<ext.PluginSourceRecord> = []
@@ -1569,7 +1569,7 @@ pub fn dispatch_live_ext_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_LIVE_STATS => .Some(handle_live_stats(fx))
         ROUTE_LIVE_VIEWS_POST => .Some(handle_live_views_post(fx, req))

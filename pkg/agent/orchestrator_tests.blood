@@ -119,7 +119,7 @@ test "the step budget nudge is left out of short turns and of turns that end in 
     }
 }
 
-priv const ORCHESTRATOR_TOOLS: [str; 9] = ["delegate_task", "delegate_batch", "task_status", "task_cancel", "list_threads", "read_thread", "send_to_thread", "thread_interrupt", "orchestrator_capabilities"]
+priv const ORCHESTRATOR_TOOLS: [str; 10] = ["delegate_task", "delegate_batch", "task_status", "task_cancel", "list_threads", "read_thread", "t3_thread_read", "send_to_thread", "thread_interrupt", "orchestrator_capabilities"]
 
 test "the orchestrator tools are nine built-in tools with valid object schemas" {
     let specs = orchestrator_tool_specs()
@@ -145,7 +145,7 @@ test "the orchestrator tools are nine built-in tools with valid object schemas" 
     ] {
         assert sig.contains(part)
     }
-    assert render_compact_tool_signature(specs[6]).contains("mode?: \"auto\"|\"queue\"|\"steer\"")
+    assert render_compact_tool_signature(specs[7]).contains("mode?: \"auto\"|\"queue\"|\"steer\"")
 }
 
 test "a subagent can orchestrate until the depth limit, but not reach the user" {

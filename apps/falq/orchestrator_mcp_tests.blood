@@ -265,7 +265,16 @@ test "the Claude CLI config carries the exact bearer header" {
 }
 
 test "a call without a live orchestrator token is turned away by its head, before any of its body is read" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let claims = OrchestratorClaims { caller_thread_id: "p", exp: wall_ms() / 1000i64 + 60i64 }
@@ -282,6 +291,8 @@ test "a call without a live orchestrator token is turned away by its head, befor
                 }
                 assert !(http.Exchange.check_head(http.RequestMeta {}, orch_request("POST", "Bearer ${live}", "")?) is .Reply(_))
             }
+        }
+    }
         }
     }
 }

@@ -43,30 +43,30 @@ priv const THREAD_EVENT_MATCHES: i64 = 50i64
 
 /// [[Store.search_threads]] with the best matching event of each thread, best first. Threads that match only by title or
 /// brief come last, newest first.
-pub fn Store.search_threads_rich(mut s: Store, query: str, limit: i64) -> Vec<ThreadSearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_search_threads_rich(mut s.db, query, limit)?
+pub fn Store.search_threads_rich(mut s: Store, query: str, limit: i64) -> Vec<ThreadSearchHit> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_search_threads_rich(query, limit)?
 }
 
 /// The newest `limit` events of a thread that have every word of `query`, oldest first. When none has, those that
 /// contain `query` as it is written, also inside a word.
-pub fn Store.search_thread_events(mut s: Store, thread_id: str, query: str, limit: i64) -> Vec<ThreadEventMatch> needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_search_thread_events(mut s.db, thread_id, query, limit)?
+pub fn Store.search_thread_events(mut s: Store, thread_id: str, query: str, limit: i64) -> Vec<ThreadEventMatch> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_search_thread_events(thread_id, query, limit)?
 }
 
-priv fn db_search_threads_rich(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ThreadSearchHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_search_threads_rich(query: str, limit: i64) -> Vec<ThreadSearchHit> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim: i64 = if limit <= 0i64 || limit > 100i64 { 25i64 } else { limit }
     let is_short = query.trim().len() < MIN_FTS_QUERY_BYTES
     let out: Vec<ThreadSearchHit> = []
     let seen: Set<str> = Set.new()
     if !is_short && fts_match_query(query) is .Some(words) {
-        for e in ranked_events(mut db, words, query)? {
+        for e in ranked_events(words, query)? {
             if out.len().to_i64() >= lim {
                 break
             }
             if !seen.insert(e.thread_id.clone()) {
                 continue
             }
-            let thread = db_get_thread(mut db, e.thread_id)? ?? continue
+            let thread = db_get_thread(e.thread_id)? ?? continue
             out.push(ThreadSearchHit { thread: thread, matched_event_id: e.id.clone(), snippet: event_snippet(e.text, query), rank: e.rank })
         }
     }
@@ -75,10 +75,10 @@ priv fn db_search_threads_rich(mut db: bsqlite.Database, query: str, limit: i64)
     }
     let others = if is_short || !out.is_empty() {
         let like = sql_text("%${query.trim()}%")
-        db_threads_where(mut db, "0", [like.clone(), like, .Int(lim)])?
+        db_threads_where("0", [like.clone(), like, .Int(lim)])?
     } else {
         // Also reads the events themselves when the index cannot answer the query.
-        db_search_threads(mut db, query, lim)?
+        db_search_threads(query, lim)?
     }
     for t in move others {
         if out.len().to_i64() >= lim {
@@ -88,7 +88,7 @@ priv fn db_search_threads_rich(mut db: bsqlite.Database, query: str, limit: i64)
             continue
         }
         let named = first_match(t.title, query).is_some() || first_match(t.brief, query).is_some()
-        let events: Vec<ThreadEventMatch> = if named || is_short { [] } else { db_events_like(mut db, t.id, query, 1i64)? }
+        let events: Vec<ThreadEventMatch> = if named || is_short { [] } else { db_events_like(t.id, query, 1i64)? }
         out.push(if events.is_empty() {
             ThreadSearchHit { matched_event_id: "", snippet: thread_snippet(t, query), rank: 0.0, thread: t }
         } else {
@@ -107,39 +107,39 @@ priv struct RankedEvent {
 }
 
 /// The hits of `words`, the FTS5 form of `query`, best first. Empty when they are more than FTS5 takes on.
-priv fn ranked_events(mut db: bsqlite.Database, words: str, query: str) -> Vec<RankedEvent> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn ranked_events(words: str, query: str) -> Vec<RankedEvent> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     try {
-        let (rows, mean_tokens) = index_totals(mut db)?
+        let (rows, mean_tokens) = index_totals()?
         let terms: Vec<(str, f64)> = []
         for t in query_terms(query) {
             let phrase = fts_phrase(t) ?? continue
-            let key: Vec<bsqlite.OwnedVal> = [sql_text(phrase)]
-            let having = val_int(db.query_params("SELECT COUNT(*) FROM session_events_fts WHERE session_events_fts MATCH ?", key.view_of())?.rows[0].vals[0]).to_f64()
+            let key: Vec<sql.Val> = [sql_text(phrase)]
+            let having = val_int(db_query("SELECT COUNT(*) FROM session_events_fts WHERE session_events_fts MATCH ?", key.view_of())?.items[0].vals[0]).to_f64()
             // As in FTS5, a word most events have still counts a little.
             terms.push((t.clone(), std.num.max<f64>(std.f64.ln((rows - having + 0.5) / (having + 0.5)), 0.000001)))
         }
 
         let picked: Set<i64> = Set.new()
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(words), .Int(RANKED_EVENTS)]
+        let params: Vec<sql.Val> = [sql_text(words), .Int(RANKED_EVENTS)]
         for sql in [
             "SELECT rowid FROM session_events_fts WHERE session_events_fts MATCH ? ORDER BY rowid DESC LIMIT ?",
             "SELECT MAX(e.seq) FROM session_events_fts f JOIN session_events e ON e.seq = f.rowid WHERE session_events_fts MATCH ? GROUP BY e.thread_id ORDER BY MAX(e.seq) DESC LIMIT ?",
         ] {
-            for r in db.query_params(sql, params.view_of())?.rows {
+            for r in db_query(sql, params.view_of())?.items {
                 let _ = picked.insert(val_int(r.vals[0]))
             }
         }
 
         let out: Vec<RankedEvent> = Vec.with_capacity(picked.len())
         for seq in picked.items_view() {
-            let key: Vec<bsqlite.OwnedVal> = [.Int(seq)]
-            let rs = db.query_params(
+            let key: Vec<sql.Val> = [.Int(seq)]
+            let rs = db_query(
                 "SELECT e.id, e.thread_id, e.text, d.sz FROM session_events e JOIN session_events_fts_docsize d ON d.id = e.seq WHERE e.seq = ?",
                 key.view_of(),
             )?
-            for r in rs.rows {
+            for r in rs.items {
                 let text = val_text(r.vals[2])
-                let tokens = if r.vals[3] is .Blob(sz) { sum_from(fts_varints(sz), 0u64) } else { 0u64 }
+                let tokens = if r.vals[3] is .Bytes(sz) { sum_from(fts_varints(sz), 0u64) } else { 0u64 }
                 let rank = bm25_of(md_to_search_text(text, 0u64), terms.view_of(), tokens.to_f64() / mean_tokens)
                 out.push(RankedEvent { seq: seq, id: val_text(r.vals[0]), thread_id: val_text(r.vals[1]), text: text, rank: rank })
             }
@@ -149,16 +149,16 @@ priv fn ranked_events(mut db: bsqlite.Database, words: str, query: str) -> Vec<R
         })
         out
     } catch {
-        bsqlite.Error.ResourceLimit => []
+        sql.Error.Internal => []
         err => fail err
     }
 }
 
 /// How many events the index holds and how many words each has on average, neither below 1.
-priv fn index_totals(mut db: bsqlite.Database) -> (f64, f64) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn index_totals() -> (f64, f64) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     // FTS5 keeps this record: the number of rows, then the words of each column.
-    let rs = db.query("SELECT block FROM session_events_fts_data WHERE id = 1")?
-    let totals = if !rs.rows.is_empty() && rs.rows[0].vals[0] is .Blob(b) { fts_varints(b) } else { [] }
+    let rs = db_query("SELECT block FROM session_events_fts_data WHERE id = 1")?
+    let totals = if !rs.items.is_empty() && rs.items[0].vals[0] is .Bytes(b) { fts_varints(b) } else { [] }
     let rows = std.num.max<u64>(totals.get(0u64) ?? 0u64, 1u64)
     (rows.to_f64(), std.num.max<u64>(sum_from(totals, 1u64), rows).to_f64() / rows.to_f64())
 }
@@ -211,45 +211,43 @@ priv fn count_words_from(text: str, term: str) -> f64 {
     found.to_f64()
 }
 
-priv fn db_search_thread_events(mut db: bsqlite.Database, thread_id: str, query: str, limit: i64) -> Vec<ThreadEventMatch> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_search_thread_events(thread_id: str, query: str, limit: i64) -> Vec<ThreadEventMatch> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     if query.trim().is_empty() {
         return []
     }
     let lim: i64 = if limit <= 0i64 || limit > 500i64 { THREAD_EVENT_MATCHES } else { limit }
     if fts_match_query(query) is .Some(words) {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(words), sql_text(thread_id), .Int(lim)]
+        let params: Vec<sql.Val> = [sql_text(words), sql_text(thread_id), .Int(lim)]
         let found: Vec<ThreadEventMatch> = try {
-            db_event_matches(
-                mut db,
-                "session_events_fts f JOIN session_events e ON e.seq = f.rowid WHERE session_events_fts MATCH ? AND e.thread_id = ?",
+            db_event_matches("session_events_fts f JOIN session_events e ON e.seq = f.rowid WHERE session_events_fts MATCH ? AND e.thread_id = ?",
                 params.view_of(),
                 query,
             )?
         } catch {
-            bsqlite.Error.ResourceLimit => []
+            sql.Error.Internal => []
             err => fail err
         }
         if !found.is_empty() {
             return found
         }
     }
-    db_events_like(mut db, thread_id, query, lim)?
+    db_events_like(thread_id, query, lim)?
 }
 
-priv fn db_events_like(mut db: bsqlite.Database, thread_id: str, query: str, limit: i64) -> Vec<ThreadEventMatch> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text("%${query.trim()}%"), .Int(limit)]
-    db_event_matches(mut db, "session_events e WHERE e.thread_id = ? AND e.text LIKE ?", params.view_of(), query)?
+priv fn db_events_like(thread_id: str, query: str, limit: i64) -> Vec<ThreadEventMatch> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(thread_id), sql_text("%${query.trim()}%"), .Int(limit)]
+    db_event_matches("session_events e WHERE e.thread_id = ? AND e.text LIKE ?", params.view_of(), query)?
 }
 
 /// The newest events that `source` selects, oldest first.
-priv fn db_event_matches(mut db: bsqlite.Database, source: str, params: [bsqlite.OwnedVal], query: str) -> Vec<ThreadEventMatch> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query_params("SELECT e.id, e.author, e.text, e.created_at FROM ${source} ORDER BY e.seq DESC LIMIT ?", params)?
+priv fn db_event_matches(source: str, params: [sql.Val], query: str) -> Vec<ThreadEventMatch> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let rs = db_query("SELECT e.id, e.author, e.text, e.created_at FROM ${source} ORDER BY e.seq DESC LIMIT ?", params)?
     let out = [ThreadEventMatch {
         event_id: val_text(r.vals[0]),
         role: val_text(r.vals[1]),
         snippet: event_snippet(val_text(r.vals[2]), query),
         created_at: val_int(r.vals[3]),
-    } for r in rs.rows]
+    } for r in rs.items]
     out.reverse()
     out
 }

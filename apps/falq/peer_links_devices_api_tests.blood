@@ -3,7 +3,7 @@ namespace falq
 
 priv layer Wave4TestApp(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let policy = http.RoutePolicy { body_plan: .Buffer }
         add_wave4_routes(mut b, policy)?
@@ -22,18 +22,26 @@ priv layer Wave4TestApp(
 }
 
 test "wave4: peer-links CRUD, tunnel machine merge, pairing flow, and peer_links_updated events" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave4-peers")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w4-peers")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
 
         // Seed a connected tunnel machine in fx.db
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+        store.run_store< Result<(), sql.Error>>(shared) { mut s =>
             try s.upsert_machine(store.MachineRow {
                 id: "m-gpu-box",
                 name: "GPU Box",
@@ -107,21 +115,31 @@ test "wave4: peer-links CRUD, tunnel machine merge, pairing flow, and peer_links
             assert seen
         }
     }
+        }
+    }
 }
 
 test "wave4: peer-links thread history and single-item lookup (local + remote proxy + 404)" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave4-history")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w4-hist")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
 
         // Seed a local thread and turn item
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+        store.run_store< Result<(), sql.Error>>(shared) { mut s =>
             try {
                 s.upsert_thread(store.ThreadRow {
                     id: "th-local-1",
@@ -187,6 +205,8 @@ test "wave4: peer-links thread history and single-item lookup (local + remote pr
             assert i2.status == 404u16
         }
     }
+        }
+    }
 }
 
 test "wave4: device ID and action security validators and adb devices -l parser" {
@@ -224,11 +244,19 @@ test "wave4: device ID and action security validators and adb devices -l parser"
 }
 
 test "wave4: device panel controller endpoints, graceful adb fallback, and strict security rejection" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave4-dev")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w4-dev")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -309,6 +337,8 @@ test "wave4: device panel controller endpoints, graceful adb fallback, and stric
                 if f.event == "device_state_updated" { seen = true }
             }
             assert seen
+        }
+    }
         }
     }
 }

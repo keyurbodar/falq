@@ -336,7 +336,7 @@ priv fn limit_resume_routine_id(thread_id: str) -> str {
     "${LIMIT_RESUME_ROUTINE_PREFIX}${thread_id}"
 }
 
-priv fn load_limit_recovery_locked(mut s: store.Store, thread_id: str) -> Option<ThreadLimitRecovery> needs { std.sys.Fs } {
+priv fn load_limit_recovery_locked(mut s: store.Store, thread_id: str) -> Option<ThreadLimitRecovery> needs { store.FalqDb, std.sys.Fs } {
     let raw = (s.get_meta(limit_recovery_meta_key(thread_id)) ?? .None) ?? return .None
     let trimmed = raw.trim()
     if trimmed.is_empty() || trimmed == "null" {
@@ -400,12 +400,12 @@ priv fn lr_parse_reset_at_field(v: std.json.Value) -> Option<(str, i64)> {
 priv fn handle_limit_recovery_get(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let thread_id = (req.param(0u64) ?? "").trim()
     if thread_id.is_empty() {
         return http.Response.error_json(400u16, "missing_thread_id", "thread id is required")
     }
-    let found = std.sync.Shared.with_mutex<store.Store, Option<Option<ThreadLimitRecovery>>>(fx.db) { mut s =>
+    let found = store.run_store< Option<Option<ThreadLimitRecovery>>>(fx.db) { mut s =>
         if (s.get_thread(thread_id) ?? .None).is_none() {
             return .None
         }
@@ -424,7 +424,7 @@ priv fn handle_limit_recovery_get(
 priv fn handle_limit_recovery_set(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let thread_id = (req.param(0u64) ?? "").trim()
     if thread_id.is_empty() {
         return http.Response.error_json(400u16, "missing_thread_id", "thread id is required")
@@ -441,7 +441,7 @@ priv fn handle_limit_recovery_set(
     let routine_id = limit_resume_routine_id(thread_id)
 
     if is_clear {
-        let cleared = std.sync.Shared.with_mutex<store.Store, Result<bool, http.Response>>(fx.db) { mut s =>
+        let cleared = store.run_store< Result<bool, http.Response>>(fx.db) { mut s =>
             let .Some(_) = (s.get_thread(thread_id) ?? .None) else {
                 return .Err(http.Response.error_json(404u16, "not_found", "no thread '${thread_id}'"))
             }
@@ -481,7 +481,7 @@ priv fn handle_limit_recovery_set(
     let req_auto_resume = lr_json_bool(parsed, ["auto_resume", "autoResume"])
     let req_snooze = lr_json_bool(parsed, ["snooze"])
 
-    let result = std.sync.Shared.with_mutex<store.Store, Result<ThreadLimitRecovery, http.Response>>(fx.db) { mut s =>
+    let result = store.run_store< Result<ThreadLimitRecovery, http.Response>>(fx.db) { mut s =>
         let .Some(thread_row) = (s.get_thread(thread_id) ?? .None) else {
             return .Err(http.Response.error_json(404u16, "not_found", "no thread '${thread_id}'"))
         }
@@ -578,12 +578,12 @@ priv fn handle_limit_recovery_set(
 priv fn handle_compaction_override(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let thread_id = (req.param(0u64) ?? "").trim()
     if thread_id.is_empty() {
         return http.Response.error_json(400u16, "missing_thread_id", "thread id is required")
     }
-    let meta = std.sync.Shared.with_mutex<store.Store, Option<i64>>(fx.db) { mut s =>
+    let meta = store.run_store< Option<i64>>(fx.db) { mut s =>
         if (s.get_thread(thread_id) ?? .None).is_none() {
             return .None
         }
@@ -633,7 +633,7 @@ pub fn dispatch_limit_recovery_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_LIMIT_RECOVERY_GET => .Some(handle_limit_recovery_get(fx, req))
         ROUTE_LIMIT_RECOVERY_SET => .Some(handle_limit_recovery_set(fx, req))

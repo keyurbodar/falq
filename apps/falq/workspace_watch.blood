@@ -509,15 +509,14 @@ priv fn note_edited_dirs(scm: std.sync.Shared<std.sync.Mutex<ScmState>>, dirs: V
     }
 }
 
-/// Every project, read without the writer when there are `readers`.
-priv fn projects_of(db: std.sync.Shared<std.sync.Mutex<store.Store>>, readers: Option<store.ReaderPool>) -> Vec<store.ProjectRow> needs { std.sys.Fs } {
-    read_projects(db, readers) ?? []
+/// Every project (`sql.sqlite.Open` routes reads to WAL readers automatically).
+priv fn projects_of(db: store.Store) -> Vec<store.ProjectRow> needs { store.FalqDb, std.sys.Fs } {
+    read_projects(db) ?? []
 }
 
 /// [[projects_of]], or `.None` when they cannot be read.
-priv fn read_projects(db: std.sync.Shared<std.sync.Mutex<store.Store>>, readers: Option<store.ReaderPool>) -> Option<Vec<store.ProjectRow>> needs { std.sys.Fs } {
-    if readers is .Some(rp) && (try rp.list_projects()) is .Ok(rows) { return .Some(rows) }
-    std.sync.Shared.with_mutex<store.Store, Option<Vec<store.ProjectRow>>>(db) { mut s => (try s.list_projects()).ok() }
+priv fn read_projects(db: store.Store) -> Option<Vec<store.ProjectRow>> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<Vec<store.ProjectRow>>>(db) { mut s => (try s.list_projects()).ok() }
 }
 
 /// The roots that still stand for one of `projects`, or for `fallback_dir`.
@@ -549,15 +548,14 @@ priv fn rewatch_roots(mut w: watch.Watch, keep: [WatchedRoot]) -> Option<Vec<Wat
 /// the watcher fails.
 /// `scm` is told which workspaces had files changed, for [[run_vcs_watch]].
 pub fn run_multi_project_watch_cached(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     fallback_dir: str,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     prompt_cache: std.sync.Shared<PromptDiscoveryCache>,
     move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
     move scm: Option<std.sync.Shared<std.sync.Mutex<ScmState>>> = .None,
-    move readers: Option<store.ReaderPool> = .None,
-) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
     defer {
         if move ready is .Some(r) {
             std.sync.Shared.release_atomic<bool>(move r)
@@ -565,7 +563,6 @@ pub fn run_multi_project_watch_cached(
         if move scm is .Some(st) {
             std.sync.Shared.release_mutex<ScmState>(move st)
         }
-        if move readers is .Some(rp) { store.ReaderPool.close(move rp) }
     }
     let .Some(w) = open_project_watch() else { return }
     defer { w.close() }
@@ -585,7 +582,7 @@ pub fn run_multi_project_watch_cached(
     let ticks: u64 = 0u64
     while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, { a => a.load(std.sync.Ordering.Acquire) }) {
         if ticks % 10u64 == 0u64 {
-            let known = read_projects(db_ref, readers)
+            let known = read_projects(db_ref)
             // Projects that cannot be read are not gone.
             let is_known = known.is_some()
             let projects = known ?? []
@@ -690,7 +687,7 @@ pub fn run_extension_watcher(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
     defer {
         if move ready is .Some(r) {
             std.sync.Shared.release_atomic<bool>(move r)

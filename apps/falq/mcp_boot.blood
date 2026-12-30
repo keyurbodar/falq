@@ -7,7 +7,7 @@ namespace falq
 pub layer FalqMcpInteraction(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): agent.McpInteraction needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): agent.McpInteraction needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn on_progress(ev: agent.McpProgressEvent) {
         agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "mcp_progress", std.json.encode(ev))
     }
@@ -179,14 +179,14 @@ priv fn scope_vault_keys(id: str, text: str) -> str {
 /// again when one of its tools is called.
 pub fn connect_mcp_servers(
     state: std.sync.Shared<std.sync.Mutex<agent.McpClientState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
     move logs: Option<FalqLogs> = .None,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
     defer { release_logs(move logs) }
     let names = std.sync.Shared.with_mutex<agent.McpClientState, Vec<str>>(state, { mut st => st.names() })
-    let pruned = std.sync.Shared.with_mutex<store.Store, u64>(db_ref, { mut s =>
+    let pruned = store.run_store< u64>(db_ref, { mut s =>
         s.prune_mcp_tools_not_in(names.view_of()) ?? 0u64
     })
     if pruned > 0u64 {
@@ -221,15 +221,15 @@ priv struct McpToolsChangedEvent {
 pub fn reload_mcp_config(
     mcp_path: str,
     state: std.sync.Shared<std.sync.Mutex<agent.McpClientState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
     logs: Option<FalqLogs>,
-) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout } {
+) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout } {
     let specs = load_mcp_specs(mcp_path, share_logs(logs))
     let (to_sync, all_names) = agent.reload_mcp_servers(state, specs)
-    let pruned = std.sync.Shared.with_mutex<store.Store, u64>(db_ref, { mut s =>
+    let pruned = store.run_store< u64>(db_ref, { mut s =>
         s.prune_mcp_tools_not_in(all_names.view_of()) ?? 0u64
     })
     let synced_count: u64 = 0u64
@@ -257,11 +257,11 @@ pub fn reload_mcp_config(
 /// `notifications/tools/list_changed` and forwards `resources/updated` / `progress` to `app:events`.
 pub fn process_mcp_notifications(
     state: std.sync.Shared<std.sync.Mutex<agent.McpClientState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
-) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout } {
+) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout } {
     let notifs = std.sync.Shared.with_mutex<agent.McpClientState, Vec<agent.McpNotification>>(state, { mut st =>
         st.poll_notifications()
     })
@@ -408,13 +408,13 @@ priv fn mcp_config_files(mcp_path: str) -> Vec<str> needs { std.sys.Fs, std.sys.
 pub fn run_mcp_watcher(
     mcp_path: str,
     state: std.sync.Shared<std.sync.Mutex<agent.McpClientState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move logs: Option<FalqLogs> = .None,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, http.SseHub, agent.LiveFanout } {
     defer { release_logs(move logs) }
     watch_files(mcp_config_files(mcp_path), stop) { changed =>
         if changed {
@@ -842,9 +842,17 @@ test "ListedPrices fills in unpriced models, never overrides config.toml, and su
 }
 
 test "FalqMcpInteraction finds the calling turn by thread and sees it cancelled" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let db = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
         defer std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -867,6 +875,8 @@ test "FalqMcpInteraction finds the calling turn by thread and sees it cancelled"
             // A thread that runs no call belongs to no turn, whatever turns are cancelled.
             let _ = std.sync.Shared.with_mutex<Map<u64, (str, str)>, Option<(str, str)>>(fx.mcp_callers) { mut m => m.remove(me) }
             assert calling_turn(fx) is .None && !agent.McpInteraction.is_cancelled()
+        }
+    }
         }
     }
 }

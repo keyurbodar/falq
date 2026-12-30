@@ -21,14 +21,18 @@ priv layer MockTurnTools: agent.ToolRunner {
 }
 
 test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines, checkpoints+undo, AES-256-GCM vault, and decimal usage" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let db = store.Store.open_memory()?
-        let shared = std.sync.Shared.new_mutex<store.Store>(move db)
-        defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
-                s.close()
-            })
-        }
+        let shared = move db
         let vkey = resolve_vault_key_bytes()
         let jsec = resolve_jwt_secret()
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
@@ -170,18 +174,24 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
             }
         }
     }
+        }
+    }
 }
 
 
 test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vault, and live HookBus dispatch" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let db = store.Store.open_memory()?
-        let shared = std.sync.Shared.new_mutex<store.Store>(move db)
-        defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
-                s.close()
-            })
-        }
+        let shared = move db
         let vkey = resolve_vault_key_bytes()
         let jsec = resolve_jwt_secret()
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
@@ -279,18 +289,24 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
             }
         }
     }
+        }
+    }
 }
 
 
 test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subagent delegate, and routine quiet-gate" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let db = store.Store.open_memory()?
-        let shared = std.sync.Shared.new_mutex<store.Store>(move db)
-        defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
-                s.close()
-            })
-        }
+        let shared = move db
         let vkey = resolve_vault_key_bytes()
         let jsec = resolve_jwt_secret()
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
@@ -404,6 +420,8 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
         let ev3 = agent.evaluate_routine_watch(mut r_state, "build FAILED")
         assert ev3.should_fire && !ev3.skipped_quiet
     }
+        }
+    }
 }
 
 
@@ -462,14 +480,18 @@ priv layer CountingLlm(calls: std.sync.Shared<std.sync.Atomic<u64>>): agent.Llm 
 }
 
 test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with zero duplicate LLM calls" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let db = store.Store.open_memory()?
-        let shared = std.sync.Shared.new_mutex<store.Store>(move db)
-        defer {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s =>
-                s.close()
-            })
-        }
+        let shared = move db
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let calls = std.sync.Shared.new_atomic<u64>(0u64)
@@ -494,13 +516,15 @@ test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with z
         })
         assert total_calls == 1u64
     }
+        }
+    }
 }
 
 priv const EDGE_KEY: str = "edge-access-key"
 priv const EDGE_JWT: str = "edge-test-hs256-secret-32-bytes!"
 
 pub struct EdgeFixture {
-    pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
+    pub db: store.Store
     pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
     pub terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>
     pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
@@ -510,15 +534,14 @@ pub struct EdgeFixture {
     pub sessions: SessionVerifier
 }
 
-pub fn EdgeFixture.open() -> EdgeFixture needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+pub fn EdgeFixture.open() -> EdgeFixture needs { store.FalqDb, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let limiter = ClientLimiter.new(1000u64, 1000u64)?
     errdefer { ClientLimiter.close(move limiter) }
     let hub_raw = agent.EventHubState.new("epoch-edge")?
     let terms_raw = agent.TerminalHubState.new()?
     let subagents_raw = agent.SubagentHubState.new(2u64)?
     let db_raw = try { store.Store.open_memory()? } catch { _ => fail std.sys.IoError { kind: .Invalid, path: "store" } }
-    let db = std.sync.Shared.new_mutex<store.Store>(move db_raw)
-    errdefer { std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() }) }
+    let db = move db_raw
     let hub = std.sync.Shared.new_mutex<agent.EventHubState>(move hub_raw)
     errdefer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
     let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(move terms_raw)
@@ -545,7 +568,6 @@ pub fn EdgeFixture.close(move f: EdgeFixture) needs { std.sys.Fs, std.sys.Proces
     let EdgeFixture { db, hub, terms, subagents, limiter, cell, m, sessions } = move f
     SessionVerifier.close(move sessions)
     FalqRuntime.close_cell(move cell)
-    std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
     std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
@@ -578,7 +600,16 @@ priv fn read_file(path: str) -> str needs { std.sys.Fs } {
 }
 
 test "undo refuses, and restores nothing, while another turn is writing one of the files" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.from_cell(f.cell)
@@ -588,7 +619,7 @@ test "undo refuses, and restores nothing, while another turn is writing one of t
         let paths = ["${td.path()}/a.txt", "${td.path()}/b.txt"]
         for p in paths {
             std.sys.write_text(p, "after")?
-            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+            store.run_store< ()>(f.db) { mut s =>
                 assert (try s.save_checkpoint(store.CheckpointRow { id: "cp:${p}", thread_id: "t1", turn_id: "turn:old", path: p.clone(), before_content: "before", created_at: 1i64 })).is_ok()
             }
         }
@@ -603,6 +634,8 @@ test "undo refuses, and restores nothing, while another turn is writing one of t
         assert read_file(paths[0]) == "before" && read_file(paths[1]) == "before"
         // The undo keeps no lease.
         let _ = guard_begin_file_write(fx, "turn:next", "write", file_key(paths[0]))?
+    }
+        }
     }
 }
 
@@ -658,7 +691,16 @@ test "a project's config sets the looks but not the model, and `$$FALQ_CONFIG` o
 priv const OAUTH_META: str = "{\"issuer\":\"https://auth.test\",\"authorization_endpoint\":\"https://auth.test/authorize\",\"token_endpoint\":\"https://auth.test/token\",\"code_challenge_methods_supported\":[\"S256\"]}"
 
 test "an MCP login comes back without a bearer token, works once, and seals its token in the vault" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-oauth")?
@@ -708,10 +750,21 @@ test "an MCP login comes back without a bearer token, works once, and seals its 
             assert srv.get("/api/v1/threads").status == 401u16
         }
     }
+        }
+    }
 }
 
 test "commands of ACP agents run in the terminal hub and report their output and exit code" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide { HubAcpTerminals(f.terms, f.cell) } {
@@ -740,6 +793,8 @@ test "commands of ACP agents run in the terminal hub and report their output and
             assert agent.AcpTerminalBridge.release(slow).is_ok() && agent.AcpTerminalBridge.kill(slow).is_err()
         }
     }
+        }
+    }
 }
 
 /// A signed delivery of `body` to webhook `id`, the way GitHub sends it.
@@ -758,7 +813,16 @@ priv fn stripe_delivery(id: str, body: str, secret: str, stamp: i64) -> http.Tes
 }
 
 test "mint_machine_token needs the access key, and mints only node tokens for a remote machine that live at most a day" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -798,10 +862,21 @@ test "mint_machine_token needs the access key, and mints only node tokens for a 
             }
         }
     }
+        }
+    }
 }
 
 test "webhooks accept signed deliveries without a bearer token, refuse everything else, and never show their secret" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.from_cell(f.cell)
@@ -872,10 +947,21 @@ test "webhooks accept signed deliveries without a bearer token, refuse everythin
             assert srv.call(github_delivery("wh1", body, secret)).status == 403u16
         }
     }
+        }
+    }
 }
 
 test "GET /threads/{id}/session reports the thread's settings, turn and plan, and /send names the harness it resolved" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -917,22 +1003,33 @@ test "GET /threads/{id}/session reports the thread's settings, turn and plan, an
             assert !typo.ok && typo.error.contains("interaction_mode")
             for (op, mode, stored) in [("m1", "", "default"), ("m2", "plan", "plan"), ("m3", agent.MODE_APPROVAL_REQUIRED, agent.MODE_APPROVAL_REQUIRED)] {
                 assert FalqApi.send_turn("t8", SendRequest { prompt: "e", op_id: op.clone(), interaction_mode: mode.clone() }, .None, .None).ok
-                let queued = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(f.db) { mut s => s.get_turn_by_op_id(op) ?? .None }
+                let queued = store.run_store< Option<store.DurableTurnRow>>(f.db) { mut s => s.get_turn_by_op_id(op) ?? .None }
                 assert queued is .Some(q) && decode_options(q.options_json).interaction_mode == stored
             }
             let waiting = FalqApi.get_thread_session("t1")
             assert waiting.turn_phase == "queued" && waiting.queued_turns == 3u64 && waiting.active_turn_id.is_empty()
 
-            std.sync.Shared.with_mutex<store.Store, ()>(f.db, { mut s => assert s.start_durable_turn("turn:t1:h2", 1i64, 5i64) ?? false })
+            store.run_store< ()>(f.db, { mut s => assert s.start_durable_turn("turn:t1:h2", 1i64, 5i64) ?? false })
             let busy = FalqApi.get_thread_session("t1")
             assert busy.turn_phase == "running" && busy.active_turn_id == "turn:t1:h2" && busy.queued_turns == 2u64
             assert busy.harness == "adk" && busy.model == "m2"
         }
     }
+        }
+    }
 }
 
 test "DELETE /threads/{id} cancels the running turn and drops the queued ones first" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.from_cell(f.cell)
@@ -966,6 +1063,8 @@ test "DELETE /threads/{id} cancels the running turn and drops the queued ones fi
             let _ = fx.turns.finish("t1")
             assert fx.turns.claim_turn(queued.turn_id) is .None
         }
+            }
+        }
     }
 }
 
@@ -985,7 +1084,16 @@ priv layer EdgeNoApp: http.App {
 }
 
 test "every WebSocket route refuses other origins, whatever credentials they carry" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
@@ -1007,6 +1115,8 @@ test "every WebSocket route refuses other origins, whatever credentials they car
                     assert srv.call(upgrade_to(path, "http://127.0.0.1:4243").bearer(token)).status == 101u16
                 }
             }
+        }
+    }
         }
     }
 }
@@ -1056,7 +1166,16 @@ priv fn get_extensions(srv: http.TestServer) -> ListedExtensions needs { http.Ex
 }
 
 test "the extensions API lists without settings, switches, installs, removes and runs commands" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-ext-api")?
@@ -1150,10 +1269,12 @@ test "the extensions API lists without settings, switches, installs, removes and
             assert !srv.call(http.TestReq.delete("/api/v1/extensions/extra").bearer(EDGE_KEY)).json<OkReply>()?.ok
         }
     }
+        }
+    }
 }
 
 test "falq ext checks, switches, installs and removes, and fails for what it cannot do" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-cli")?
         defer { let _ = try td.close() }
         let home = "${td.path()}/home"
@@ -1195,7 +1316,16 @@ priv fn listed_health(srv: http.TestServer, id: str) -> Option<agent.LuaPluginHe
 }
 
 test "the API shows and resets an extension's breaker, hides plugin settings and redacts what commands answer" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-ext-health")?
@@ -1271,11 +1401,13 @@ function fail() error("no " .. key) end
             assert !failed.ok && failed.error.contains("no [REDACTED:openai_key:") && !failed.error.contains(TEST_API_KEY)
         }
     }
+        }
+    }
 }
 
 /// The turn of an operation, whichever thread it is on.
-priv fn turn_of(fx: FalqRuntime, op_id: str) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_turn_by_op_id(op_id) ?? .None }
+priv fn turn_of(fx: FalqRuntime, op_id: str) -> Option<store.DurableTurnRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_turn_by_op_id(op_id) ?? .None }
 }
 
 /// The answer to a terminal socket for a page of `origin`, through a proxy that says `via` when it is not empty.
@@ -1285,7 +1417,16 @@ priv fn upgrade_status(srv: http.TestServer, origin: str, via: str) -> u16 needs
 }
 
 test "a page behind a proxy is of this origin by the first X-Forwarded-Host or the configured domain, on sockets and in replies" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let named = ClientLimiter.new(1000u64, 1000u64, "127.0.0.1", [], "falq.example")?
@@ -1310,6 +1451,8 @@ test "a page behind a proxy is of this origin by the first X-Forwarded-Host or t
             assert own.header("Access-Control-Allow-Origin") == .Some("https://app.example")
             let other = srv.call(http.TestReq.get("/api/v1/health").header("Origin", "https://evil.example").header("X-Forwarded-Host", "app.example"))
             assert other.header("Access-Control-Allow-Origin") is .None
+        }
+    }
         }
     }
 }

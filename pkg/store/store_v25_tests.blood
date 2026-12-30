@@ -1,10 +1,10 @@
 /// Behavior of thread titles, side-chat lineage, the follow-up queue and `/btw` history.
 namespace store
 
-priv fn v25_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+priv fn v25_store() -> Store needs { FalqDb, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let st = Store.open_memory()?
     errdefer Store.close(move st)
-    converge_v25_schema(mut st.db)?
+    converge_v25_schema()?
     st
 }
 
@@ -37,22 +37,42 @@ priv fn queue_shape(rows: [QueuedMessageRow]) -> str {
 }
 
 test "converge_v25_schema repeats safely and keeps stored rows and defaults" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = Store.open_memory()?
         defer Store.close(move st)
         st.upsert_thread(v25_thread("old", "Before"))?
-        converge_v25_schema(mut st.db)?
+        converge_v25_schema()?
         let _ = st.enqueue_message(follow_up("q1", "old", 1i64))?
-        converge_v25_schema(mut st.db)?
+        converge_v25_schema()?
 
         assert st.get_thread_title_meta("old")? == .Some(ThreadTitleMeta { thread_id: "old", title: "Before", sidebar_title: "", title_source: "auto" })
         assert st.list_queued_messages("old")?.len() == 1u64
         assert st.list_side_chats("")?.is_empty()
     }
+        }
+    }
 }
 
 test "a user title locks out generated titles, and the thread cache follows both" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = v25_store()?
         defer Store.close(move st)
         st.upsert_thread(v25_thread("t", "New thread"))?
@@ -76,10 +96,21 @@ test "a user title locks out generated titles, and the thread cache follows both
         assert !st.set_thread_user_title("none", "x", 1i64)?
         assert st.get_thread_title_meta("none")?.is_none()
     }
+        }
+    }
 }
 
 test "side chats list under their own parent only, latest first" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = v25_store()?
         defer Store.close(move st)
         for id in ["p", "a", "b", "fork", "other"] {
@@ -100,10 +131,21 @@ test "side chats list under their own parent only, latest first" {
         assert st.list_side_chats("p")?.len() == 1u64
         assert st.list_side_chats("fork")?.is_empty()
     }
+        }
+    }
 }
 
 test "the queue appends, reorders, edits, promotes and drains in order" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = v25_store()?
         defer Store.close(move st)
         // Later items carry earlier times: position decides, not `created_at`.
@@ -148,10 +190,21 @@ test "the queue appends, reorders, edits, promotes and drains in order" {
         assert st.enqueue_message(follow_up("q6", "A", 80i64))?.position == 100i64
         assert st.delete_queued_message("A", "q6")? && !st.delete_queued_message("A", "q6")?
     }
+        }
+    }
 }
 
 test "a thread cannot reach another thread's queue" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = v25_store()?
         defer Store.close(move st)
         let a1 = st.enqueue_message(follow_up("a1", "A", 1i64))?
@@ -168,10 +221,21 @@ test "a thread cannot reach another thread's queue" {
         let want: Vec<QueuedMessageRow> = [a1, a2]
         assert st.list_queued_messages("A")? == want
     }
+        }
+    }
 }
 
 test "/btw topics and turns keep their order, stream updates and belong to one thread" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = v25_store()?
         defer Store.close(move st)
         st.upsert_btw_topic(BtwTopicRow { id: "k1", thread_id: "A", title: "First", created_at: 10i64, updated_at: 10i64 })?
@@ -206,5 +270,7 @@ test "/btw topics and turns keep their order, stream updates and belong to one t
         assert st.delete_btw_topic("A", "k1")? && !st.delete_btw_topic("A", "k1")?
         assert st.list_btw_turns("k1")?.is_empty() && st.list_btw_topics("A")?.len() == 1u64
         assert st.list_btw_turns("k3")?.len() == 1u64 && st.list_btw_topics("B")?.len() == 1u64
+    }
+        }
     }
 }

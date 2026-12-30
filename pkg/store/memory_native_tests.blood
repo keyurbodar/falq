@@ -132,7 +132,16 @@ test "an index trains on a snapshot while the cache goes on changing" {
 }
 
 test "total_upserts goes on counting when a full cache evicts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let vc = VectorCache.new(2u64)
         assert vc.total_upserts() == 0u64
         for i in 0u64..5u64 {
@@ -145,10 +154,21 @@ test "total_upserts goes on counting when a full cache evicts" {
         db.upsert_memory_vector(VectorRecord { id: "stored", content: "s", vector: [1.0f32] })?
         assert vc.warm_from_store(mut db)? == 1u64 && vc.total_upserts() == 7u64
     }
+        }
+    }
 }
 
 test "a warmed cache builds its IVF index only from ivf_min_entries on" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         for i in 0u64..36u64 {
@@ -161,6 +181,8 @@ test "a warmed cache builds its IVF index only from ivf_min_entries on" {
         vc.ivf_min_entries = 36u64
         vc.rebuild_ivf()?
         assert vc.ivf_cells() == 6u64
+    }
+        }
     }
 }
 

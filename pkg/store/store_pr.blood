@@ -40,22 +40,22 @@ pub struct PrFileViewed {
 }
 
 /// Converges the PR link, cache, and files-viewed tables. Safe to repeat.
-pub fn converge_pr_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec(
+pub fn converge_pr_schema() needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let _ = db_exec(
         "CREATE TABLE IF NOT EXISTS thread_pull_requests (thread_id TEXT NOT NULL, host TEXT NOT NULL, repository TEXT NOT NULL, number INTEGER NOT NULL, url TEXT NOT NULL, repository_web_url TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'agent', review_target INTEGER NOT NULL DEFAULT 0, linked_at_ms INTEGER NOT NULL DEFAULT 0, snapshot_json TEXT NOT NULL DEFAULT '', stack_json TEXT NOT NULL DEFAULT '', watch_json TEXT NOT NULL DEFAULT '', ended_watch_json TEXT NOT NULL DEFAULT '', PRIMARY KEY (thread_id, host, repository, number))",
     )?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_thread_prs_repo ON thread_pull_requests(host, repository, number)")?
-    let _ = db.exec(
+    let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_thread_prs_repo ON thread_pull_requests(host, repository, number)")?
+    let _ = db_exec(
         "CREATE TABLE IF NOT EXISTS pr_cache (host TEXT NOT NULL, repository TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL, etag TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (host, repository, number, kind))",
     )?
-    let _ = db.exec(
+    let _ = db_exec(
         "CREATE TABLE IF NOT EXISTS pr_files_viewed (host TEXT NOT NULL, repository TEXT NOT NULL, number INTEGER NOT NULL, path TEXT NOT NULL, revision TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'VIEWED', PRIMARY KEY (host, repository, number, path))",
     )?
 }
 
 priv const PR_LINK_COLUMNS: str = "thread_id, host, repository, number, url, repository_web_url, source, review_target, linked_at_ms, snapshot_json, stack_json, watch_json, ended_watch_json"
 
-priv fn decode_pr_link(vals: [bsqlite.OwnedVal]) -> ThreadPrLink {
+priv fn decode_pr_link(vals: [sql.Val]) -> ThreadPrLink {
     ThreadPrLink {
         thread_id: val_text(vals[0]),
         host: val_text(vals[1]),
@@ -75,15 +75,15 @@ priv fn decode_pr_link(vals: [bsqlite.OwnedVal]) -> ThreadPrLink {
 
 /// Links or updates a PR on `link.thread_id`. If `respect_dismissed` is true and the existing row is
 /// marked `"stack-dismissed"`, automatic agent/stack detection leaves the dismissal intact.
-pub fn Store.link_thread_pr(mut s: Store, link: ThreadPrLink, respect_dismissed: bool = false) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let check: Vec<bsqlite.OwnedVal> = [sql_text(link.thread_id), sql_text(link.host), sql_text(link.repository), .Int(link.number)]
-    let existing = s.db.query_params(
+pub fn Store.link_thread_pr(mut s: Store, link: ThreadPrLink, respect_dismissed: bool = false) -> bool needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let check: Vec<sql.Val> = [sql_text(link.thread_id), sql_text(link.host), sql_text(link.repository), .Int(link.number)]
+    let existing = db_query(
         "SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests WHERE thread_id = ? AND host = ? AND repository = ? AND number = ? LIMIT 1",
         check.view_of(),
     )?
     let merged = link.clone()
-    if !existing.rows.is_empty() {
-        let prev = decode_pr_link(existing.rows[0].vals.view_of())
+    if !existing.items.is_empty() {
+        let prev = decode_pr_link(existing.items[0].vals.view_of())
         if respect_dismissed && prev.source == "stack-dismissed" {
             return false
         }
@@ -93,7 +93,7 @@ pub fn Store.link_thread_pr(mut s: Store, link: ThreadPrLink, respect_dismissed:
         if merged.watch_json.is_empty() { merged.watch_json = prev.watch_json }
         if merged.ended_watch_json.is_empty() { merged.ended_watch_json = prev.ended_watch_json }
     }
-    let params: Vec<bsqlite.OwnedVal> = [
+    let params: Vec<sql.Val> = [
         sql_text(merged.thread_id),
         sql_text(merged.host),
         sql_text(merged.repository),
@@ -108,7 +108,7 @@ pub fn Store.link_thread_pr(mut s: Store, link: ThreadPrLink, respect_dismissed:
         sql_text(merged.watch_json),
         sql_text(merged.ended_watch_json),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT OR REPLACE INTO thread_pull_requests (${PR_LINK_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
@@ -116,15 +116,15 @@ pub fn Store.link_thread_pr(mut s: Store, link: ThreadPrLink, respect_dismissed:
 }
 
 /// Removes a PR link from a thread, or marks it `"stack-dismissed"` when `dismiss_stack` is true.
-pub fn Store.unlink_thread_pr(mut s: Store, thread_id: str, host: str, repository: str, number: i64, dismiss_stack: bool = false) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(host), sql_text(repository), .Int(number)]
+pub fn Store.unlink_thread_pr(mut s: Store, thread_id: str, host: str, repository: str, number: i64, dismiss_stack: bool = false) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(thread_id), sql_text(host), sql_text(repository), .Int(number)]
     if dismiss_stack {
-        let _ = s.db.exec_params(
+        let _ = db_exec(
             "UPDATE thread_pull_requests SET source = 'stack-dismissed', watch_json = '' WHERE thread_id = ? AND host = ? AND repository = ? AND number = ?",
             params.view_of(),
         )?
     } else {
-        let _ = s.db.exec_params(
+        let _ = db_exec(
             "DELETE FROM thread_pull_requests WHERE thread_id = ? AND host = ? AND repository = ? AND number = ?",
             params.view_of(),
         )?
@@ -132,71 +132,71 @@ pub fn Store.unlink_thread_pr(mut s: Store, thread_id: str, host: str, repositor
 }
 
 /// Updates cached snapshot/stack metadata for a linked PR across one or all threads.
-pub fn Store.update_thread_pr_snapshot(mut s: Store, thread_id: str, host: str, repository: str, number: i64, snapshot_json: str, stack_json: str = "") needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.update_thread_pr_snapshot(mut s: Store, thread_id: str, host: str, repository: str, number: i64, snapshot_json: str, stack_json: str = "") needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     if thread_id.is_empty() {
         if stack_json.is_empty() {
-            let params: Vec<bsqlite.OwnedVal> = [sql_text(snapshot_json), sql_text(host), sql_text(repository), .Int(number)]
-            let _ = s.db.exec_params("UPDATE thread_pull_requests SET snapshot_json = ? WHERE host = ? AND repository = ? AND number = ?", params.view_of())?
+            let params: Vec<sql.Val> = [sql_text(snapshot_json), sql_text(host), sql_text(repository), .Int(number)]
+            let _ = db_exec("UPDATE thread_pull_requests SET snapshot_json = ? WHERE host = ? AND repository = ? AND number = ?", params.view_of())?
         } else {
-            let params: Vec<bsqlite.OwnedVal> = [sql_text(snapshot_json), sql_text(stack_json), sql_text(host), sql_text(repository), .Int(number)]
-            let _ = s.db.exec_params("UPDATE thread_pull_requests SET snapshot_json = ?, stack_json = ? WHERE host = ? AND repository = ? AND number = ?", params.view_of())?
+            let params: Vec<sql.Val> = [sql_text(snapshot_json), sql_text(stack_json), sql_text(host), sql_text(repository), .Int(number)]
+            let _ = db_exec("UPDATE thread_pull_requests SET snapshot_json = ?, stack_json = ? WHERE host = ? AND repository = ? AND number = ?", params.view_of())?
         }
     } else if stack_json.is_empty() {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(snapshot_json), sql_text(thread_id), sql_text(host), sql_text(repository), .Int(number)]
-        let _ = s.db.exec_params("UPDATE thread_pull_requests SET snapshot_json = ? WHERE thread_id = ? AND host = ? AND repository = ? AND number = ?", params.view_of())?
+        let params: Vec<sql.Val> = [sql_text(snapshot_json), sql_text(thread_id), sql_text(host), sql_text(repository), .Int(number)]
+        let _ = db_exec("UPDATE thread_pull_requests SET snapshot_json = ? WHERE thread_id = ? AND host = ? AND repository = ? AND number = ?", params.view_of())?
     } else {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(snapshot_json), sql_text(stack_json), sql_text(thread_id), sql_text(host), sql_text(repository), .Int(number)]
-        let _ = s.db.exec_params("UPDATE thread_pull_requests SET snapshot_json = ?, stack_json = ? WHERE thread_id = ? AND host = ? AND repository = ? AND number = ?", params.view_of())?
+        let params: Vec<sql.Val> = [sql_text(snapshot_json), sql_text(stack_json), sql_text(thread_id), sql_text(host), sql_text(repository), .Int(number)]
+        let _ = db_exec("UPDATE thread_pull_requests SET snapshot_json = ?, stack_json = ? WHERE thread_id = ? AND host = ? AND repository = ? AND number = ?", params.view_of())?
     }
 }
 
 /// Updates the watch state JSON of a linked PR on `thread_id`.
-pub fn Store.set_thread_pr_watch(mut s: Store, thread_id: str, host: str, repository: str, number: i64, watch_json: str, ended_watch_json: str = "") needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(watch_json), sql_text(ended_watch_json), sql_text(thread_id), sql_text(host), sql_text(repository), .Int(number)]
-    let _ = s.db.exec_params(
+pub fn Store.set_thread_pr_watch(mut s: Store, thread_id: str, host: str, repository: str, number: i64, watch_json: str, ended_watch_json: str = "") needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(watch_json), sql_text(ended_watch_json), sql_text(thread_id), sql_text(host), sql_text(repository), .Int(number)]
+    let _ = db_exec(
         "UPDATE thread_pull_requests SET watch_json = ?, ended_watch_json = ? WHERE thread_id = ? AND host = ? AND repository = ? AND number = ?",
         params.view_of(),
     )?
 }
 
 /// Lists all PR links for a single thread, oldest first.
-pub fn Store.list_thread_prs(mut s: Store, thread_id: str) -> Vec<ThreadPrLink> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    let rs = s.db.query_params("SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests WHERE thread_id = ? ORDER BY linked_at_ms ASC, number ASC", params.view_of())?
-    [decode_pr_link(r.vals.view_of()) for r in rs.rows]
+pub fn Store.list_thread_prs(mut s: Store, thread_id: str) -> Vec<ThreadPrLink> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(thread_id)]
+    let rs = db_query("SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests WHERE thread_id = ? ORDER BY linked_at_ms ASC, number ASC", params.view_of())?
+    [decode_pr_link(r.vals.view_of()) for r in rs.items]
 }
 
 /// Lists all PR links across all threads (used by enriched `/api/v1/bootstrap`).
-pub fn Store.list_all_thread_prs(mut s: Store) -> Vec<ThreadPrLink> needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_list_all_thread_prs(mut s.db)?
+pub fn Store.list_all_thread_prs(mut s: Store) -> Vec<ThreadPrLink> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_list_all_thread_prs()?
 }
 
-priv fn db_list_all_thread_prs(mut db: bsqlite.Database) -> Vec<ThreadPrLink> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests ORDER BY linked_at_ms ASC, number ASC")?
-    [decode_pr_link(r.vals.view_of()) for r in rs.rows]
+priv fn db_list_all_thread_prs() -> Vec<ThreadPrLink> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let rs = db_query("SELECT ${PR_LINK_COLUMNS} FROM thread_pull_requests ORDER BY linked_at_ms ASC, number ASC")?
+    [decode_pr_link(r.vals.view_of()) for r in rs.items]
 }
 
 /// Lists every thread ID currently linked (and not dismissed) to a given PR.
-pub fn Store.list_pr_linked_threads(mut s: Store, host: str, repository: str, number: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(host), sql_text(repository), .Int(number)]
-    let rs = s.db.query_params(
+pub fn Store.list_pr_linked_threads(mut s: Store, host: str, repository: str, number: i64) -> Vec<str> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(host), sql_text(repository), .Int(number)]
+    let rs = db_query(
         "SELECT thread_id FROM thread_pull_requests WHERE host = ? AND repository = ? AND number = ? AND source != 'stack-dismissed' ORDER BY linked_at_ms ASC",
         params.view_of(),
     )?
-    [val_text(r.vals[0]) for r in rs.rows]
+    [val_text(r.vals[0]) for r in rs.items]
 }
 
 /// Deletes all PR links belonging to `thread_id`.
-pub fn Store.delete_thread_prs(mut s: Store, thread_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-    let _ = s.db.exec_params("DELETE FROM thread_pull_requests WHERE thread_id = ?", params.view_of())?
+pub fn Store.delete_thread_prs(mut s: Store, thread_id: str) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(thread_id)]
+    let _ = db_exec("DELETE FROM thread_pull_requests WHERE thread_id = ?", params.view_of())?
 }
 
 // ---- PR cache (stale-while-revalidate) ----
 
 priv const PR_CACHE_COLUMNS: str = "host, repository, number, kind, etag, payload_json, updated_at_ms"
 
-priv fn decode_pr_cache(vals: [bsqlite.OwnedVal]) -> PrCacheEntry {
+priv fn decode_pr_cache(vals: [sql.Val]) -> PrCacheEntry {
     PrCacheEntry {
         host: val_text(vals[0]),
         repository: val_text(vals[1]),
@@ -208,31 +208,31 @@ priv fn decode_pr_cache(vals: [bsqlite.OwnedVal]) -> PrCacheEntry {
     }
 }
 
-pub fn Store.get_pr_cache(mut s: Store, host: str, repository: str, number: i64, kind: str) -> Option<PrCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_get_pr_cache(mut s.db, host, repository, number, kind)?
+pub fn Store.get_pr_cache(mut s: Store, host: str, repository: str, number: i64, kind: str) -> Option<PrCacheEntry> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_get_pr_cache(host, repository, number, kind)?
 }
 
-priv fn db_get_pr_cache(mut db: bsqlite.Database, host: str, repository: str, number: i64, kind: str) -> Option<PrCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(host), sql_text(repository), .Int(number), sql_text(kind)]
-    let rs = db.query_params(
+priv fn db_get_pr_cache(host: str, repository: str, number: i64, kind: str) -> Option<PrCacheEntry> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(host), sql_text(repository), .Int(number), sql_text(kind)]
+    let rs = db_query(
         "SELECT ${PR_CACHE_COLUMNS} FROM pr_cache WHERE host = ? AND repository = ? AND number = ? AND kind = ? LIMIT 1",
         params.view_of(),
     )?
-    if rs.rows.is_empty() { .None } else { .Some(decode_pr_cache(rs.rows[0].vals.view_of())) }
+    if rs.items.is_empty() { .None } else { .Some(decode_pr_cache(rs.items[0].vals.view_of())) }
 }
 
 /// The cached pull request of every branch, whose `kind` is `branch:<ref>`.
-pub fn Store.list_branch_pr_cache(mut s: Store) -> Vec<PrCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_list_branch_pr_cache(mut s.db)?
+pub fn Store.list_branch_pr_cache(mut s: Store) -> Vec<PrCacheEntry> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_list_branch_pr_cache()?
 }
 
-priv fn db_list_branch_pr_cache(mut db: bsqlite.Database) -> Vec<PrCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = db.query("SELECT ${PR_CACHE_COLUMNS} FROM pr_cache WHERE number = 0 AND kind LIKE 'branch:%'")?
-    [decode_pr_cache(r.vals.view_of()) for r in rs.rows]
+priv fn db_list_branch_pr_cache() -> Vec<PrCacheEntry> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let rs = db_query("SELECT ${PR_CACHE_COLUMNS} FROM pr_cache WHERE number = 0 AND kind LIKE 'branch:%'")?
+    [decode_pr_cache(r.vals.view_of()) for r in rs.items]
 }
 
-pub fn Store.put_pr_cache(mut s: Store, entry: PrCacheEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+pub fn Store.put_pr_cache(mut s: Store, entry: PrCacheEntry) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         sql_text(entry.host),
         sql_text(entry.repository),
         .Int(entry.number),
@@ -241,39 +241,39 @@ pub fn Store.put_pr_cache(mut s: Store, entry: PrCacheEntry) needs { std.sys.Fs 
         sql_text(entry.payload_json),
         .Int(entry.updated_at_ms),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT INTO pr_cache (host, repository, number, kind, etag, payload_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, repository, number, kind) DO UPDATE SET etag = excluded.etag, payload_json = excluded.payload_json, updated_at_ms = excluded.updated_at_ms",
         params.view_of(),
     )?
 }
 
-pub fn Store.invalidate_pr_cache(mut s: Store, host: str, repository: str, number: i64 = 0i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.invalidate_pr_cache(mut s: Store, host: str, repository: str, number: i64 = 0i64) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     if number > 0i64 {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(host), sql_text(repository), .Int(number)]
-        let _ = s.db.exec_params("DELETE FROM pr_cache WHERE host = ? AND repository = ? AND number = ?", params.view_of())?
+        let params: Vec<sql.Val> = [sql_text(host), sql_text(repository), .Int(number)]
+        let _ = db_exec("DELETE FROM pr_cache WHERE host = ? AND repository = ? AND number = ?", params.view_of())?
     } else if !repository.is_empty() {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(host), sql_text(repository)]
-        let _ = s.db.exec_params("DELETE FROM pr_cache WHERE host = ? AND repository = ?", params.view_of())?
+        let params: Vec<sql.Val> = [sql_text(host), sql_text(repository)]
+        let _ = db_exec("DELETE FROM pr_cache WHERE host = ? AND repository = ?", params.view_of())?
     } else {
-        let _ = s.db.exec("DELETE FROM pr_cache")?
+        let _ = db_exec("DELETE FROM pr_cache")?
     }
 }
 
 // ---- PR files viewed ----
 
-pub fn Store.list_pr_files_viewed(mut s: Store, host: str, repository: str, number: i64) -> Vec<PrFileViewed> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(host), sql_text(repository), .Int(number)]
-    let rs = s.db.query_params(
+pub fn Store.list_pr_files_viewed(mut s: Store, host: str, repository: str, number: i64) -> Vec<PrFileViewed> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(host), sql_text(repository), .Int(number)]
+    let rs = db_query(
         "SELECT path, revision, state FROM pr_files_viewed WHERE host = ? AND repository = ? AND number = ? ORDER BY path ASC",
         params.view_of(),
     )?
-    [PrFileViewed { path: val_text(r.vals[0]), revision: val_text(r.vals[1]), state: val_text(r.vals[2]) } for r in rs.rows]
+    [PrFileViewed { path: val_text(r.vals[0]), revision: val_text(r.vals[1]), state: val_text(r.vals[2]) } for r in rs.items]
 }
 
-pub fn Store.set_pr_files_viewed(mut s: Store, host: str, repository: str, number: i64, files: [PrFileViewed]) needs { std.sys.Fs } fails { bsqlite.Error } {
-    s.db.transaction_immediate { mut db =>
+pub fn Store.set_pr_files_viewed(mut s: Store, host: str, repository: str, number: i64, files: [PrFileViewed]) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_tx { _ =>
         for f in files {
-            let params: Vec<bsqlite.OwnedVal> = [
+            let params: Vec<sql.Val> = [
                 sql_text(host),
                 sql_text(repository),
                 .Int(number),
@@ -281,7 +281,7 @@ pub fn Store.set_pr_files_viewed(mut s: Store, host: str, repository: str, numbe
                 sql_text(f.revision),
                 sql_text(f.state),
             ]
-            let _ = db.exec_params(
+            let _ = db_exec(
                 "INSERT INTO pr_files_viewed (host, repository, number, path, revision, state) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(host, repository, number, path) DO UPDATE SET revision = excluded.revision, state = excluded.state",
                 params.view_of(),
             )?

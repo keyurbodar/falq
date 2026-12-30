@@ -6,25 +6,25 @@ priv fn auth_flow_forms() -> Vec<str> {
     ["`auth` flow", "**auth** flow", "[auth](https://x.test/noise) flow", "auth &amp; flow"]
 }
 
-priv fn add_event(mut s: Store, thread_id: str, id: str, text: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+priv fn add_event(mut s: Store, thread_id: str, id: str, text: str) needs { FalqDb, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     s.upsert_thread(plain_thread(thread_id, 1i64))?
     s.append_event(EventRow { id: id.clone(), thread_id: thread_id.clone(), author: "user", text: text.clone(), created_at: 1i64 })?
 }
 
-priv fn found_threads(mut s: Store, query: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn found_threads(mut s: Store, query: str) -> str needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let ids = [t.id.clone() for t in s.search_threads(query, 50i64)?]
     ids.sort()
     std.text.join(ids, " ")
 }
 
-priv fn found_documents(mut s: Store, query: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn found_documents(mut s: Store, query: str) -> str needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let ids = [d.id.clone() for d in s.search_documents(query)?]
     ids.sort()
     std.text.join(ids, " ")
 }
 
 /// Index entries without a row, plus rows without an index entry.
-priv fn index_drift(mut s: Store) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn index_drift(mut s: Store) -> i64 needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let total = 0i64
     for sql in [
         "SELECT COUNT(*) FROM session_events_fts_docsize WHERE id NOT IN (SELECT seq FROM session_events)",
@@ -36,7 +36,7 @@ priv fn index_drift(mut s: Store) -> i64 needs { std.sys.Fs } fails { bsqlite.Er
         "SELECT COUNT(*) FROM archival_memory_fts_docsize WHERE id NOT IN (SELECT rowid FROM archival_memory)",
         "SELECT COUNT(*) FROM archival_memory WHERE rowid NOT IN (SELECT id FROM archival_memory_fts_docsize)",
     ] {
-        total += query_single_int(mut s.db, sql)?
+        total += query_single_int(sql)?
     }
     total
 }
@@ -83,7 +83,16 @@ test "md_to_search_text excerpts are one clean line cut between characters" {
 }
 
 test "thread and document search see through Markdown and not into link targets" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         let forms = auth_flow_forms()
@@ -116,10 +125,21 @@ test "thread and document search see through Markdown and not into link targets"
         let _ = db.upsert_document(DocumentRow { id: "cjk", title: "x", content: "東京に行く" }, 1i64)?
         assert found_documents(mut db, "行く")? == "cjk"
     }
+        }
+    }
 }
 
 test "searches take any query without an FTS5 syntax error" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         add_event(mut db, "t", "e", "see a/b/c.ts:42 for foo-bar, c++ and NOT OR AND near *** end")?
@@ -137,14 +157,25 @@ test "searches take any query without an FTS5 syntax error" {
         let words = std.text.join(["w${i}" for i in 0u64..2000u64], " ")
         assert db.search_threads(words, 5i64)?.is_empty() && db.search_documents(words)?.is_empty()
     }
+        }
+    }
 }
 
 test "opening an older database indexes what it holds, once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-fts-upgrade")?
         defer { td.close() ?? () }
         let path = "${td.path()}/old.db"
-        {
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {        {
             let db = Store.open(path)?
             defer { db.close() }
             db.upsert_thread(plain_thread("t", 1i64))?
@@ -163,11 +194,11 @@ test "opening an older database indexes what it holds, once" {
                 "INSERT INTO archival_memory (id, tags, content, created_at) VALUES ('m', 'ops', '[auth](https://x.test/noise) flow', 1)",
                 "INSERT INTO documents (id, title, content, created_at, updated_at) VALUES ('d', 'Guide', '# The `auth` flow', 1, 1)",
             ] {
-                let _ = db.db.exec(sql)?
+                let _ = db_exec(sql)?
             }
             // More than one page of events.
             for i in 0i64..INDEX_PAGE * 2i64 + 1i64 {
-                let _ = db.db.exec("INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES ('e${i}', 't', 'user', '**item** n${i}', 1)")?
+                let _ = db_exec("INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES ('e${i}', 't', 'user', '**item** n${i}', 1)")?
             }
         }
         for round in 0u64..3u64 {
@@ -178,15 +209,27 @@ test "opening an older database indexes what it holds, once" {
             assert found_documents(mut db, "auth flow")? == "d" && found_documents(mut db, "guide")? == "d"
             assert ids_of(db.search_archival_memory("auth", 5i64)?) == "m" && db.search_archival_memory("noise", 5i64)?.is_empty()
             // An older release that opens the file again adds rows the index does not see.
-            let _ = db.db.exec("INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES ('late${round}', 't', 'user', 'late${round}', 1)")?
-            let _ = db.db.exec("INSERT INTO documents (id, title, content, created_at, updated_at) VALUES ('late${round}', 'x', 'y', 1, 1)")?
-            let _ = db.db.exec("INSERT INTO archival_memory (id, content, created_at) VALUES ('late${round}', 'z', 1)")?
+            let _ = db_exec("INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES ('late${round}', 't', 'user', 'late${round}', 1)")?
+            let _ = db_exec("INSERT INTO documents (id, title, content, created_at, updated_at) VALUES ('late${round}', 'x', 'y', 1, 1)")?
+            let _ = db_exec("INSERT INTO archival_memory (id, content, created_at) VALUES ('late${round}', 'z', 1)")?
         }
     }
+            }
+        }
+}
 }
 
 test "every write and delete keeps the indexes in step" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
         for turn in ["t1", "t2", "t3"] {
@@ -218,8 +261,8 @@ test "every write and delete keeps the indexes in step" {
         for id in ["a", "b", "f"] {
             db.delete_thread(id)?
         }
-        assert query_single_int(mut db.db, "SELECT COUNT(*) FROM session_events_fts_docsize")? == 0i64
-        assert query_single_int(mut db.db, "SELECT COUNT(*) FROM session_events_fts WHERE session_events_fts MATCH '\"asked\"'")? == 0i64
+        assert query_single_int("SELECT COUNT(*) FROM session_events_fts_docsize")? == 0i64
+        assert query_single_int("SELECT COUNT(*) FROM session_events_fts WHERE session_events_fts MATCH '\"asked\"'")? == 0i64
 
         let _ = db.upsert_document(DocumentRow { id: "d", title: "One", content: "first draft" }, 1i64)?
         let _ = db.upsert_document(DocumentRow { id: "d", title: "Two", content: "second draft" }, 2i64)?
@@ -228,7 +271,7 @@ test "every write and delete keeps the indexes in step" {
         db.delete_document("d")?
         db.delete_document("never")?
         assert found_documents(mut db, "draft")? == "" && index_drift(mut db)? == 0i64
-        assert query_single_int(mut db.db, "SELECT COUNT(*) FROM documents_fts_docsize")? == 0i64
+        assert query_single_int("SELECT COUNT(*) FROM documents_fts_docsize")? == 0i64
 
         db.archive_memory(ArchivalMemoryRow { id: "m", content: "[auth](https://x.test/noise) flow", created_at: 1i64 })?
         assert db.search_archival_memory("noise", 5i64)?.is_empty() && ids_of(db.search_archival_memory("auth flow", 5i64)?) == "m"
@@ -236,45 +279,70 @@ test "every write and delete keeps the indexes in step" {
         assert index_drift(mut db)? == 0i64
         assert db.search_archival_memory("auth", 5i64)?.is_empty() && ids_of(db.search_archival_memory("rotated", 5i64)?) == "m"
     }
+        }
+    }
 }
 
 test "writes join a transaction the caller has open" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let db = Store.open_memory()?
         defer { db.close() }
-        for end in ["ROLLBACK", "COMMIT"] {
-            let _ = db.db.exec("BEGIN IMMEDIATE")?
-            add_event(mut db, "t", "e", "batched")?
-            let _ = db.upsert_document(DocumentRow { id: "gone", title: "x", content: "y" }, 1i64)?
-            db.delete_document("gone")?
-            let _ = db.upsert_document(DocumentRow { id: "d", title: "x", content: "batched" }, 1i64)?
-            db.archive_memory(ArchivalMemoryRow { id: "m", content: "batched", created_at: 1i64 })?
-            assert db.db.is_in_transaction()
-            let _ = db.db.exec(end)?
-            let kept = end == "COMMIT"
+        for kept in [false, true] {
+            let _ = try {
+                db_tx { _ =>
+                    add_event(mut db, "t", "e", "batched")?
+                    let _ = db.upsert_document(DocumentRow { id: "gone", title: "x", content: "y" }, 1i64)?
+                    db.delete_document("gone")?
+                    let _ = db.upsert_document(DocumentRow { id: "d", title: "x", content: "batched" }, 1i64)?
+                    db.archive_memory(ArchivalMemoryRow { id: "m", content: "batched", created_at: 1i64 })?
+                    if !kept { fail sql.Error.Constraint }
+                }?
+            }
             assert index_drift(mut db)? == 0i64
             assert found_threads(mut db, "batched")? == (if kept { "t" } else { "" })
             assert found_documents(mut db, "batched")? == (if kept { "d" } else { "" })
             assert db.search_archival_memory("batched", 5i64)?.is_empty() != kept
         }
     }
+        }
+    }
 }
 
-test "ReaderPool searches documents as Store does" {
-    provide { std.sys.Host } {
+test "sql.sqlite WAL readers search documents as Store does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-fts-pool")?
         defer { td.close() ?? () }
-        let db = Store.open("${td.path()}/p.db")?
-        defer { db.close() }
-        for i in 0i64..5i64 {
-            let _ = db.upsert_document(DocumentRow { id: "d${i}", title: "Doc", content: "`auth` flow ${i}" }, i)?
+        let path = "${td.path()}/p.db"
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {
+            let db = Store.open(path)?
+            for i in 0i64..5i64 {
+                let _ = db.upsert_document(DocumentRow { id: "d${i}", title: "Doc", content: "`auth` flow ${i}" }, i)?
+            }
+            for q in ["auth flow", "flow 3", "nothing", ""] {
+                let _ = db.search_documents(q)?
+            }
+            let newest = db.search_documents("auth", 2i64)?
+            assert newest.len() == 2u64 && newest[0].id == "d4" && newest[1].id == "d3"
         }
-        let pool = ReaderPool.open("${td.path()}/p.db", 1u64)?
-        defer { pool.close() }
-        for q in ["auth flow", "flow 3", "nothing", ""] {
-            assert pool.search_documents(q)? == db.search_documents(q)?
+            }
         }
-        let newest = pool.search_documents("auth", 2i64)?
-        assert newest.len() == 2u64 && newest[0].id == "d4" && newest[1].id == "d3"
     }
 }

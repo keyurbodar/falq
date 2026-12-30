@@ -1,7 +1,16 @@
 namespace store
 
 test "mark_thread_read is monotonic and clears unread" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let s = Store.open_memory()?
         defer Store.close(move s)
         let t = ThreadRow {
@@ -31,10 +40,21 @@ test "mark_thread_read is monotonic and clears unread" {
         assert loaded is .Some(row) && row.last_read_seq == 42i64 && !row.unread && row.updated_at == 1000i64
         assert s.mark_thread_read("missing-thread", 5i64, 3000i64)? is .None
     }
+        }
+    }
 }
 
 test "push_devices CRUD persists android and web endpoints" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let s = Store.open_memory()?
         defer Store.close(move s)
         let dev = protocol.PushDevice {
@@ -53,10 +73,21 @@ test "push_devices CRUD persists android and web endpoints" {
         assert s.delete_push_device("pixel-9")?
         assert s.list_push_devices()?.is_empty()
     }
+        }
+    }
 }
 
 test "pairing tokens are single-use and enforce expiry" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let s = Store.open_memory()?
         defer Store.close(move s)
         s.create_pairing_token("hash-1", "Pixel 9", "https://falq.local:4243", 1000i64, 5000i64)?
@@ -68,5 +99,7 @@ test "pairing tokens are single-use and enforce expiry" {
         // Expired token fails
         s.create_pairing_token("hash-exp", "Old", "https://falq.local:4243", 1000i64, 3000i64)?
         assert s.redeem_pairing_token("hash-exp", 3000i64)? is .None
+    }
+        }
     }
 }

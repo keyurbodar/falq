@@ -1,15 +1,15 @@
 namespace falq
 
 /// Makes `id` a child of `parent`, itself a root.
-priv fn save_child(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str, parent: str, relationship: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn save_child(db: store.Store, id: str, parent: str, relationship: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     save_thread(db, id, "/repo")?
-    std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db) { mut s =>
+    store.run_store< Result<(), sql.Error>>(db) { mut s =>
         try s.set_thread_lineage(store.ThreadLineage { thread_id: id.clone(), parent_thread_id: parent.clone(), root_thread_id: parent.clone(), relationship: relationship.clone() })
     }?
 }
 
-priv fn save_item(db: std.sync.Shared<std.sync.Mutex<store.Store>>, item: store.TurnItemRow) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    std.sync.Shared.with_mutex<store.Store, Result<i64, bsqlite.Error>>(db) { mut s => try s.append_turn_item(item) }?
+priv fn save_item(db: store.Store, item: store.TurnItemRow) -> i64 needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.run_store< Result<i64, sql.Error>>(db) { mut s => try s.append_turn_item(item) }?
 }
 
 priv fn event_names(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>) -> Vec<str> {
@@ -19,7 +19,16 @@ priv fn event_names(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>) -
 priv fn body_of(res: http.TestRes) -> str { std.text.from_utf8_slice(res.body.view_of()) ?? "" }
 
 test "lists hide subagents, families and usage reach across them, and a fork reports back to its parent" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -36,7 +45,7 @@ test "lists hide subagents, families and usage reach across them, and a fork rep
             save_thread(f.db, "t", "/repo")?
             save_child(f.db, "sub", "t", "subagent")?
             save_child(f.db, "fork", "t", "fork")?
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s =>
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
                 try s.upsert_subagent(store.SubagentRow { task_id: "sub", parent_thread_id: "t", root_thread_id: "t", status: "completed", summary: "did it" })
             }?
 
@@ -67,10 +76,21 @@ test "lists hide subagents, families and usage reach across them, and a fork rep
             assert srv.call(http.TestReq.get("/api/v1/threads/nope/family").bearer(EDGE_KEY)).status == 404u16
         }
     }
+        }
+    }
 }
 
 test "the timeline comes in pages with its open cards, and a blob it names cannot be deleted" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -105,10 +125,21 @@ test "the timeline comes in pages with its open cards, and a blob it names canno
             assert srv.call(http.TestReq.delete("/api/v1/blobs/${ids[1]}").bearer(EDGE_KEY)).json<OkReply>()?.ok
         }
     }
+        }
+    }
 }
 
 test "threads, projects and todos announce every change on app:events" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -140,10 +171,21 @@ test "threads, projects and todos announce every change on app:events" {
             assert std.json.decode<ThreadRemovedEvent>(events[4].data)?.thread_id == "t2"
         }
     }
+        }
+    }
 }
 
 test "git answers for untracked files, commits, ranges and worktrees, and a project's worktrees are browsable" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-orch-git")?
@@ -223,6 +265,8 @@ test "git answers for untracked files, commits, ranges and worktrees, and a proj
             assert srv.get("/api/v1/fs/browse?path=${root}").status == 401u16
         }
     }
+        }
+    }
 }
 
 test "Git LFS filters are let through, and nothing that only looks like them" {
@@ -252,7 +296,16 @@ test "Git LFS filters are let through, and nothing that only looks like them" {
 }
 
 test "the orchestrator MCP route takes the token of a turn and nothing else, and terminals can be cleared" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.from_cell(f.cell)
@@ -288,10 +341,21 @@ test "the orchestrator MCP route takes the token of a turn and nothing else, and
             assert !srv.call(http.TestReq.post("/api/v1/terminals/none/clear").bearer(EDGE_KEY)).json<OkReply>()?.ok
         }
     }
+        }
+    }
 }
 
 test "a configured origin may open a terminal's WebSocket from another host, and no other may" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let limiter = ClientLimiter.new(1000u64, 1000u64, "", ["https://app.example"])?
@@ -309,6 +373,8 @@ test "a configured origin may open a terminal's WebSocket from another host, and
             assert srv.call(upgrade_to("/ws/terminals/t1", "https://app.example").bearer(EDGE_KEY)).status == 101u16
             assert srv.call(upgrade_to("/ws/terminals/t1", "https://app.example")).status == 401u16
             assert srv.call(upgrade_to("/ws/terminals/t1", "https://evil.example").bearer(EDGE_KEY)).status == 403u16
+        }
+    }
         }
     }
 }

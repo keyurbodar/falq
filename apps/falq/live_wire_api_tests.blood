@@ -21,7 +21,7 @@ done
 "##
 
 priv const REGISTRY_JSON: str = r##"{"version":"1.0.0","agents":[
-  {"id":"amp","name":"Amp","version":"1.2.3","description":"A coding agent","distribution":{"npx":{"package":"amp-acp@1.2.3","args":["--acp"]}}},
+  {"id":"acme-acp","name":"Acme","version":"1.2.3","description":"A coding agent","distribution":{"npx":{"package":"acme-acp@1.2.3","args":["--acp"]}}},
   {"id":"other","name":"Other","version":"2.0.0","description":"Python","distribution":{"uvx":{"package":"other==2.0.0"}}},
   {"id":"loose","name":"Loose","version":"1.0.0","description":"","distribution":{"npx":{"package":"loose@latest"}}}
 ]}"##
@@ -32,13 +32,22 @@ priv fn add_harness(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str,
     }
 }
 
-priv fn stored_session(db: std.sync.Shared<std.sync.Mutex<store.Store>>, thread_id: str, harness: str) -> str needs { std.sys.Fs } {
-    let row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(db) { mut s => s.get_thread(thread_id) ?? .None }
+priv fn stored_session(db: store.Store, thread_id: str, harness: str) -> str needs { store.FalqDb, std.sys.Fs } {
+    let row = store.run_store< Option<store.ThreadRow>>(db) { mut s => s.get_thread(thread_id) ?? .None }
     if row is .Some(t) { provider_session_of(t, harness) } else { "no thread" }
 }
 
 test "a thread moves to a directory that is there, and its checkpoints are shown, undone and deleted over HTTP" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-move")?
@@ -77,10 +86,21 @@ test "a thread moves to a directory that is there, and its checkpoints are shown
             assert git_in(repo, ["for-each-ref", "refs/falq"])? == ""
         }
     }
+        }
+    }
 }
 
 test "routines are run by hand and deleted, and a schedule nobody can read is refused" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -99,7 +119,7 @@ test "routines are run by hand and deleted, and a schedule nobody can read is re
                 assert r.ok == ok && r.error.is_empty() == ok
             }
             // Also one that is switched off, and twice in the same minute.
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s => try s.upsert_routine(store.RoutineRow { id: "r", name: "R", prompt: "go", enabled: false }) }?
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s => try s.upsert_routine(store.RoutineRow { id: "r", name: "R", prompt: "go", enabled: false }) }?
             let first = srv.call(http.TestReq.post("/api/v1/routines/r/run").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<RoutineRunReply>()?
             let second = srv.call(http.TestReq.post("/api/v1/routines/r/run").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<RoutineRunReply>()?
             assert first.ok && second.ok && first.thread_id == "routine:r" && first.turn_id != second.turn_id
@@ -108,10 +128,21 @@ test "routines are run by hand and deleted, and a schedule nobody can read is re
             assert srv.call(http.TestReq.post("/api/v1/routines/r/run").json(OkReply { ok: true }).bearer(EDGE_KEY)).status == 404u16
         }
     }
+        }
+    }
 }
 
 test "compacting by hand replaces all but the last exchange and announces it, and an abort may hold the queue" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -130,7 +161,7 @@ test "compacting by hand replaces all but the last exchange and announces it, an
             let empty = srv.call(http.TestReq.post("${path}/compact").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<CompactReply>()?
             assert empty.ok && !empty.compacted && empty.through_seq == 0i64
             for i in 0i64..6i64 {
-                std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s =>
+                store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
                     try s.append_event(store.EventRow { id: "e${i}", thread_id: "t", author: if i % 2i64 == 0i64 { "user" } else { "assistant" }, text: "message ${i}", created_at: i })
                 }?
             }
@@ -138,8 +169,8 @@ test "compacting by hand replaces all but the last exchange and announces it, an
             let done = srv.call(http.TestReq.post("${path}/compact").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<CompactReply>()?
             assert done.compacted && done.summary == "mock-turn-reply" && done.through_seq > 0i64
             let told = app_events(f.hub, 0u64)
-            assert told.len() == before + 1u64 && told[before].event == "compaction_completed" && told[before].data.contains("\"thread_id\":\"t\"")
-            let left = std.sync.Shared.with_mutex<store.Store, Vec<str>>(f.db) { mut s => [e.text.clone() for e in (s.list_events_after_seq("t", done.through_seq, 50i64) ?? ([], 0i64)).0] }
+            assert told.len() == before + 2u64 && told[before].event == "compaction_started" && told[before + 1u64].event == "compaction_completed" && told[before + 1u64].data.contains("\"thread_id\":\"t\"")
+            let left = store.run_store< Vec<str>>(f.db) { mut s => [e.text.clone() for e in (s.list_events_after_seq("t", done.through_seq, 50i64) ?? ([], 0i64)).0] }
             assert left == ["message 4", "message 5"]
             // There is nothing left to do then.
             let again = srv.call(http.TestReq.post("${path}/compact").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<CompactReply>()?
@@ -156,10 +187,21 @@ test "compacting by hand replaces all but the last exchange and announces it, an
             assert !srv.call(http.TestReq.post("${path}/force-stop").json(OkReply { ok: true }).bearer(EDGE_KEY)).json<OkReply>()?.ok
         }
     }
+        }
+    }
 }
 
 test "the agent registry is searched, and an agent of it is added to the user's config once" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-registry")?
@@ -187,29 +229,40 @@ test "the agent registry is searched, and an agent of it is added to the user's 
             assert srv.get(path).status == 401u16
             let all = srv.call(http.TestReq.get(path).bearer(EDGE_KEY)).json<AcpRegistryReply>()?
             // One whose version floats is not offered.
-            assert [a.id.clone() for a in all.agents] == ["amp", "other"] && all.fetched_at_ms > 0i64
+            assert [a.id.clone() for a in all.agents] == ["acme-acp", "other"] && all.fetched_at_ms > 0i64
             let found = srv.call(http.TestReq.get("${path}?q=coding").bearer(EDGE_KEY)).json<AcpRegistryReply>()?
-            assert found.agents.len() == 1u64 && found.agents[0u64].id == "amp" && found.agents[0u64].distribution == "npx" && !found.agents[0u64].installed
+            assert found.agents.len() == 1u64 && found.agents[0u64].id == "acme-acp" && found.agents[0u64].distribution == "npx" && !found.agents[0u64].installed
             // Asked once, then answered from memory.
             assert http.ClientStubCtrl.request_count() == 1u64
 
-            for (body, status) in [(AcpInstallRequest { id: "loose" }, 404u16), (AcpInstallRequest { id: "amp", version: "9" }, 409u16)] {
+            for (body, status) in [(AcpInstallRequest { id: "loose" }, 404u16), (AcpInstallRequest { id: "acme-acp", version: "9" }, 409u16)] {
                 assert srv.call(http.TestReq.post("${path}/install").json(body).bearer(EDGE_KEY)).status == status
             }
-            let done = srv.call(http.TestReq.post("${path}/install").json(AcpInstallRequest { id: "amp", version: "1.2.3" }).bearer(EDGE_KEY)).json<AcpInstallReply>()?
-            assert done.ok && done.command == "npx" && done.args == ["-y", "amp-acp@1.2.3", "--acp"]
+            let done = srv.call(http.TestReq.post("${path}/install").json(AcpInstallRequest { id: "acme-acp", version: "1.2.3" }).bearer(EDGE_KEY)).json<AcpInstallReply>()?
+            assert done.ok && done.command == "npx" && done.args == ["-y", "acme-acp@1.2.3", "--acp"]
             let text = std.sys.Fs.read_text(config)?
-            assert text.starts_with("# mine\n[models]\ndefault = \"p/m\"\n\n[harnesses.\"amp\"]\n")
-            assert store.Config.parse_toml(text)?.resolve_harness("amp") is .Some(h) && h.driver == "acp" && h.command == "npx" && h.args == done.args
-            assert srv.call(http.TestReq.get("${path}?q=amp").bearer(EDGE_KEY)).json<AcpRegistryReply>()?.agents[0u64].installed
-            assert srv.call(http.TestReq.post("${path}/install").json(AcpInstallRequest { id: "amp" }).bearer(EDGE_KEY)).status == 409u16
+            assert text.starts_with("# mine\n[models]\ndefault = \"p/m\"\n\n[harnesses.\"acme-acp\"]\n")
+            assert store.Config.parse_toml(text)?.resolve_harness("acme-acp") is .Some(h) && h.driver == "acp" && h.command == "npx" && h.args == done.args
+            assert srv.call(http.TestReq.get("${path}?q=acme-acp").bearer(EDGE_KEY)).json<AcpRegistryReply>()?.agents[0u64].installed
+            assert srv.call(http.TestReq.post("${path}/install").json(AcpInstallRequest { id: "acme-acp" }).bearer(EDGE_KEY)).status == 409u16
             assert std.sys.Fs.read_text(config)? == text
+        }
+    }
         }
     }
 }
 
 test "a harness is probed once and remembered, and its stored conversations are listed, copied, taken up and deleted" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-sessions")?
@@ -264,10 +317,21 @@ test "a harness is probed once and remembered, and its stored conversations are 
         // None of the agents started for this is left.
         assert end_all_children(fx, 0u64) == 0u64
     }
+        }
+    }
 }
 
 test "a file is written only over the revision its editor saw, and a large one is cut" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-revision")?
@@ -304,6 +368,8 @@ test "a file is written only over the revision its editor saw, and a large one i
             assert big.ok && big.truncated && big.revision.is_empty() && big.size_bytes == 2_200_001u64 && big.content.len() == 2_097_151u64 && big.content.ends_with("é")
         }
     }
+        }
+    }
 }
 
 /// What the `worktree_setup` events of a topic say.
@@ -322,7 +388,16 @@ priv fn finish_setups(fx: FalqRuntime, terms: std.sync.Shared<std.sync.Mutex<age
 }
 
 test "a new worktree runs its project's setup script in a terminal, and one with work in it is not removed" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-setup")?
         defer { let _ = try td.close() }
         let root = std.path.resolve(td.path())?
@@ -332,7 +407,7 @@ test "a new worktree runs its project's setup script in a terminal, and one with
         defer { FalqRuntime.close(move fx) }
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer { std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() }) }
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
             try s.upsert_project(store.ProjectRow { id: "p", name: "P", cwd: repo.clone(), setup_script: "echo pre\"\"paring\npwd > where.txt\n", machine_id: "local", created_at: 1i64, updated_at: 1i64 })
         }?
         let state = "${root}/falq.db.state"
@@ -381,10 +456,21 @@ test "a new worktree runs its project's setup script in a terminal, and one with
             assert !add_worktree(fx, terms, odd).ok
         }
     }
+        }
+    }
 }
 
 test "documents, core memory and cleared terminals are announced to everybody, without what is in them" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -407,6 +493,8 @@ test "documents, core memory and cleared terminals are announced to everybody, w
             assert [e.event.clone() for e in told] == ["doc_updated", "memory_updated", "terminal_updated"]
             assert told[0u64].data == "{\"id\":\"d\",\"thread_id\":\"\",\"project_id\":\"p\",\"version\":1}"
             assert told[1u64].data == "{\"key\":\"tone\",\"thread_id\":\"\"}" && told[2u64].data.starts_with("{\"terminal_id\":\"x\",\"kind\":\"cleared\",\"cwd\":\"/tmp\",\"pid\":")
+        }
+    }
         }
     }
 }

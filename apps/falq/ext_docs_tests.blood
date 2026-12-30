@@ -28,7 +28,16 @@ test "every topic of ext_docs has a page, which names all there is to name" {
 }
 
 test "ext_docs is there for Falq's own loop and for every harness, asks nobody, and is served over HTTP" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let page = run_orchestrator_tool(fx, caller_job(), agent.ToolCall { id: "c", name: EXT_DOCS_TOOL, args_json: "{\"topic\":\"theme\"}" })?
@@ -39,6 +48,8 @@ test "ext_docs is there for Falq's own loop and for every harness, asks nobody, 
         assert script_catalog(ActivePlugins {}).any({ t => t.name == EXT_DOCS_TOOL }) && !is_mutating_orchestrator_tool(EXT_DOCS_TOOL)
         provide { agent.NoopTurnControl } {
             provide { EditApprovals(false, "/w") } { assert agent.TurnControl.request_confirm("c", EXT_DOCS_TOOL, "{}") }
+        }
+    }
         }
     }
 }

@@ -62,8 +62,8 @@ pub struct Word {
 /// Where each of the four tables starts in TITLE_TABLES, and its length in pairs.
 priv fn table(k: u64) -> (u64, u64) {
     let at: u64 = 4
-    for i in 0..k { at += TITLE_TABLES[i].to_u64() * 2 }
-    (at, TITLE_TABLES[k].to_u64())
+    for i in 0..k { at += title_table_u32(i).to_u64() * 2 }
+    (at, title_table_u32(k).to_u64())
 }
 
 /// The pair whose first word is `c` in table `k` (sorted pairs), as its second word.
@@ -73,8 +73,8 @@ priv fn lookup(k: u64, c: u32) -> Option<u32> {
     let hi = n
     while lo < hi {
         let mid = (lo + hi) / 2
-        let key = TITLE_TABLES[at + mid * 2]
-        if key == c { return .Some(TITLE_TABLES[at + mid * 2 + 1]) }
+        let key = title_table_u32(at + mid * 2)
+        if key == c { return .Some(title_table_u32(at + mid * 2 + 1)) }
         if key < c { lo = mid + 1 } else { hi = mid }
     }
     .None
@@ -87,7 +87,7 @@ priv fn within(k: u64, c: u32) -> bool {
     let hi = n
     while lo < hi {
         let mid = (lo + hi) / 2
-        if c < TITLE_TABLES[at + mid * 2] { hi = mid } else if c > TITLE_TABLES[at + mid * 2 + 1] { lo = mid + 1 } else { return true }
+        if c < title_table_u32(at + mid * 2) { hi = mid } else if c > title_table_u32(at + mid * 2 + 1) { lo = mid + 1 } else { return true }
     }
     false
 }
@@ -368,10 +368,9 @@ priv fn features(ws: Vec<Word>, max_length: u64) -> Vec<u64> {
 @derive(Copy)
 priv struct Reader { priv at: u64 = 0, priv tensor: u64 = 0 }
 
-/// The k-th weight of the two halves.
+/// The k-th weight of the packed model weights.
 priv fn weight(k: u64) -> i8 {
-    let half = TITLE_WEIGHTS_A.len()
-    if k < half { TITLE_WEIGHTS_A[k] } else { TITLE_WEIGHTS_B[k - half] }
+    title_weight_i8(k)
 }
 
 /// The next tensor of `n` weights, dequantized.

@@ -9,11 +9,11 @@ pub fn mcp_oauth_card_vault_key(server: str) -> str {
 /// Seals `token_json` into AES-256-GCM Vault under both `mcp_oauth:<server>` and `agent.mcp_oauth_vault_key(server)`
 /// so both the card routes and live MCP HTTP client stay in sync without exposing secrets to logs or models.
 priv fn seal_mcp_oauth_both(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     vault_key: [u8],
     server: str,
     token_json: str,
-) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let first = seal_secret(db_ref, vault_key, agent.mcp_oauth_vault_key(server), token_json)
     if !first.ok { return first }
     seal_secret(db_ref, vault_key, mcp_oauth_card_vault_key(server), token_json)
@@ -21,11 +21,11 @@ priv fn seal_mcp_oauth_both(
 
 /// Whether a non-expired OAuth token for `server` is sealed in the vault under either key spelling.
 priv fn has_mcp_oauth_token(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     vault_key: [u8],
     server: str,
     now_ms: i64,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { store.FalqDb, std.sys.Fs } {
     for k in [mcp_oauth_card_vault_key(server), agent.mcp_oauth_vault_key(server)] {
         let opened = open_secret(db_ref, vault_key, k)
         if !opened.found || opened.value.is_empty() { continue }
@@ -48,10 +48,10 @@ priv fn has_static_auth_header(headers: [(str, str)]) -> bool {
 
 /// Summarizes configured MCP servers and whether each HTTP server is signed in via OAuth.
 priv fn build_mcp_gateway_reply(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     vault_key: [u8],
     specs: [(str, agent.McpServerSpec)],
-) -> McpGatewayReply needs { std.sys.Fs, std.sys.Clock } {
+) -> McpGatewayReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
     let servers: Vec<McpGatewayServerInfo> = Vec.with_capacity(specs.len())
     for (name, spec) in specs {
@@ -95,7 +95,7 @@ priv fn complete_mcp_oauth_from_url(
     server: str,
     body: McpOAuthCompleteRequest,
     route: OAuthRoute,
-) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let raw_url = body.callback_url.trim()
     if raw_url.is_empty() {
         return OkReply { ok: false, error: "callback_url is required" }
@@ -170,7 +170,7 @@ priv fn maybe_emit_mcp_sign_in(
     fx: FalqRuntime,
     job: agent.TurnJob,
     failure: McpCallFailure,
-) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if !is_mcp_auth_error(failure.err_message) || job.thread_id.is_empty() {
         return
     }

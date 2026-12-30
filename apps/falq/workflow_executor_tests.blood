@@ -16,17 +16,16 @@ priv fn wf_test_make_script(path: str, body: str) -> () needs { std.sys.Fs, std.
 }
 
 priv fn wf_test_open_runtime(home: str) -> (
-    std.sync.Shared<std.sync.Mutex<store.Store>>,
+    store.Store,
     std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     FalqRuntime,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { bsqlite.Error, std.sys.IoError } {
-    let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { sql.Error, std.sys.IoError } {
+    let shared = store.Store.open_memory()?
     let hub_res = try agent.EventHubState.new("e-wf-exec")
     let hub_val = match move hub_res {
         .Ok(v) => move v
         .Err(e) => {
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
             fail e
         }
     }
@@ -36,7 +35,6 @@ priv fn wf_test_open_runtime(home: str) -> (
         .Ok(v) => move v
         .Err(e) => {
             std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
             fail e
         }
     }
@@ -59,7 +57,6 @@ priv fn wf_test_open_runtime(home: str) -> (
         .Err(e) => {
             std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
             std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
-            std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
             fail e
         }
     }
@@ -67,7 +64,16 @@ priv fn wf_test_open_runtime(home: str) -> (
 }
 
 test "workflow_executor: idempotent start returns exact same run_id and executes step once" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-idemp")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -76,8 +82,6 @@ test "workflow_executor: idempotent start returns exact same run_id and executes
         defer { FalqRuntime.close(move fx) }
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-
         let log_file = "${td.path()}/counter.log"
         let script = "${td.path()}/inc.sh"
         wf_test_make_script(script, "#!/bin/sh\necho tick >> \"${log_file}\"\n")?
@@ -113,10 +117,21 @@ test "workflow_executor: idempotent start returns exact same run_id and executes
         let content = std.sys.Fs.read_text(log_file)?
         assert content.trim() == "tick"
     }
+        }
+    }
 }
 
 test "workflow_executor: multi-step memoization replay across ask suspension" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-memo")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -125,8 +140,6 @@ test "workflow_executor: multi-step memoization replay across ask suspension" {
         defer { FalqRuntime.close(move fx) }
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-
         let log_file = "${td.path()}/steps.log"
         let s1 = "${td.path()}/s1.sh"
         let s3 = "${td.path()}/s3.sh"
@@ -154,7 +167,7 @@ test "workflow_executor: multi-step memoization replay across ask suspension" {
         assert std.sys.Fs.read_text(log_file)?.trim() == "step1"
 
         // Open deferred exists with a non-empty token.
-        let def_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WfDeferredRow>>(fx.db) { mut s =>
+        let def_opt = store.run_store< Option<store.WfDeferredRow>>(fx.db) { mut s =>
             (try s.wf_get_deferred(run_waiting.run_id, "approve")).ok() ?? .None
         }
         assert def_opt is .Some(_)
@@ -179,10 +192,21 @@ test "workflow_executor: multi-step memoization replay across ask suspension" {
         // Duplicate resolution is rejected cleanly.
         assert wf_resolve_signal_and_advance(fx, run_waiting.run_id, "approve", WfSignalResolution { exit_status: "ok", exit_json: "{}" }) is .Err(_)
     }
+        }
+    }
 }
 
 test "workflow_executor: durable sleep via wf_clocks and wf_fire_due_clock_and_advance" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-sleep")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -191,8 +215,6 @@ test "workflow_executor: durable sleep via wf_clocks and wf_fire_due_clock_and_a
         defer { FalqRuntime.close(move fx) }
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-
         let marker = "${td.path()}/after_sleep.txt"
         let after_cmd = "${td.path()}/after.sh"
         wf_test_make_script(after_cmd, "#!/bin/sh\necho awake > \"${marker}\"\n")?
@@ -216,7 +238,7 @@ test "workflow_executor: durable sleep via wf_clocks and wf_fire_due_clock_and_a
         assert !(std.sys.Fs.exists(marker) ?? false)
 
         // Claim the clock at future timestamp `resumes_at_ms + 1` and fire it.
-        let due = std.sync.Shared.with_mutex<store.Store, Vec<store.WfClockRow>>(fx.db) { mut s =>
+        let due = store.run_store< Vec<store.WfClockRow>>(fx.db) { mut s =>
             (try s.wf_claim_due_clocks(waiting.resumes_at_ms + 1i64, 10i64)).ok() ?? []
         }
         assert due.len() == 1u64
@@ -230,10 +252,21 @@ test "workflow_executor: durable sleep via wf_clocks and wf_fire_due_clock_and_a
         assert done.status == "completed"
         assert std.sys.Fs.read_text(marker)?.trim() == "awake"
     }
+        }
+    }
 }
 
 test "workflow_executor: failed step retries with durable backoff clock then unwinds LIFO compensations" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-saga")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -242,8 +275,6 @@ test "workflow_executor: failed step retries with durable backoff clock then unw
         defer { FalqRuntime.close(move fx) }
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-
         let comp_log = "${td.path()}/comp.log"
         let ok_cmd = "${td.path()}/ok.sh"
         let fail_cmd = "${td.path()}/fail.sh"
@@ -283,7 +314,7 @@ test "workflow_executor: failed step retries with durable backoff clock then unw
         assert !(std.sys.Fs.exists(comp_log) ?? false)
 
         // Fire retry clock -> Attempt 2 fails -> retries exhausted -> LIFO compensations unwind (undo-2 then undo-1) -> stopped.
-        let due = std.sync.Shared.with_mutex<store.Store, Vec<store.WfClockRow>>(fx.db) { mut s =>
+        let due = store.run_store< Vec<store.WfClockRow>>(fx.db) { mut s =>
             (try s.wf_claim_due_clocks(run1.resumes_at_ms + 1i64, 10i64)).ok() ?? []
         }
         assert due.len() == 1u64
@@ -297,10 +328,21 @@ test "workflow_executor: failed step retries with durable backoff clock then unw
         assert run2.status == "stopped"
         assert std.sys.Fs.read_text(comp_log)?.trim() == "undo-2\nundo-1"
     }
+        }
+    }
 }
 
 test "workflow_executor: interruptUnsafe skips compensations; linked child cancels while detached survives" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-cancel")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -309,8 +351,6 @@ test "workflow_executor: interruptUnsafe skips compensations; linked child cance
         defer { FalqRuntime.close(move fx) }
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-
         let comp_log = "${td.path()}/unsafe_comp.log"
         let ok_cmd = "${td.path()}/ok.sh"
         let comp_cmd = "${td.path()}/comp.sh"
@@ -355,19 +395,30 @@ test "workflow_executor: interruptUnsafe skips compensations; linked child cance
         // Compensations were skipped.
         assert !(std.sys.Fs.exists(comp_log) ?? false)
 
-        let linked_after = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+        let linked_after = store.run_store< Option<store.WfRunRow>>(fx.db) { mut s =>
             (try s.wf_get_run(linked_child.run_id)).ok() ?? .None
         }
-        let detached_after = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+        let detached_after = store.run_store< Option<store.WfRunRow>>(fx.db) { mut s =>
             (try s.wf_get_run(detached_child.run_id)).ok() ?? .None
         }
         assert linked_after is .Some(lc) && lc.status == "cancelled"
         assert detached_after is .Some(dc) && dc.status == "waiting"
     }
+        }
+    }
 }
 
 test "workflow_executor: queue concurrency pool blocks 2nd/3rd runs and wakes FIFO automatically on release" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-pool")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -376,8 +427,6 @@ test "workflow_executor: queue concurrency pool blocks 2nd/3rd runs and wakes FI
         defer { FalqRuntime.close(move fx) }
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-
         let spec1 = WfDefinitionSpec {
             name: "deploy_pool",
             version: 1i64,
@@ -415,7 +464,7 @@ test "workflow_executor: queue concurrency pool blocks 2nd/3rd runs and wakes FI
             .Err(_) => { assert false; return }
         }
         assert run3.status == "waiting"
-        let ahead3 = std.sync.Shared.with_mutex<store.Store, i64>(fx.db) { mut s =>
+        let ahead3 = store.run_store< i64>(fx.db) { mut s =>
             (try s.wf_pool_ahead_count("prod-deploy", run3.run_id, "lock")).ok() ?? -1i64
         }
         assert ahead3 == 1i64
@@ -427,14 +476,16 @@ test "workflow_executor: queue concurrency pool blocks 2nd/3rd runs and wakes FI
         }
         assert run1_done.status == "completed"
 
-        let run2_after = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+        let run2_after = store.run_store< Option<store.WfRunRow>>(fx.db) { mut s =>
             (try s.wf_get_run(run2.run_id)).ok() ?? .None
         }
-        let run3_after = std.sync.Shared.with_mutex<store.Store, Option<store.WfRunRow>>(fx.db) { mut s =>
+        let run3_after = store.run_store< Option<store.WfRunRow>>(fx.db) { mut s =>
             (try s.wf_get_run(run3.run_id)).ok() ?? .None
         }
         assert run2_after is .Some(r2) && r2.status == "completed"
         assert run3_after is .Some(r3) && r3.status == "completed"
+    }
+        }
     }
 }
 
@@ -469,7 +520,16 @@ test "workflow_executor: TOML parser valid spec and line-numbered error diagnost
 }
 
 test "workflow_executor: token resolution, suspend_on_failure resume, JSON parser, and JS validator" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-extra")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -478,8 +538,6 @@ test "workflow_executor: token resolution, suspend_on_failure resume, JSON parse
         defer { FalqRuntime.close(move fx) }
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-
         // 1. JSON definition parser valid + invalid.
         let json_ok = parse_workflow_def_json("{\"name\":\"tok_wf\",\"version\":1,\"steps\":[{\"name\":\"wait_tok\",\"kind\":\"wait\",\"signal_name\":\"sig\"}]}", "tok.json")
         assert json_ok is .Ok(_)
@@ -495,7 +553,7 @@ test "workflow_executor: token resolution, suspend_on_failure resume, JSON parse
             .Err(_) => { assert false; return }
         }
         assert run_tok.status == "waiting"
-        let def_opt = std.sync.Shared.with_mutex<store.Store, Option<store.WfDeferredRow>>(fx.db) { mut s =>
+        let def_opt = store.run_store< Option<store.WfDeferredRow>>(fx.db) { mut s =>
             (try s.wf_get_deferred(run_tok.run_id, "sig")).ok() ?? .None
         }
         let def = match def_opt {
@@ -540,5 +598,7 @@ test "workflow_executor: token resolution, suspend_on_failure resume, JSON parse
         std.sys.write_text(broken_js, "workflow('broken', () => {\n  const x = ;\n});\n")?
         let (bad_tags, bad_probs) = validate_js_workflow_file(fx, broken_js)
         assert bad_tags.is_empty() && !bad_probs.is_empty()
+    }
+        }
     }
 }

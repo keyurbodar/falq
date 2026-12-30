@@ -86,7 +86,7 @@ priv fn thread_updated_json(row: store.ThreadRow, lineage: Option<store.ThreadLi
 
 /// Tells every client what the thread is now, with the threads it belongs to and its pull requests. Call it with the store
 /// still locked, so that events come in the order of the writes.
-priv fn publish_whole_thread(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, mut s: store.Store, row: store.ThreadRow) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn publish_whole_thread(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, mut s: store.Store, row: store.ThreadRow) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let lineage: Option<store.ThreadLineage> = s.get_thread_lineage(row.id) ?? .None
     let prs = (try s.list_thread_prs(row.id)).ok()
     agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "thread_updated", thread_updated_json(row, lineage, prs))
@@ -155,10 +155,10 @@ priv fn is_shell_tool(name: str) -> bool {
 }
 
 /// What the commands of a turn printed that may name a pull request.
-priv fn turn_shell_outputs(mut s: store.Store, turn_id: str) -> Vec<str> needs { std.sys.Fs } {
-    let find: Vec<bsqlite.OwnedVal> = [db_text(turn_id)]
-    let found = s.db.query_params("SELECT name, content FROM turn_items WHERE turn_id = ? AND kind = 'tool_result' AND content LIKE '%/pull/%' ORDER BY seq", find.view_of()) ?? return []
-    [cell_text(r.vals[1]) for r in found.rows if is_shell_tool(cell_text(r.vals[0]))]
+priv fn turn_shell_outputs(mut s: store.Store, turn_id: str) -> Vec<str> needs { store.FalqDb, std.sys.Fs } {
+    let find: Vec<sql.Val> = [db_text(turn_id)]
+    let found = store.db_query("SELECT name, content FROM turn_items WHERE turn_id = ? AND kind = 'tool_result' AND content LIKE '%/pull/%' ORDER BY seq", find.view_of()) ?? return []
+    [cell_text(r.vals[1]) for r in found.items if is_shell_tool(cell_text(r.vals[0]))]
 }
 
 priv fn is_linked(links: Vec<store.ThreadPrLink>, p: PrRef) -> bool {
@@ -170,9 +170,9 @@ priv fn is_linked(links: Vec<store.ThreadPrLink>, p: PrRef) -> bool {
 
 /// Links the pull requests that the answer of a turn or its commands name to the thread, except those a person took off
 /// it, and tells every client.
-priv fn link_turn_prs(fx: FalqRuntime, job: agent.TurnJob, answer: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn link_turn_prs(fx: FalqRuntime, job: agent.TurnJob, answer: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let now_ms = wall_ms()
-    let fresh = std.sync.Shared.with_mutex<store.Store, Vec<PrRef>>(fx.db) { mut s =>
+    let fresh = store.run_store< Vec<PrRef>>(fx.db) { mut s =>
         let named = find_pr_refs(answer)
         for text in turn_shell_outputs(mut s, job.turn_id) {
             for p in find_pr_refs(text) { if !named.contains(p) { named.push(p.clone()) } }
@@ -208,8 +208,8 @@ priv fn link_turn_prs(fx: FalqRuntime, job: agent.TurnJob, answer: str) needs { 
 }
 
 /// Tells every client to look at a pull request again.
-priv fn publish_pr_refreshed(fx: FalqRuntime, p: PrRef, kind: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let threads = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s => s.list_pr_linked_threads(p.host, p.repository, p.number) ?? [] }
+priv fn publish_pr_refreshed(fx: FalqRuntime, p: PrRef, kind: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let threads = store.run_store< Vec<str>>(fx.db) { mut s => s.list_pr_linked_threads(p.host, p.repository, p.number) ?? [] }
     let frame = std.json.encode(PullRequestRefreshedWire { host: p.host.clone(), repository: p.repository.clone(), number: p.number, kind: kind.clone(), thread_ids: threads })
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "pull_request_refreshed", frame)
 }

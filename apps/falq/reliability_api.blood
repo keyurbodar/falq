@@ -228,8 +228,8 @@ priv fn is_resumable_harness(harness: str) -> bool {
     }
 }
 
-priv fn rel_load_hibernation_policy(fx: FalqRuntime) -> HibernationPolicy needs { std.sys.Fs } {
-    let raw: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+priv fn rel_load_hibernation_policy(fx: FalqRuntime) -> HibernationPolicy needs { store.FalqDb, std.sys.Fs } {
+    let raw: Option<str> = store.run_store< Option<str>>(fx.db) { mut s =>
         (try s.get_meta(HIBERNATION_POLICY_META_KEY)).ok() ?? .None
     }
     let text = raw ?? ""
@@ -245,9 +245,9 @@ priv fn rel_load_hibernation_policy(fx: FalqRuntime) -> HibernationPolicy needs 
     }
 }
 
-priv fn rel_save_hibernation_policy(fx: FalqRuntime, pol: HibernationPolicy) -> Result<(), str> needs { std.sys.Fs } {
+priv fn rel_save_hibernation_policy(fx: FalqRuntime, pol: HibernationPolicy) -> Result<(), str> needs { store.FalqDb, std.sys.Fs } {
     let encoded = std.json.encode(pol)
-    std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
+    store.run_store< Result<(), str>>(fx.db) { mut s =>
         match try s.set_meta(HIBERNATION_POLICY_META_KEY, encoded) {
             .Ok(()) => .Ok(())
             .Err(e) => .Err(std.text.show(e))
@@ -339,13 +339,12 @@ priv fn make_match_snippet(text: str, query_lower: str) -> str {
 
 // ---- Handlers: Hibernation Policy & 7-Gate Sweep ----
 
-priv fn rel_list_hibernated_threads(fx: FalqRuntime) -> Vec<str> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+priv fn rel_list_hibernated_threads(fx: FalqRuntime) -> Vec<str> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Vec<str>>(fx.db) { mut _s =>
         let out: Vec<str> = []
-        if (try s.db.query("SELECT key FROM falq_meta WHERE key LIKE 'thread_hibernated:%' ORDER BY key ASC LIMIT 200")) is .Ok(rs) {
-            for r in rs.rows {
-                if r.vals[0] is .Text(bs) {
-                    let k = std.text.from_utf8_slice(bs.view_of()) ?? ""
+        if (try store.db_query("SELECT key FROM falq_meta WHERE key LIKE 'thread_hibernated:%' ORDER BY key ASC LIMIT 200")) is .Ok(rs) {
+            for r in rs.items {
+                if r.vals[0] is .Text(k) {
                     if k.starts_with("thread_hibernated:") {
                         out.push(k["thread_hibernated:".len()..k.len()].clone())
                     }
@@ -356,7 +355,7 @@ priv fn rel_list_hibernated_threads(fx: FalqRuntime) -> Vec<str> needs { std.sys
     }
 }
 
-priv fn handle_hibernation_policy_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+priv fn handle_hibernation_policy_get(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let pol = rel_load_hibernation_policy(fx)
     http.Response.json(200u16, HibernationPolicyReply {
         ok: true,
@@ -366,7 +365,7 @@ priv fn handle_hibernation_policy_get(fx: FalqRuntime) -> http.Response needs { 
     })
 }
 
-priv fn handle_hibernation_policy_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+priv fn handle_hibernation_policy_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let body = match rel_parse_body_json(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -411,7 +410,7 @@ pub fn run_hibernation_sweep_exec(
     extra_unsettled: Vec<str> = [],
     extra_keystrokes: Vec<str> = [],
     extra_live_hosts: Vec<str> = [],
-) -> HibernationSweepReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> HibernationSweepReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let pol = rel_load_hibernation_policy(fx)
 
     // Gather foreground threads from live Web & Mobile device presence (60s window).
@@ -433,32 +432,29 @@ pub fn run_hibernation_sweep_exec(
     let kept: Vec<HibernationKeptItem> = []
 
     // Single-lock bulk load (0 per-thread N+1 queries!).
-    let (threads, active_child_threads, unsettled_threads, online_machines) = std.sync.Shared.with_mutex<store.Store, (Vec<store.ThreadRow>, Set<str>, Set<str>, Set<str>)>(fx.db) { mut s =>
+    let (threads, active_child_threads, unsettled_threads, online_machines) = store.run_store< (Vec<store.ThreadRow>, Set<str>, Set<str>, Set<str>)>(fx.db) { mut s =>
         let ts = s.list_threads(500i64) ?? []
         let active_subs: Set<str> = Set.new()
         let unsettled: Set<str> = Set.new()
         let online: Set<str> = Set.new()
-        if (try s.db.query("SELECT DISTINCT parent_thread_id FROM subagents WHERE LOWER(status) NOT IN ('completed', 'failed', 'cancelled', 'interrupted')")) is .Ok(rs) {
-            for r in rs.rows {
-                if r.vals[0] is .Text(bs) {
-                    let tid = std.text.from_utf8_slice(bs.view_of()) ?? ""
-                    if !tid.is_empty() { let _ = active_subs.insert(tid) }
+        if (try store.db_query("SELECT DISTINCT parent_thread_id FROM subagents WHERE LOWER(status) NOT IN ('completed', 'failed', 'cancelled', 'interrupted')")) is .Ok(rs) {
+            for r in rs.items {
+                if r.vals[0] is .Text(tid) {
+                    if !tid.is_empty() { let _ = active_subs.insert(tid.clone()) }
                 }
             }
         }
-        if (try s.db.query("SELECT DISTINCT parent_thread_id FROM subagents WHERE LOWER(delivery_state) IN ('pending', 'dispatched')")) is .Ok(rs) {
-            for r in rs.rows {
-                if r.vals[0] is .Text(bs) {
-                    let tid = std.text.from_utf8_slice(bs.view_of()) ?? ""
-                    if !tid.is_empty() { let _ = unsettled.insert(tid) }
+        if (try store.db_query("SELECT DISTINCT parent_thread_id FROM subagents WHERE LOWER(delivery_state) IN ('pending', 'dispatched')")) is .Ok(rs) {
+            for r in rs.items {
+                if r.vals[0] is .Text(tid) {
+                    if !tid.is_empty() { let _ = unsettled.insert(tid.clone()) }
                 }
             }
         }
-        if (try s.db.query("SELECT DISTINCT thread_id FROM durable_turns WHERE phase IN ('queued', 'running', 'waiting_confirm')")) is .Ok(rs) {
-            for r in rs.rows {
-                if r.vals[0] is .Text(bs) {
-                    let tid = std.text.from_utf8_slice(bs.view_of()) ?? ""
-                    if !tid.is_empty() { let _ = unsettled.insert(tid) }
+        if (try store.db_query("SELECT DISTINCT thread_id FROM durable_turns WHERE phase IN ('queued', 'running', 'waiting_confirm')")) is .Ok(rs) {
+            for r in rs.items {
+                if r.vals[0] is .Text(tid) {
+                    if !tid.is_empty() { let _ = unsettled.insert(tid.clone()) }
                 }
             }
         }
@@ -539,7 +535,7 @@ pub fn run_hibernation_sweep_exec(
 
         // Actually close warm native agent session for this hibernated thread and broadcast live event.
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .Some(t.id.clone())) }
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let _ = store.run_store< bool>(fx.db) { mut s =>
             (try s.set_meta("thread_hibernated:${t.id}", "${now_ms}")).is_ok()
         }
         agent.publish_live(
@@ -565,7 +561,7 @@ pub fn maybe_hibernation_sweep(
     fx: FalqRuntime,
     last_sweep: std.sync.Atomic<u64>,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let prev = last_sweep.load(std.sync.Ordering.Relaxed)
     if prev > 0u64 && now_ms > prev && (now_ms - prev) < HIBERNATION_SWEEP_INTERVAL_MS {
         return
@@ -578,7 +574,7 @@ pub fn maybe_hibernation_sweep(
     let _ = run_hibernation_sweep_exec(fx, now_ms.to_i64())
 }
 
-priv fn handle_hibernation_sweep(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv fn handle_hibernation_sweep(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let body = match rel_parse_body_json(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -632,8 +628,8 @@ priv fn hang_incident_to_row(inc: HangIncident) -> store.HangEventRow {
     }
 }
 
-priv fn rel_load_hangs_meta(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sys.Fs } {
-    let raw: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+priv fn rel_load_hangs_meta(fx: FalqRuntime) -> Vec<HangIncident> needs { store.FalqDb, std.sys.Fs } {
+    let raw: Option<str> = store.run_store< Option<str>>(fx.db) { mut s =>
         (try s.get_meta(HANG_INCIDENTS_META_KEY)).ok() ?? .None
     }
     let text = raw ?? ""
@@ -645,9 +641,9 @@ priv fn rel_load_hangs_meta(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sy
     }
 }
 
-priv fn rel_save_hangs_meta(fx: FalqRuntime, incidents: Vec<HangIncident>) -> Result<(), str> needs { std.sys.Fs } {
+priv fn rel_save_hangs_meta(fx: FalqRuntime, incidents: Vec<HangIncident>) -> Result<(), str> needs { store.FalqDb, std.sys.Fs } {
     let encoded = std.json.encode(incidents)
-    std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
+    store.run_store< Result<(), str>>(fx.db) { mut s =>
         match try s.set_meta(HANG_INCIDENTS_META_KEY, encoded) {
             .Ok(()) => .Ok(())
             .Err(e) => .Err(std.text.show(e))
@@ -655,7 +651,7 @@ priv fn rel_save_hangs_meta(fx: FalqRuntime, incidents: Vec<HangIncident>) -> Re
     }
 }
 
-priv fn rel_load_hangs(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sys.Fs, std.sys.Clock } {
+priv fn rel_load_hangs(fx: FalqRuntime) -> Vec<HangIncident> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let data_dir = rel_data_dir(fx)
     if !data_dir.is_empty() {
         if telemetry_list_hangs_live(fx, data_dir, HANG_RING_BUFFER_MAX.to_i64()) is .Ok(rows) {
@@ -665,7 +661,7 @@ priv fn rel_load_hangs(fx: FalqRuntime) -> Vec<HangIncident> needs { std.sys.Fs,
     rel_load_hangs_meta(fx)
 }
 
-priv fn rel_record_hang(fx: FalqRuntime, inc: HangIncident) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+priv fn rel_record_hang(fx: FalqRuntime, inc: HangIncident) -> Result<u64, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let data_dir = rel_data_dir(fx)
     if !data_dir.is_empty() {
         return telemetry_record_hang_live(fx, data_dir, hang_incident_to_row(inc), HANG_RING_BUFFER_MAX.to_i64())
@@ -684,7 +680,7 @@ priv fn rel_record_hang(fx: FalqRuntime, inc: HangIncident) -> Result<u64, str> 
     .Ok(bounded.len())
 }
 
-priv fn handle_diagnostics_hangs_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_diagnostics_hangs_get(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let incidents = rel_load_hangs(fx)
     http.Response.json(200u16, HangDiagnosticsListReply {
         ok: true,
@@ -694,7 +690,7 @@ priv fn handle_diagnostics_hangs_get(fx: FalqRuntime) -> http.Response needs { s
     })
 }
 
-priv fn handle_diagnostics_hangs_record(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_diagnostics_hangs_record(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let body = match rel_parse_body_json(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -751,7 +747,7 @@ priv fn handle_diagnostics_hangs_record(fx: FalqRuntime, req: http.Request) -> h
 
 // ---- Handler: Cross-Host Indexed Session Search ----
 
-priv fn handle_search_sessions(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+priv fn handle_search_sessions(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let raw_query = std.text.from_utf8_slice(req.query()) ?? ""
     let params = rel_parse_query_params(raw_query)
     let q = (params.lookup_str("q") ?? "").trim()
@@ -769,36 +765,23 @@ priv fn handle_search_sessions(fx: FalqRuntime, req: http.Request) -> http.Respo
 
     let fuzzy_matcher = fuzzy.Matcher.new(.Smart)
 
-    // Fast path: FTS5 `search_threads_rich` on `fx.readers` (zero write-mutex hold, zero 700-query N+1!).
+    // Fast path: FTS5 `search_threads_rich` on `sql.sqlite.Open`'s WAL readers (zero write-mutex hold).
     let fts_snippets: Map<str, str> = Map.new()
     if !q.is_empty() {
-        let fts_hits: Vec<store.ThreadSearchHit> = if fx.readers is .Some(rp) {
-            (try rp.search_threads_rich(q, 100i64)).ok() ?? []
-        } else {
-            std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadSearchHit>>(fx.db) { mut s =>
-                (try s.search_threads_rich(q, 100i64)).ok() ?? []
-            }
+        let fts_hits: Vec<store.ThreadSearchHit> = store.run_store< Vec<store.ThreadSearchHit>>(fx.db) { mut s =>
+            (try s.search_threads_rich(q, 100i64)).ok() ?? []
         }
         for hit in fts_hits {
             fts_snippets.insert(hit.thread.id.clone(), hit.snippet.clone())
         }
     }
 
-    // Load thread metadata + lineage once via snapshot_db (no write lock contention) or fx.db fallback.
-    let all_rows: Vec<(store.ThreadRow, Option<store.ThreadLineage>)> = if fx.snapshot_db is .Some(sdb) {
-        std.sync.Shared.with_mutex<store.Store, Vec<(store.ThreadRow, Option<store.ThreadLineage>)>>(sdb) { mut s =>
-            let rows = s.list_threads_with_lineage(false, 500i64) ?? []
-            let child_rows = s.list_threads_with_lineage(true, 200i64) ?? []
-            for cr in child_rows { rows.push(cr.clone()) }
-            rows
-        }
-    } else {
-        std.sync.Shared.with_mutex<store.Store, Vec<(store.ThreadRow, Option<store.ThreadLineage>)>>(fx.db) { mut s =>
-            let rows = s.list_threads_with_lineage(false, 500i64) ?? []
-            let child_rows = s.list_threads_with_lineage(true, 200i64) ?? []
-            for cr in child_rows { rows.push(cr.clone()) }
-            rows
-        }
+    // Load thread metadata + lineage once over FalqDb concurrent WAL readers.
+    let all_rows: Vec<(store.ThreadRow, Option<store.ThreadLineage>)> = store.run_store< Vec<(store.ThreadRow, Option<store.ThreadLineage>)>>(fx.db) { mut s =>
+        let rows = s.list_threads_with_lineage(false, 500i64) ?? []
+        let child_rows = s.list_threads_with_lineage(true, 200i64) ?? []
+        for cr in child_rows { rows.push(cr.clone()) }
+        rows
     }
 
     let matches: Vec<SessionSearchMatch> = []
@@ -904,7 +887,7 @@ priv fn handle_search_sessions(fx: FalqRuntime, req: http.Request) -> http.Respo
 
 // ---- Handlers: Strict 3-State Execution Host Boundary ----
 
-priv fn handle_hosts_boundary_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+priv fn handle_hosts_boundary_get(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let hosts: Vec<HostBoundaryEntry> = [
         HostBoundaryEntry {
             machine_id: "local",
@@ -915,7 +898,7 @@ priv fn handle_hosts_boundary_get(fx: FalqRuntime) -> http.Response needs { std.
         },
     ]
     let seen: Vec<str> = ["local"]
-    let (threads, machines) = std.sync.Shared.with_mutex<store.Store, (Vec<store.ThreadRow>, Vec<store.MachineRow>)>(fx.db) { mut s =>
+    let (threads, machines) = store.run_store< (Vec<store.ThreadRow>, Vec<store.MachineRow>)>(fx.db) { mut s =>
         (s.list_threads(500i64) ?? [], s.list_machines() ?? [])
     }
     let machine_contact: Map<str, agent.HostContactState> = Map.new()
@@ -1059,7 +1042,7 @@ pub fn dispatch_reliability_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_HIBERNATION_POLICY_GET => .Some(handle_hibernation_policy_get(fx))
         ROUTE_HIBERNATION_POLICY_POST => .Some(handle_hibernation_policy_post(fx, req))

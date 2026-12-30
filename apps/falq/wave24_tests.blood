@@ -97,7 +97,16 @@ priv fn stats_of(srv: http.TestServer, body: GitDirRequest) -> Vec<str> needs { 
 }
 
 test "a diff of uncommitted changes names its files, and both sides of each can be read" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave24")?
@@ -173,10 +182,21 @@ test "a diff of uncommitted changes names its files, and both sides of each can 
             assert srv.call(http.TestReq.post("/api/v1/git/diff-file-contents").body_json("{}")).status == 401u16
         }
     }
+        }
+    }
 }
 
 test "a file comes with its tokens when asked, and in windows with the lines that hold a text" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave24")?
@@ -248,13 +268,24 @@ test "a file comes with its tokens when asked, and in windows with the lines tha
             assert srv.call(http.TestReq.get("/api/v1/projects/nope/workspace/file-lines?path=a.txt").bearer(EDGE_KEY)).status == 404u16
         }
     }
+        }
+    }
 }
 
 test "a search in a thread tells the item, the turn, and every place in it" {
     assert query_places("Foo foo FOObar", "foo") == [0u64, 4u64, 8u64] && query_places("aaaa", "aa") == [0u64, 2u64]
     assert query_places("the red and the blue", "blue red") == [4u64, 16u64] && query_places("x", " ").is_empty()
     assert query_places("ÄÖ äö", "äö") == [0u64, 5u64]
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -270,7 +301,7 @@ test "a search in a thread tells the item, the turn, and every place in it" {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo")?
             save_thread(f.db, "other", "/repo")?
-            let kept = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s => try {
+            let kept = store.run_store< Result<(), sql.Error>>(f.db) { mut s => try {
                 s.append_event(store.EventRow { id: "one:u", thread_id: "t", author: "user", text: "Find the walrus, any walrus", created_at: 10i64 })?
                 s.append_event(store.EventRow { id: "one:a", thread_id: "t", author: "assistant", text: "A **Walrus** it is", created_at: 40i64 })?
                 s.append_event(store.EventRow { id: "loose", thread_id: "t", author: "user", text: "walrus again", created_at: 50i64 })?
@@ -299,10 +330,21 @@ test "a search in a thread tells the item, the turn, and every place in it" {
             assert srv.call(ask_post("/api/v1/threads/t/search", "{\"query\":\"  \"}")).json<ThreadEventSearchReply>()?.matches.is_empty()
         }
     }
+        }
+    }
 }
 
 test "one request answers all that a page about a pull request shows" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh-view")?
         defer { let _ = try td.close() }
         let root = std.sys.Fs.resolve(td.path())?
@@ -341,10 +383,21 @@ test "one request answers all that a page about a pull request shows" {
         let untrusted: Result<str, GhError> = try pr_view(fx, PullRequestViewRequest { cwd: repo.clone(), number: 7i64 })
         assert untrusted is .Err(_) && asked_gh(gh)?.is_empty()
     }
+        }
+    }
 }
 
 test "the view of a pull request has a route of its own beside the operations" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave24")?
@@ -365,6 +418,8 @@ test "the view of a pull request has a route of its own beside the operations" {
             assert no.status == 200u16 && no.body_text()?.contains("has no remote repository") && no.body_text()?.contains("\"reason\":\"invalid\"")
             assert srv.call(ask_post("/api/v1/pull-requests/nope", "{}")).status == 404u16
             assert srv.call(http.TestReq.post("/api/v1/pull-requests/view").body_json("{}")).status == 401u16
+        }
+    }
         }
     }
 }
@@ -394,7 +449,16 @@ test "the checks of a pull request somebody looks at are read again, and clients
         let long = checks_delay_ms(settled, 500u64, word)
         assert long >= 150_000i64 && long <= 300_000i64
     }
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh-poll")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -442,5 +506,7 @@ test "the checks of a pull request somebody looks at are read again, and clients
         assert pr_op(fx, "invalidate").contains("true") && pr_op(fx, "checks").contains("true")
         let all = watched_prs(fx)
         assert all.len() == MAX_PR_WATCHES && all.contains("7 0") && !all.contains("115 0") && all.contains("100 0")
+    }
+        }
     }
 }

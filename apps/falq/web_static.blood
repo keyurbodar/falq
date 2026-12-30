@@ -584,7 +584,7 @@ priv fn boot_page(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let plain = web.index_page(.Identity, web_file(web.root, WEB_INDEX)?)?
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
@@ -614,7 +614,7 @@ pub layer WebBootExchange(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): http.Exchange needs { http.Exchange, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+): http.Exchange needs { store.FalqDb, http.Exchange, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if web.owns(req) && is_visit(req) && WebPath.parse(req.path()) is .Some(path) && web.is_page(path) {
             let is_known = admitted_cookie(req, limiter, sessions, wall_ms()) is .Some(_)

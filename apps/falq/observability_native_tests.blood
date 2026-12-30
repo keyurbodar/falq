@@ -33,14 +33,22 @@ MC4CAQAwBQYDK2VwBCIEIAKmhb2moMZ8E68a+y/k7gi/l0ZO4Cy0dSXJI3w8GWyf
 -----END PRIVATE KEY-----
 "
 
-priv fn stored_spans(db: std.sync.Shared<std.sync.Mutex<store.Store>>) -> Vec<store.TraceSpanRow> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Vec<store.TraceSpanRow>>(db) { mut s => s.list_trace_spans(100i64) ?? [] }
+priv fn stored_spans(db: store.Store) -> Vec<store.TraceSpanRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Vec<store.TraceSpanRow>>(db) { mut s => s.list_trace_spans(100i64) ?? [] }
 }
 
 test "a turn's span continues the request's trace, and its tools and subagents continue the turn's" {
-    provide { std.sys.Host } {
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let db = store.Store.open_memory()?
         let t = FalqTelemetry.new()?
         defer { FalqTelemetry.close(move t) }
 
@@ -86,12 +94,22 @@ test "a turn's span continues the request's trace, and its tools and subagents c
         assert stored.len() == 3u64
         for r in recent { assert stored.contains(r) }
     }
+        }
+    }
 }
 
 test "the span ring keeps only the latest spans" {
-    provide { std.sys.Host } {
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let db = store.Store.open_memory()?
         let t = FalqTelemetry.new()?
         defer { FalqTelemetry.close(move t) }
         for i in 0u64..SPAN_RING_CAP + 3u64 {
@@ -101,13 +119,23 @@ test "the span ring keeps only the latest spans" {
         assert kept.len() == SPAN_RING_CAP
         assert kept[0].name == "falq.tool.n${SPAN_RING_CAP + 2u64}" && kept[SPAN_RING_CAP - 1u64].name == "falq.tool.n3"
     }
+        }
+    }
 }
 
 test "finished spans are exported on shutdown, and a collector that refuses them is only logged" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         for (status, warned) in [(200u16, false), (400u16, true)] {
-            let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-            defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+            let db = store.Store.open_memory()?
             let config = otel.OtlpHttpConfig { endpoint: "http://collector.test:4318/v1/traces" }
             let t = FalqTelemetry.new(false, OtlpSettings { traces: .Some(config.clone()) })?
             defer { FalqTelemetry.close(move t) }
@@ -118,6 +146,8 @@ test "finished spans are exported on shutdown, and a collector that refuses them
             let stub = http.ClientStubConfig {}.with_route(http.StubRoute.text(.Post, .Url { url: "http://collector.test:4318/v1/traces" }, status, ""))
             provide { http.Client.Stub(stub) } { run_span_export(t, config, stop) }
             assert t.logs.recent(10u64).is_empty() != warned
+        }
+    }
         }
     }
 }
@@ -311,7 +341,16 @@ priv fn draw(srv: http.TestServer, diagram: str) -> http.TestRes needs { http.Ex
 }
 
 test "the API limits each client apart, and serves traces, logs, metrics and diagrams" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let strict = ClientLimiter.new(1u64, 3u64, "127.0.0.1")?
@@ -379,6 +418,8 @@ test "the API limits each client apart, and serves traces, logs, metrics and dia
                     assert refused.status == status && (std.text.from_utf8_slice(refused.body.view_of()) ?? "").contains(why)
                 }
             }
+        }
+    }
         }
     }
 }

@@ -11,7 +11,7 @@ priv struct BootFixture {
     pub m: FalqMetrics
 }
 
-priv fn BootFixture.open(dir: str) -> BootFixture needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, bsqlite.Error } {
+priv fn BootFixture.open(dir: str) -> BootFixture needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     let limiter = ClientLimiter.new(1000u64, 1000u64)?
     errdefer { ClientLimiter.close(move limiter) }
     let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
@@ -45,12 +45,21 @@ priv fn boot_request(cookie: str = "") -> http.TestReq {
 priv fn minted(res: http.TestRes) -> str { extract_set_cookie_value(header_of(res, "Set-Cookie"), SESSION_COOKIE_NAME) ?? "" }
 
 /// Opens a session with `left_ms` to go.
-priv fn session_with(fx: FalqRuntime, left_ms: i64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s => s.create_browser_session(wall_ms(), left_ms) ?? "" }
+priv fn session_with(fx: FalqRuntime, left_ms: i64) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    store.run_store< str>(fx.db) { mut s => s.create_browser_session(wall_ms(), left_ms) ?? "" }
 }
 
 test "one bootstrap carries pull requests, t3.json and extensions, sets a session cookie, and never waits for the writer" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-boot")?
         defer { let _ = try td.close() }
         let root = std.path.resolve(td.path())?
@@ -63,13 +72,12 @@ test "one bootstrap carries pull requests, t3.json and extensions, sets a sessio
         std.sys.write_text("${root}/big/t3.json", " ".repeat(65_537u64))?
         let f = BootFixture.open(root)?
         defer { f.close() }
-        assert f.fx.readers is .Some(_)
         save_project(f.fx.db, "p", repo)?
         save_project(f.fx.db, "big", "${root}/big")?
         save_project(f.fx.db, "far", repo, "vps")?
         save_thread(f.fx.db, "t", repo)?
         let pr = GitPrWire { number: 7i64, title: "Seven", url: "https://github.com/o/r/pull/7", base_ref: "main", head_ref: "feature", state: "open" }
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.fx.db) { mut s =>
+        store.run_store< Result<(), sql.Error>>(f.fx.db) { mut s =>
             try s.put_pr_cache(store.PrCacheEntry { host: "github.com", repository: "o/r", number: 0i64, kind: branch_kind("feature"), payload_json: std.json.encode(pr), updated_at_ms: 1i64 })
         }?
         provide {
@@ -112,7 +120,7 @@ test "one bootstrap carries pull requests, t3.json and extensions, sets a sessio
             assert refused.status == 401u16 && minted(refused).is_empty()
 
             // Were the writer needed, this would never return.
-            let unhindered = std.sync.Shared.with_mutex<store.Store, u16>(f.fx.db) { mut _s => srv.call(boot_request(token)).status }
+            let unhindered = store.run_store< u16>(f.fx.db) { mut _s => srv.call(boot_request(token)).status }
             assert unhindered == 200u16
 
             // A session that was believed a moment ago ends at once.
@@ -122,10 +130,21 @@ test "one bootstrap carries pull requests, t3.json and extensions, sets a sessio
             assert srv.call(http.TestReq.get("/api/v1/bootstrap").header("Cookie", "falq_session=${token}")).status == 401u16
         }
     }
+        }
+    }
 }
 
 test "a session cookie opens a terminal's WebSocket, and a revoked one does not" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
@@ -147,10 +166,21 @@ test "a session cookie opens a terminal's WebSocket, and a revoked one does not"
             assert srv.call(ask).status == 401u16
         }
     }
+        }
+    }
 }
 
 test "one call looks at many paths of a project or its worktree, and an unchanged file is not sent again" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-batch")?
         defer { let _ = try td.close() }
         let root = std.path.resolve(td.path())?
@@ -209,10 +239,21 @@ test "one call looks at many paths of a project or its worktree, and an unchange
             assert changed.status == 200u16 && header_of(changed, "ETag") != tag && changed.json<WorkspaceFileReply>()?.content == "another\n"
         }
     }
+        }
+    }
 }
 
 test "the page comes precompressed and names its first chunks, a new build shows at once, and sw.js is always checked" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-page")?
@@ -266,10 +307,21 @@ test "the page comes precompressed and names its first chunks, a new build shows
             assert srv.get("/").status == 200u16 && !srv.get("/").has_header("Link")
         }
     }
+        }
+    }
 }
 
 test "the interface of an extension is kept by the browser alone, and served from memory once read" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-ui")?
         defer { let _ = try td.close() }
         let hash = "ab".repeat(32u64)
@@ -308,6 +360,8 @@ test "the interface of an extension is kept by the browser alone, and served fro
             assert srv.call(get.clone().header("Range", "bytes=0-0")).status == 200u16
             assert srv.call(get.clone().header("Range", "bytes=0-0")).status == 429u16
             assert srv.call(get).status == 200u16
+        }
+    }
         }
     }
 }

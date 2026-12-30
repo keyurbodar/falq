@@ -5,20 +5,20 @@ priv fn app_events(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, si
     std.sync.Shared.with_mutex<agent.EventHubState, Vec<agent.LiveFrame>>(hub) { mut h => h.catch_up(agent.APP_EVENTS_TOPIC, since, "").frames }
 }
 
-priv fn save_project(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str, cwd: str, machine_id: str = "local") needs { std.sys.Fs } fails { bsqlite.Error } {
-    std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db) { mut s =>
+priv fn save_project(db: store.Store, id: str, cwd: str, machine_id: str = "local") needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.run_store< Result<(), sql.Error>>(db) { mut s =>
         try s.upsert_project(store.ProjectRow { id: id.clone(), name: "Project ${id}", cwd: cwd.clone(), setup_script: "", machine_id: machine_id.clone(), created_at: 1i64, updated_at: 1i64 })
     }?
 }
 
-priv fn save_thread(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str, cwd: str, name: str = "") needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
-    std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db) { mut s =>
+priv fn save_thread(db: store.Store, id: str, cwd: str, name: str = "") needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    store.run_store< Result<(), sql.Error>>(db) { mut s =>
         try s.upsert_thread(store.ThreadRow { id: id.clone(), title: if name.is_empty() { "Thread ${id}" } else { name.clone() }, cwd: cwd.clone(), model: "", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64 })
     }?
 }
 
-priv fn save_before(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str, turn_id: str, path: str, before: str, at: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
-    std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db) { mut s =>
+priv fn save_before(db: store.Store, id: str, turn_id: str, path: str, before: str, at: i64) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.run_store< Result<(), sql.Error>>(db) { mut s =>
         try s.save_checkpoint(store.CheckpointRow { id: id.clone(), thread_id: "t", turn_id: turn_id.clone(), path: path.clone(), before_content: before.clone(), created_at: at })
     }?
 }
@@ -35,7 +35,16 @@ priv fn git_in(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails 
 }
 
 test "bootstrap answers the store, the harnesses, the commands and where app:events stands" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -67,10 +76,21 @@ test "bootstrap answers the store, the harnesses, the commands and where app:eve
             assert app_events(f.hub, second.sequence).is_empty()
         }
     }
+        }
+    }
 }
 
 test "PATCH threads keeps every field, refuses nonsense, and announces the new row" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -106,7 +126,7 @@ test "PATCH threads keeps every field, refuses nonsense, and announces the new r
 
             let next = srv.call(http.TestReq.patch(path).body_json("{\"unread\":false}").bearer(EDGE_KEY)).json<ThreadPatchReply>()?.thread
             assert !next.unread && next.pinned && next.title == "New"
-            let stored = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadRow>, bsqlite.Error>>(f.db) { mut s => try s.get_thread("t") }?
+            let stored = store.run_store< Result<Option<store.ThreadRow>, sql.Error>>(f.db) { mut s => try s.get_thread("t") }?
             assert stored == .Some(next.clone())
 
             let events = app_events(f.hub, 0u64)
@@ -121,10 +141,21 @@ test "PATCH threads keeps every field, refuses nonsense, and announces the new r
             assert app_events(f.hub, 0u64).len() == 2u64
         }
     }
+        }
+    }
 }
 
 test "PATCH and DELETE projects change the store and announce it" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -153,17 +184,28 @@ test "PATCH and DELETE projects change the store and announce it" {
 
             assert srv.call(http.TestReq.delete(path).bearer(EDGE_KEY)).json<OkReply>()?.ok
             assert srv.call(http.TestReq.delete(path).bearer(EDGE_KEY)).status == 404u16
-            assert std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(f.db) { mut s => try s.get_project("p") }? is .None
+            assert store.run_store< Result<Option<store.ProjectRow>, sql.Error>>(f.db) { mut s => try s.get_project("p") }? is .None
             let events = app_events(f.hub, 0u64)
             assert events.len() == 2u64 && events[0].event == "project_updated" && events[1].event == "project_removed"
             assert std.json.decode<ProjectUpdatedEvent>(events[0].data)?.project == row
             assert std.json.decode<ProjectRemovedEvent>(events[1].data)?.project_id == "p"
         }
     }
+        }
+    }
 }
 
 test "diffs run from the first checkpoint to the disk, or to the next turn that changed the file" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -199,10 +241,21 @@ test "diffs run from the first checkpoint to the disk, or to the next turn that 
             }
         }
     }
+        }
+    }
 }
 
 test "the workspace lists, finds, reads and writes the files of a project" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -267,10 +320,21 @@ test "the workspace lists, finds, reads and writes the files of a project" {
             assert std.sys.Fs.read_text("${root}/.git/config")? == "needle\n"
         }
     }
+        }
+    }
 }
 
 test "no workspace route leaves the project, through dots, absolute paths or symlinks" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -320,10 +384,21 @@ test "no workspace route leaves the project, through dots, absolute paths or sym
             }
         }
     }
+        }
+    }
 }
 
 test "raw workspace files are never run by the browser, and are sent again only when they changed" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -369,10 +444,21 @@ test "raw workspace files are never run by the browser, and are sent again only 
             assert fresh.status == 200u16 && fresh.body_text()? == "changed"
         }
     }
+        }
+    }
 }
 
 test "git routes stage, unstage, switch, push and pull, and take no option for a name" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -444,10 +530,21 @@ test "git routes stage, unstage, switch, push and pull, and take no option for a
             assert !srv.call(http.TestReq.post("${git}/pull").json(GitPullRequest { cwd: "rel" }).bearer(EDGE_KEY)).json<OkReply>()?.ok
         }
     }
+        }
+    }
 }
 
 test "raw blobs come back byte for byte, may be cached for good, and are never run by the browser" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -467,7 +564,7 @@ test "raw blobs come back byte for byte, may be cached for good, and are never r
             let up = srv.call(http.TestReq.post(path).header("Content-Type", "Image/PNG; x=y").header("X-Filename", "..%2Fb%C3%A9.png").body_bytes(bytes.view_of()).bearer(EDGE_KEY)).json<RawBlobReply>()?
             assert up.ok && up.id == up.sha256 && up.id == store.sha256_hex(bytes.view_of()) && up.mime_type == "image/png" && up.size_bytes == 2_000_000i64
             assert up.url == "/api/v1/blobs/${up.id}/raw"
-            let stored = std.sync.Shared.with_mutex<store.Store, Result<Option<store.BlobRow>, bsqlite.Error>>(f.db) { mut s => try s.get_blob(up.id) }?
+            let stored = store.run_store< Result<Option<store.BlobRow>, sql.Error>>(f.db) { mut s => try s.get_blob(up.id) }?
             assert stored is .Some(b) && b.meta.filename == "bé.png"
 
             let down = srv.call(http.TestReq.get(up.url).bearer(EDGE_KEY))
@@ -490,10 +587,21 @@ test "raw blobs come back byte for byte, may be cached for good, and are never r
             assert srv.call(http.TestReq.get("/api/v1/blobs/nope/raw").bearer(EDGE_KEY)).status == 404u16
         }
     }
+        }
+    }
 }
 
 test "a subscription ends its catch-up with one synchronized frame, also when it wants only what is new" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -528,6 +636,8 @@ test "a subscription ends its catch-up with one synchronized frame, also when it
             }
         }
     }
+        }
+    }
 }
 
 /// `data` as one chunk of a chunked body that says it is `size` bytes long.
@@ -558,7 +668,16 @@ test "only the uploads and the tools of a harness take more than 1 MiB, chunked 
     let (_, end) = FalqWebApi.Http.Routes.layout(web_base, 0u8)
     assert ops_base.to_u64() == FalqApi.Http.contract().endpoints.len()
     assert (web_base - ops_base).to_u64() == FalqOpsApi.Http.contract().endpoints.len() && (end - web_base).to_u64() == FalqWebApi.Http.contract().endpoints.len()
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -594,10 +713,21 @@ test "only the uploads and the tools of a harness take more than 1 MiB, chunked 
             assert srv.call(http.TestReq.put("/api/v1/workspace/file").body_bytes(big.view_of()).bearer(EDGE_KEY)).status != 413u16
         }
     }
+        }
+    }
 }
 
 test "a file that turns into a symlink after its path was checked is not written through" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.from_cell(f.cell)
@@ -626,10 +756,21 @@ test "a file that turns into a symlink after its path was checked is not written
         assert write_project_file(fx, own, "new")?.ok && std.sys.Fs.read_text(own.real)? == "new"
         assert std.sys.Fs.stat(own.real)?.mode & 511u16 == 493u16
     }
+        }
+    }
 }
 
 test "git runs no program that the config of a repository names" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.from_cell(f.cell)
@@ -675,10 +816,21 @@ test "git runs no program that the config of a repository names" {
         let _ = git_in(repo, ["config", "--unset", "include.path"])?
         assert run_git_argv(["-C", repo.clone(), "add", "--all"]).ok && !std.sys.Fs.exists(ran)?
     }
+        }
+    }
 }
 
 test "the web client reads through the reader pool, and finds harnesses and commands without a shell" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+            let _fdb_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+                defer {
+                    store.falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-web-readers")?
@@ -692,7 +844,16 @@ test "the web client reads through the reader pool, and finds harnesses and comm
         std.sys.Process.run_status(std.sys.Command { program: "chmod", args: ["755", "${bin}/tool"], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 5_000_000_000u64 })?
         // The readers see this file, while the writer's store is another, empty one: every answer below is a reader's.
         let path = "${td.path()}/falq.db"
-        let disk = store.Store.open(path)?
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    store.falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { store.FalqDbLive(_fdb_pool) } {        let disk = store.Store.open(path)?
         defer { disk.close() }
         disk.upsert_project(store.ProjectRow { id: "p", name: "P", cwd: td.path(), setup_script: "", machine_id: "local", created_at: 1i64, updated_at: 1i64 })?
         disk.save_checkpoint(store.CheckpointRow { id: "c", thread_id: "t", turn_id: "u", path: "${td.path()}/gone", before_content: "old\n", created_at: 1i64 })?
@@ -701,9 +862,8 @@ test "the web client reads through the reader pool, and finds harnesses and comm
         cfg.agent.default_cwd = "${td.path()}/none"
         cfg.harnesses.insert("mine", store.HarnessConfig { driver: "acp", command: "tool" })
         cfg.harnesses.insert("absent", store.HarnessConfig { driver: "acp", command: "no-such-tool" })
-        let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, path, "", home)?
+        let fx = FalqRuntime.open(disk, f.hub, f.subagents, EDGE_JWT, 2u64, .None, cfg, path, "", home)?
         defer { FalqRuntime.close(move fx) }
-        assert fx.readers is .Some(_)
         fx.base_child_env = ["PATH=${bin}"]
         let cell = fx.to_cell()
         defer { FalqRuntime.close_cell(move cell) }
@@ -711,9 +871,9 @@ test "the web client reads through the reader pool, and finds harnesses and comm
             pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None,
             agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, agent.Embedder.None, MockTurnLlm, MockTurnTools,
             http.Client.Stub(http.ClientStubConfig {}),
-            FalqApiLive(f.db, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
-            FalqOpsApiLive(f.db, f.terms, f.subagents, cell),
-            FalqWebApiLive(f.db, f.hub, f.terms, cell), FalqScmApiLive(f.db, f.hub, f.terms, cell),
+            FalqApiLive(disk, resolve_vault_key_bytes(), EDGE_JWT, f.hub, f.terms, f.subagents, cell),
+            FalqOpsApiLive(disk, f.terms, f.subagents, cell),
+            FalqWebApiLive(disk, f.hub, f.terms, cell), FalqScmApiLive(disk, f.hub, f.terms, cell),
             FalqCombinedApp, WsAcceptor.None, http.Exchange.FromApp,
             FalqExchange(EDGE_KEY, EDGE_JWT, f.limiter, f.hub, f.m, f.sessions),
         } {
@@ -742,6 +902,11 @@ test "the web client reads through the reader pool, and finds harnesses and comm
             assert srv.call(ask).json<BootstrapReply>()?.commands.any({ c => c.id == "g:go" })
         }
     }
+            }
+        }
+}
+            }
+        }
 }
 
 test "grep stops at the first file past its limits instead of listing the project first" {
@@ -808,7 +973,16 @@ test "a small raw file is read once, and a part of it or a large one twice" {
 }
 
 test "a subscription to only what is new misses nothing, however much history was dropped" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -833,6 +1007,8 @@ test "a subscription to only what is new misses nothing, however much history wa
             }
         }
     }
+        }
+    }
 }
 
 /// The frames of `event` that the followers of thread `id`, or of `app:events` when it is empty, got so far.
@@ -847,14 +1023,14 @@ priv fn titled_frames(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     [f.clone() for f in frames_of(hub, id, "thread_updated") if (try std.json.decode<ThreadTitledEvent>(f.data)).is_ok()]
 }
 
-priv fn title_meta(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str) -> store.ThreadTitleMeta needs { std.sys.Fs } fails { bsqlite.Error, std.NotFound } {
-    let found = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadTitleMeta>, bsqlite.Error>>(db) { mut s => try s.get_thread_title_meta(id) }?
+priv fn title_meta(db: store.Store, id: str) -> store.ThreadTitleMeta needs { store.FalqDb, std.sys.Fs } fails { sql.Error, std.NotFound } {
+    let found = store.run_store< Result<Option<store.ThreadTitleMeta>, sql.Error>>(db) { mut s => try s.get_thread_title_meta(id) }?
     let .Some(meta) = found else { fail std.NotFound {} }
     meta
 }
 
-priv fn events_of(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str) -> Vec<store.EventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    std.sync.Shared.with_mutex<store.Store, Result<Vec<store.EventRow>, bsqlite.Error>>(db) { mut s => try s.list_events(id, 100i64) }?
+priv fn events_of(db: store.Store, id: str) -> Vec<store.EventRow> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.run_store< Result<Vec<store.EventRow>, sql.Error>>(db) { mut s => try s.list_events(id, 100i64) }?
 }
 
 /// Runs a turn of thread `t` to its end.
@@ -863,7 +1039,16 @@ priv fn send_sync(srv: http.TestServer, op: str, prompt: str) -> u16 needs { htt
 }
 
 test "a thread is named by its first real prompt, renamed when the topic moves, and never again once a person named it" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -902,10 +1087,21 @@ test "a thread is named by its first real prompt, renamed when the topic moves, 
             assert titled_frames(f.hub, "t").len() == 2u64
         }
     }
+        }
+    }
 }
 
 test "the queue of a thread is listed, edited, reordered, deleted and promoted, and says so on both topics" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -961,10 +1157,21 @@ test "the queue of a thread is listed, edited, reordered, deleted and promoted, 
             assert srv.call(http.TestReq.get("/api/v1/threads/nope/queue").bearer(EDGE_KEY)).status == 404u16
         }
     }
+        }
+    }
 }
 
 test "/btw answers and keeps a side question without touching the thread, and a side chat is listed under its parent" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -1021,10 +1228,21 @@ test "/btw answers and keeps a side question without touching the thread, and a 
             assert links.len() == 1u64 && links[0].thread_id == "aside" && links[0].parent_thread_id == "t" && links[0].is_side_chat
         }
     }
+        }
+    }
 }
 
 test "/context splits the thread's tokens into buckets that add up" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -1051,10 +1269,21 @@ test "/context splits the thread's tokens into buckets that add up" {
             assert srv.call(http.TestReq.get("/api/v1/threads/nope/context").bearer(EDGE_KEY)).status == 404u16
         }
     }
+        }
+    }
 }
 
 test "GET /openapi.json answers the document with every route through the edge" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -1080,6 +1309,8 @@ test "GET /openapi.json answers the document with every route through the edge" 
             }
         }
     }
+        }
+    }
 }
 
 /// The file route's reply to `query`, a path and what follows it.
@@ -1088,7 +1319,16 @@ priv fn read_lines_of(srv: http.TestServer, query: str) -> WorkspaceFileReply ne
 }
 
 test "a file answers any window of its lines, and a huge one its first lines, with how many there are" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -1140,6 +1380,8 @@ test "a file answers any window of its lines, and a huge one its first lines, wi
             assert read_lines_of(srv, "s.txt&start_line=4").content == "d\n" && read_lines_of(srv, "s.txt&start_line=4").total_lines == 4u64
         }
     }
+        }
+    }
 }
 
 /// How many entries the two levels below `at` are listed with.
@@ -1183,7 +1425,16 @@ test "a directory listing comes from memory until something in its tree changes,
 }
 
 test "health and bootstrap name the database for good" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -1198,8 +1449,10 @@ test "health and bootstrap name the database for good" {
         } {
             let srv = http.TestServer.new()?
             let id = srv.call(http.TestReq.get("/api/v1/bootstrap").bearer(EDGE_KEY)).json<BootstrapReply>()?.environment_id
-            assert id.len() == 36u64 && id == std.sync.Shared.with_mutex<store.Store, str>(f.db) { mut s => s.get_or_create_environment_id() ?? "" }
+            assert id.len() == 36u64 && id == store.run_store< str>(f.db) { mut s => s.get_or_create_environment_id() ?? "" }
             assert srv.call(http.TestReq.get("/api/v1/health")).json<HealthReply>()?.environment_id == "env-1"
+        }
+    }
         }
     }
 }

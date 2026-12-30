@@ -171,28 +171,28 @@ priv fn w3_json_str_vec(v: std.json.Value, key: str) -> Option<Vec<str>> {
     .None
 }
 
-priv fn w3_get_meta(fx: FalqRuntime, key: str) -> Option<str> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+priv fn w3_get_meta(fx: FalqRuntime, key: str) -> Option<str> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<str>>(fx.db) { mut s =>
         (try s.get_meta(key)).ok() ?? .None
     }
 }
 
-priv fn w3_set_meta(fx: FalqRuntime, key: str, value: str) -> Result<(), bsqlite.Error> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+priv fn w3_set_meta(fx: FalqRuntime, key: str, value: str) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try s.set_meta(key, value)
     }
 }
 
-priv fn w3_val_int(v: bsqlite.OwnedVal) -> i64 {
+priv fn w3_val_int(v: sql.Val) -> i64 {
     match v {
         .Int(n) => n
         _ => 0i64
     }
 }
 
-priv fn w3_val_text(v: bsqlite.OwnedVal) -> str {
+priv fn w3_val_text(v: sql.Val) -> str {
     match v {
-        .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? ""
+        .Text(b) => b.clone()
         _ => ""
     }
 }
@@ -308,7 +308,7 @@ pub struct Wave3InstallActionReply {
     pub removed: bool = false
 }
 
-priv fn w3_load_acp_states(fx: FalqRuntime) -> Map<str, Wave3AcpProviderState> needs { std.sys.Fs } {
+priv fn w3_load_acp_states(fx: FalqRuntime) -> Map<str, Wave3AcpProviderState> needs { store.FalqDb, std.sys.Fs } {
     let raw = w3_get_meta(fx, W3_META_ACP_STATE) ?? ""
     if raw.trim().is_empty() {
         return Map.new()
@@ -316,11 +316,11 @@ priv fn w3_load_acp_states(fx: FalqRuntime) -> Map<str, Wave3AcpProviderState> n
     (try std.json.decode<Map<str, Wave3AcpProviderState>>(raw)).ok() ?? Map.new()
 }
 
-priv fn w3_save_acp_states(fx: FalqRuntime, states: Map<str, Wave3AcpProviderState>) -> Result<(), bsqlite.Error> needs { std.sys.Fs } {
+priv fn w3_save_acp_states(fx: FalqRuntime, states: Map<str, Wave3AcpProviderState>) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
     w3_set_meta(fx, W3_META_ACP_STATE, std.json.encode(states))
 }
 
-priv fn w3_load_auth_sessions(fx: FalqRuntime) -> Map<str, Wave3AuthSession> needs { std.sys.Fs } {
+priv fn w3_load_auth_sessions(fx: FalqRuntime) -> Map<str, Wave3AuthSession> needs { store.FalqDb, std.sys.Fs } {
     let raw = w3_get_meta(fx, W3_META_AUTH_SESSIONS) ?? ""
     if raw.trim().is_empty() {
         return Map.new()
@@ -328,11 +328,11 @@ priv fn w3_load_auth_sessions(fx: FalqRuntime) -> Map<str, Wave3AuthSession> nee
     (try std.json.decode<Map<str, Wave3AuthSession>>(raw)).ok() ?? Map.new()
 }
 
-priv fn w3_save_auth_sessions(fx: FalqRuntime, sessions: Map<str, Wave3AuthSession>) -> Result<(), bsqlite.Error> needs { std.sys.Fs } {
+priv fn w3_save_auth_sessions(fx: FalqRuntime, sessions: Map<str, Wave3AuthSession>) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
     w3_set_meta(fx, W3_META_AUTH_SESSIONS, std.json.encode(sessions))
 }
 
-priv fn w3_load_install_states(fx: FalqRuntime) -> Map<str, Wave3ProviderInstallEntry> needs { std.sys.Fs } {
+priv fn w3_load_install_states(fx: FalqRuntime) -> Map<str, Wave3ProviderInstallEntry> needs { store.FalqDb, std.sys.Fs } {
     let raw = w3_get_meta(fx, W3_META_INSTALL_STATE) ?? ""
     if raw.trim().is_empty() {
         return Map.new()
@@ -340,11 +340,11 @@ priv fn w3_load_install_states(fx: FalqRuntime) -> Map<str, Wave3ProviderInstall
     (try std.json.decode<Map<str, Wave3ProviderInstallEntry>>(raw)).ok() ?? Map.new()
 }
 
-priv fn w3_save_install_states(fx: FalqRuntime, states: Map<str, Wave3ProviderInstallEntry>) -> Result<(), bsqlite.Error> needs { std.sys.Fs } {
+priv fn w3_save_install_states(fx: FalqRuntime, states: Map<str, Wave3ProviderInstallEntry>) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
     w3_set_meta(fx, W3_META_INSTALL_STATE, std.json.encode(states))
 }
 
-priv fn handle_w3_acp_providers_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn handle_w3_acp_providers_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let cached = std.sync.Shared.with_mutex<AcpRegistryCache, Vec<agent.AcpRegistryEntry>>(fx.acp_registry) { mut c =>
         c.entries.clone()
     }
@@ -429,7 +429,7 @@ priv fn handle_w3_acp_providers_list(fx: FalqRuntime) -> http.Response needs { s
 priv fn handle_w3_acp_providers_save(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -479,7 +479,7 @@ priv fn handle_w3_acp_providers_save(
 priv fn handle_w3_acp_providers_delete(
     fx: FalqRuntime,
     raw_id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if !w3_is_safe_id(id) {
         return http.Response.error_json(400u16, "bad_request", "valid provider id is required")
@@ -496,13 +496,13 @@ priv fn handle_w3_acp_providers_delete(
 priv fn handle_w3_acp_providers_logout(
     fx: FalqRuntime,
     raw_id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if !w3_is_safe_id(id) {
         return http.Response.error_json(400u16, "bad_request", "valid provider id is required")
     }
     let now_ms = wall_ms()
-    let del_res: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let del_res: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             s.vault_del("acp_provider_auth:${id}")?
             s.vault_del("provider_auth:${id}")?
@@ -539,7 +539,7 @@ priv fn handle_w3_acp_providers_logout(
 priv fn handle_w3_acp_providers_accept_url_auth(
     fx: FalqRuntime,
     raw_id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let id = raw_id.trim()
     if !w3_is_safe_id(id) {
         return http.Response.error_json(400u16, "bad_request", "valid provider id is required")
@@ -665,7 +665,7 @@ priv fn w3_probe_gh_auth(fx: FalqRuntime, host: str = "github.com") -> Wave3GhAc
 priv fn handle_w3_auth_start(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -743,7 +743,7 @@ priv fn handle_w3_auth_start(
 priv fn handle_w3_auth_respond(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -796,7 +796,7 @@ priv fn handle_w3_auth_respond(
 priv fn handle_w3_auth_complete(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -829,7 +829,7 @@ priv fn handle_w3_auth_complete(
 priv fn handle_w3_auth_cancel(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -861,7 +861,7 @@ priv fn handle_w3_auth_cancel(
 priv fn handle_w3_auth_logout(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -872,7 +872,7 @@ priv fn handle_w3_auth_logout(
     if !w3_is_safe_id(provider) {
         return http.Response.error_json(400u16, "bad_request", "valid provider is required")
     }
-    let del_res: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let del_res: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             s.vault_del("provider_auth:${provider}")?
             s.vault_del("acp_provider_auth:${provider}")?
@@ -899,7 +899,7 @@ priv fn handle_w3_auth_logout(
 priv fn handle_w3_install_cancel(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -927,7 +927,7 @@ priv fn handle_w3_install_cancel(
 priv fn handle_w3_install_delete(
     fx: FalqRuntime,
     raw_id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if !w3_is_safe_id(id) {
         return http.Response.error_json(400u16, "bad_request", "valid provider id is required")
@@ -984,7 +984,7 @@ pub struct Wave3GhSigninCancelReply {
     pub status: str = "cancelled"
 }
 
-priv fn w3_load_gh_sessions(fx: FalqRuntime) -> Map<str, Wave3GhSigninSession> needs { std.sys.Fs } {
+priv fn w3_load_gh_sessions(fx: FalqRuntime) -> Map<str, Wave3GhSigninSession> needs { store.FalqDb, std.sys.Fs } {
     let raw = w3_get_meta(fx, W3_META_GH_SESSIONS) ?? ""
     if raw.trim().is_empty() {
         return Map.new()
@@ -992,7 +992,7 @@ priv fn w3_load_gh_sessions(fx: FalqRuntime) -> Map<str, Wave3GhSigninSession> n
     (try std.json.decode<Map<str, Wave3GhSigninSession>>(raw)).ok() ?? Map.new()
 }
 
-priv fn w3_save_gh_sessions(fx: FalqRuntime, sessions: Map<str, Wave3GhSigninSession>) -> Result<(), bsqlite.Error> needs { std.sys.Fs } {
+priv fn w3_save_gh_sessions(fx: FalqRuntime, sessions: Map<str, Wave3GhSigninSession>) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
     w3_set_meta(fx, W3_META_GH_SESSIONS, std.json.encode(sessions))
 }
 
@@ -1003,7 +1003,7 @@ priv fn handle_w3_gh_access(fx: FalqRuntime) -> http.Response needs { std.sys.Pr
 priv fn handle_w3_gh_signin_start(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -1040,7 +1040,7 @@ priv fn handle_w3_gh_signin_start(
 priv fn handle_w3_gh_signin_wait(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -1085,7 +1085,7 @@ priv fn handle_w3_gh_signin_wait(
 priv fn handle_w3_gh_signin_cancel(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -1170,7 +1170,7 @@ priv struct Wave3PreviewEvent {
     pub session: Option<Wave3PreviewSession> = .None
 }
 
-priv fn w3_load_preview_sessions(fx: FalqRuntime) -> Vec<Wave3PreviewSession> needs { std.sys.Fs } {
+priv fn w3_load_preview_sessions(fx: FalqRuntime) -> Vec<Wave3PreviewSession> needs { store.FalqDb, std.sys.Fs } {
     let raw = w3_get_meta(fx, W3_META_PREVIEW_SESSIONS) ?? ""
     if raw.trim().is_empty() {
         return []
@@ -1178,11 +1178,11 @@ priv fn w3_load_preview_sessions(fx: FalqRuntime) -> Vec<Wave3PreviewSession> ne
     (try std.json.decode<Vec<Wave3PreviewSession>>(raw)).ok() ?? []
 }
 
-priv fn w3_save_preview_sessions(fx: FalqRuntime, sessions: Vec<Wave3PreviewSession>) -> Result<(), bsqlite.Error> needs { std.sys.Fs } {
+priv fn w3_save_preview_sessions(fx: FalqRuntime, sessions: Vec<Wave3PreviewSession>) -> Result<(), sql.Error> needs { store.FalqDb, std.sys.Fs } {
     w3_set_meta(fx, W3_META_PREVIEW_SESSIONS, std.json.encode(sessions))
 }
 
-priv fn handle_w3_preview_sessions_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+priv fn handle_w3_preview_sessions_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let sessions = w3_load_preview_sessions(fx)
     let profile_status = w3_get_meta(fx, W3_META_PREVIEW_PROFILES) ?? ""
     http.Response.json(200u16, Wave3PreviewSessionsReply { ok: true, sessions: sessions, profile_status_json: profile_status })
@@ -1191,7 +1191,7 @@ priv fn handle_w3_preview_sessions_list(fx: FalqRuntime) -> http.Response needs 
 priv fn handle_w3_preview_sessions_create(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -1253,7 +1253,7 @@ priv fn handle_w3_preview_sessions_patch(
     fx: FalqRuntime,
     raw_id: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if !w3_is_safe_id(id) {
         return http.Response.error_json(400u16, "bad_request", "valid preview session id is required")
@@ -1320,7 +1320,7 @@ priv fn handle_w3_preview_sessions_patch(
 priv fn handle_w3_preview_sessions_delete(
     fx: FalqRuntime,
     raw_id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if !w3_is_safe_id(id) {
         return http.Response.error_json(400u16, "bad_request", "valid preview session id is required")
@@ -1352,7 +1352,7 @@ priv fn handle_w3_preview_sessions_delete(
 
 priv fn handle_w3_preview_profiles_clear(
     fx: FalqRuntime,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if w3_set_meta(fx, W3_META_PREVIEW_PROFILES, "{}") is .Err(e) {
         return http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
@@ -1375,7 +1375,7 @@ priv fn handle_w3_preview_profiles_clear(
 priv fn handle_w3_preview_status(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -1665,7 +1665,7 @@ priv fn handle_w3_server_otlp_check(
 priv fn handle_w3_server_telemetry_tier(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let body = match w3_parse_json_obj(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -1714,22 +1714,22 @@ priv fn handle_w3_server_runtime_mode_limits(fx: FalqRuntime) -> http.Response {
 priv fn query_wrapped_history_from_store(
     mut s: store.Store,
     now_ms: i64,
-) -> Result<Wave3WrappedHistoryReply, bsqlite.Error> needs { std.sys.Fs } {
+) -> Result<Wave3WrappedHistoryReply, sql.Error> needs { store.FalqDb, std.sys.Fs } {
     try {
-        let th_rs = s.db.query("SELECT COUNT(*) FROM threads")?
-        let total_threads = if th_rs.rows.is_empty() { 0i64 } else { w3_val_int(th_rs.rows[0u64].vals[0u64]) }
+        let th_rs = store.db_query("SELECT COUNT(*) FROM threads")?
+        let total_threads = if th_rs.items.is_empty() { 0i64 } else { w3_val_int(th_rs.items[0u64].vals[0u64]) }
 
-        let pr_rs = s.db.query("SELECT COUNT(*) FROM projects")?
-        let total_projects = if pr_rs.rows.is_empty() { 0i64 } else { w3_val_int(pr_rs.rows[0u64].vals[0u64]) }
+        let pr_rs = store.db_query("SELECT COUNT(*) FROM projects")?
+        let total_projects = if pr_rs.items.is_empty() { 0i64 } else { w3_val_int(pr_rs.items[0u64].vals[0u64]) }
 
-        let msg_rs = s.db.query("SELECT COUNT(*) FROM session_events")?
-        let total_messages = if msg_rs.rows.is_empty() { 0i64 } else { w3_val_int(msg_rs.rows[0u64].vals[0u64]) }
+        let msg_rs = store.db_query("SELECT COUNT(*) FROM session_events")?
+        let total_messages = if msg_rs.items.is_empty() { 0i64 } else { w3_val_int(msg_rs.items[0u64].vals[0u64]) }
 
         let usage = s.total_usage_summary()?
 
         let by_provider: Map<str, Wave3WrappedProviderStat> = Map.new()
-        let th_by_h = s.db.query("SELECT harness, COUNT(*) FROM threads GROUP BY harness")?
-        for r in th_by_h.rows {
+        let th_by_h = store.db_query("SELECT harness, COUNT(*) FROM threads GROUP BY harness")?
+        for r in th_by_h.items {
             let raw_h = w3_val_text(r.vals[0u64]).trim()
             let h = if raw_h.is_empty() { "adk" } else { raw_h }
             let cnt = w3_val_int(r.vals[1u64])
@@ -1739,8 +1739,8 @@ priv fn query_wrapped_history_from_store(
         }
 
         let total_cost_micro_usd = 0i64
-        let u_by_h = s.db.query("SELECT COALESCE(NULLIF(t.harness, ''), 'adk'), COALESCE(SUM(u.input_tokens), 0), COALESCE(SUM(u.output_tokens), 0), COALESCE(SUM(u.cache_read_tokens), 0), COALESCE(SUM(u.cost_micro_usd), 0) FROM usage_events u LEFT JOIN threads t ON t.id = u.thread_id GROUP BY COALESCE(NULLIF(t.harness, ''), 'adk')")?
-        for r in u_by_h.rows {
+        let u_by_h = store.db_query("SELECT COALESCE(NULLIF(t.harness, ''), 'adk'), COALESCE(SUM(u.input_tokens), 0), COALESCE(SUM(u.output_tokens), 0), COALESCE(SUM(u.cache_read_tokens), 0), COALESCE(SUM(u.cost_micro_usd), 0) FROM usage_events u LEFT JOIN threads t ON t.id = u.thread_id GROUP BY COALESCE(NULLIF(t.harness, ''), 'adk')")?
+        for r in u_by_h.items {
             let h = w3_val_text(r.vals[0u64]).trim()
             let key = if h.is_empty() { "adk" } else { h }
             let cur = (try by_provider.get(key)).ok() ?? Wave3WrappedProviderStat { provider: key.clone() }
@@ -1775,17 +1775,10 @@ priv fn query_wrapped_history_from_store(
 
 priv fn handle_w3_server_wrapped_history(
     fx: FalqRuntime,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
-    // Prefer dedicated read-only `snapshot_db` so analytics aggregates never contend with turn writes on `fx.db`.
-    let res: Result<Wave3WrappedHistoryReply, bsqlite.Error> = if fx.snapshot_db is .Some(sdb) {
-        std.sync.Shared.with_mutex<store.Store, Result<Wave3WrappedHistoryReply, bsqlite.Error>>(sdb) { mut s =>
-            query_wrapped_history_from_store(mut s, now_ms)
-        }
-    } else {
-        std.sync.Shared.with_mutex<store.Store, Result<Wave3WrappedHistoryReply, bsqlite.Error>>(fx.db) { mut s =>
-            query_wrapped_history_from_store(mut s, now_ms)
-        }
+    let res: Result<Wave3WrappedHistoryReply, sql.Error> = store.run_store< Result<Wave3WrappedHistoryReply, sql.Error>>(fx.db) { mut s =>
+        query_wrapped_history_from_store(mut s, now_ms)
     }
     match res {
         .Ok(rep) => http.Response.json(200u16, rep)
@@ -1841,7 +1834,7 @@ pub fn dispatch_wave3_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     if route_id >= ROUTE_W3_PREVIEW_SESSIONS_LIST && route_id <= ROUTE_W3_PREVIEW_STATUS {
         if !check_builtin_module_enabled(fx, "preview") {
             return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'preview' is disabled"))

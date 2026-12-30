@@ -527,7 +527,7 @@ priv fn apply_extension_cli(only_id: str) -> u8 needs { std.sys.Fs, std.sys.Cloc
     if ok { 0u8 } else { 1u8 }
 }
 
-priv fn reset_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+priv fn reset_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     if !is_safe_ext_id(id) {
         std.sys.Stdio.eprintln("falq: invalid extension id '${id}'")
         return 1u8
@@ -542,18 +542,25 @@ priv fn reset_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Clock, st
     // Offline fallback: clear stored UI errors in local DB if present.
     let db_path = falq_db_path()
     if std.sys.Fs.exists(db_path) ?? false {
-        let opened: Option<store.Store> = try store.Store.open(db_path)
-        if move opened is .Some(db) {
-            defer { db.close() }
-            if (try store.converge_ext_schema(mut db.db)).is_ok() {
-                let _ = db.clear_ext_ui_errors(id) ?? 0i64
+        let _ = (try {
+            provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+                let db_pool = store.falq_db_pool_new()
+                defer store.falq_db_pool_close(move db_pool)
+                scope {
+                    let t_db = fork { store.serve_falq_db(db_pool, 1u64) }
+                    defer { store.falq_db_pool_stop(db_pool); std.tasks.Task.join_ok(move t_db) }
+                    provide { store.FalqDbLive(db_pool) } {
+                        let db = store.Store.open(db_path)?
+                        let _ = db.clear_ext_ui_errors(id) ?? 0i64
+                    }
+                }
             }
-        }
+        }).is_ok()
     }
     cli_status(cli_print("reset ${id} (offline)\n"))
 }
 
-priv fn errors_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+priv fn errors_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     let q = if id.is_empty() { "" } else { "?ext_id=${id}" }
     if cli_daemon_alive() && cli_daemon_request(.Get, "/api/v1/extensions/errors${q}") is .Some((status, text)) {
         if status >= 200u16 && status < 300u16 {
@@ -565,13 +572,20 @@ priv fn errors_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Clock, s
     let db_path = falq_db_path()
     let rows: Vec<store.ExtUiError> = []
     if std.sys.Fs.exists(db_path) ?? false {
-        let opened: Option<store.Store> = try store.Store.open(db_path)
-        if move opened is .Some(db) {
-            defer { db.close() }
-            if (try store.converge_ext_schema(mut db.db)).is_ok() {
-                rows = db.list_ext_ui_errors(id) ?? []
+        let _ = (try {
+            provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+                let db_pool = store.falq_db_pool_new()
+                defer store.falq_db_pool_close(move db_pool)
+                scope {
+                    let t_db = fork { store.serve_falq_db(db_pool, 1u64) }
+                    defer { store.falq_db_pool_stop(db_pool); std.tasks.Task.join_ok(move t_db) }
+                    provide { store.FalqDbLive(db_pool) } {
+                        let db = store.Store.open(db_path)?
+                        rows = db.list_ext_ui_errors(id) ?? []
+                    }
+                }
             }
-        }
+        }).is_ok()
     }
     cli_status(cli_print("${cli_pretty_json(std.json.encode(rows))}\n"))
 }
@@ -754,7 +768,7 @@ priv fn remove_extension_cli(id: str) -> u8 needs { std.sys.Fs, std.sys.Env, std
 }
 
 /// Daemon-aware `falq ext` CLI: `new`, `list`, `info`, `check`, `apply`, `verify`, `errors`, `enable`, `disable`, `reset`, `install`, `remove`.
-pub fn run_cli_ext(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+pub fn run_cli_ext(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
     let pos = cli_positionals(args)
     let verb = pos.get_cloned(0u64) ?? "list"
     if verb == "list" && pos.len() <= 1u64 {
@@ -901,11 +915,33 @@ pub fn run_cli_ask(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
     let path = falq_db_path()
     let has_db = std.sys.Fs.exists(path) ?? false
     run_status(try {
-        let turns = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move turns) { move s => s.close() } }
-        let secrets = std.sync.Shared.new_mutex<store.Store>(if has_db { store.Store.open(path)? } else { store.Store.open_memory()? })
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move secrets) { move s => s.close() } }
-        .Ok(ask_falq(falq_settings(0u16, cfg, ""), turns, secrets, ask)?)
+        if has_db {
+            provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64, busy_ms: 5_000u64, trusted: true }) } {
+                let db_pool = store.falq_db_pool_new()
+                defer store.falq_db_pool_close(move db_pool)
+                scope {
+                    let t_db = fork { store.serve_falq_db(db_pool, 2u64) }
+                    defer { store.falq_db_pool_stop(db_pool); std.tasks.Task.join_ok(move t_db) }
+                    provide { store.FalqDbLive(db_pool) } {
+                        let db = store.Store.open(path)?
+                        .Ok(ask_falq(falq_settings(0u16, cfg, path), db.clone(), db, ask)?)
+                    }
+                }
+            }
+        } else {
+            provide { sql.sqlite.Memory } {
+                let db_pool = store.falq_db_pool_new()
+                defer store.falq_db_pool_close(move db_pool)
+                scope {
+                    let t_db = fork { store.serve_falq_db(db_pool, 1u64) }
+                    defer { store.falq_db_pool_stop(db_pool); std.tasks.Task.join_ok(move t_db) }
+                    provide { store.FalqDbLive(db_pool) } {
+                        let db = store.Store.open_memory()?
+                        .Ok(ask_falq(falq_settings(0u16, cfg, ""), db.clone(), db, ask)?)
+                    }
+                }
+            }
+        }
     } catch {
         std.sys.IoError { path: at, .. } => .Err("cannot run the turn (${at})")
         http.WorkerLimitExceeded { requested, limit } => .Err("not enough worker threads: need ${requested}, have ${limit}")
@@ -951,11 +987,11 @@ priv fn cli_vault_key() -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Random, 
 }
 
 /// The database of `falq serve`, or `.None` after saying why it does not open.
-priv fn cli_open_db() -> Option<std.sync.Shared<std.sync.Mutex<store.Store>>> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+priv fn cli_open_db() -> Option<store.Store> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let path = falq_db_path()
     let opened: Option<store.Store> = try store.Store.open(path)
     match move opened {
-        .Some(db) => .Some(std.sync.Shared.new_mutex<store.Store>(move db))
+        .Some(db) => .Some(move db)
         .None => {
             std.sys.Stdio.eprintln("falq: cannot open ${path}")
             .None
@@ -964,7 +1000,7 @@ priv fn cli_open_db() -> Option<std.sync.Shared<std.sync.Mutex<store.Store>>> ne
 }
 
 /// `falq mcp [list] [--json]`, `falq mcp reload` and `falq mcp auth <server>`.
-pub fn run_cli_mcp(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+pub fn run_cli_mcp(args: [str]) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
     let pos = cli_positionals(args)
     let specs = match configured_mcp_specs(falq_mcp_path()) {
         .Ok(v) => v
@@ -1010,20 +1046,39 @@ priv struct McpServerLine {
 }
 
 /// Connects every server now and stores its tools. A running server notices changes of `mcp.json` by itself.
-priv fn mcp_reload(specs: Vec<(str, agent.McpServerSpec)>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
-    let .Some(db) = move cli_open_db() else { return 1u8 }
-    defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
-    let servers = specs.len()
-    let state = std.sync.Shared.new_mutex<agent.McpClientState>(agent.McpClientState.new(specs.clone()))
-    defer { std.sync.Shared.release_mutex_with<agent.McpClientState>(move state) { move st => st.close_all() } }
-    connect_mcp_servers(state, db, resolve_vault_key_bytes().view_of(), cli_fetch_config())
-    let tools = std.sync.Shared.with_mutex<agent.McpClientState, u64>(state) { mut st => st.all_synced_tools().len() }
-    cli_status(cli_print("${servers} server(s), ${tools} tool(s)\n"))
+priv fn mcp_reload(specs: Vec<(str, agent.McpServerSpec)>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let path = falq_db_path()
+    let ran: Result<u8, sql.Error> = try {
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions {}) } {
+            let db_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move db_pool)
+            scope {
+                let t_db = fork { store.serve_falq_db(db_pool, 1u64) }
+                defer { store.falq_db_pool_stop(db_pool); std.tasks.Task.join_ok(move t_db) }
+                provide { store.FalqDbLive(db_pool) } {
+                    let db = store.Store.open(path)?
+                    let servers = specs.len()
+                    let state = std.sync.Shared.new_mutex<agent.McpClientState>(agent.McpClientState.new(specs.clone()))
+                    defer { std.sync.Shared.release_mutex_with<agent.McpClientState>(move state) { move st => st.close_all() } }
+                    connect_mcp_servers(state, db, resolve_vault_key_bytes().view_of(), cli_fetch_config())
+                    let tools = std.sync.Shared.with_mutex<agent.McpClientState, u64>(state) { mut st => st.all_synced_tools().len() }
+                    cli_status(cli_print("${servers} server(s), ${tools} tool(s)\n"))
+                }
+            }
+        }
+    }
+    match ran {
+        .Ok(code) => code
+        .Err(_) => {
+            std.sys.Stdio.eprintln("falq: cannot open ${path}")
+            1u8
+        }
+    }
 }
 
 /// Logs in to an HTTP server. The browser may be on another machine and no server need run here, so the user pastes
 /// the address the login ended at, or just its code.
-priv fn mcp_auth(specs: Vec<(str, agent.McpServerSpec)>, server: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+priv fn mcp_auth(specs: Vec<(str, agent.McpServerSpec)>, server: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     let .Some(key) = cli_vault_key() else { return 1u8 }
     let private = allow_private_ips()
     let fetch = http.ClientFetchConfig { allow_http: private, allow_private_ips: private }
@@ -1032,8 +1087,31 @@ priv fn mcp_auth(specs: Vec<(str, agent.McpServerSpec)>, server: str, args: [str
         redirect_uri: cli_flag_value(args, "--redirect-uri") ?? "http://127.0.0.1:4243/api/v1/mcp/${server}/oauth/callback",
         scope: cli_flag_value(args, "--scope") ?? "",
     }
-    let .Some(db) = move cli_open_db() else { return 1u8 }
-    defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    let path = falq_db_path()
+    let ran: Result<u8, sql.Error> = try {
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions {}) } {
+            let db_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move db_pool)
+            scope {
+                let t_db = fork { store.serve_falq_db(db_pool, 1u64) }
+                defer { store.falq_db_pool_stop(db_pool); std.tasks.Task.join_ok(move t_db) }
+                provide { store.FalqDbLive(db_pool) } {
+                    let db = store.Store.open(path)?
+                    mcp_auth_with_db(specs, server, body, fetch, db, key)
+                }
+            }
+        }
+    }
+    match ran {
+        .Ok(code) => code
+        .Err(_) => {
+            std.sys.Stdio.eprintln("falq: cannot open ${path}")
+            1u8
+        }
+    }
+}
+
+priv fn mcp_auth_with_db(specs: Vec<(str, agent.McpServerSpec)>, server: str, body: McpOAuthStartBody, fetch: http.ClientFetchConfig, db: store.Store, key: Vec<u8>) -> u8 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
     provide { http.DnsLookup, http.ClientFetch(fetch) } {
         let planned: Result<agent.McpOAuthPending, agent.McpError> = try plan_mcp_oauth(specs.view_of(), server, body, fetch)
         let p = match planned {
@@ -1088,7 +1166,7 @@ priv fn cli_read_line() -> str needs { std.sys.Stdio } {
 
 /// `falq vault [list]`, `falq vault set <key>` with the value on stdin, and `falq vault delete <key>`. Values are never
 /// printed, and never taken from the command line, which other users can see.
-pub fn run_cli_vault(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+pub fn run_cli_vault(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let usage = "usage: falq vault [list] | falq vault set <key> < value | falq vault delete <key>"
     let pos = cli_positionals(args)
     let verb = pos.get_cloned(0u64) ?? "list"
@@ -1097,27 +1175,46 @@ pub fn run_cli_vault(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         return cli_usage(usage)
     }
     let key: Vec<u8> = if verb == "set" { cli_vault_key() ?? return 1u8 } else { [] }
-    let .Some(db) = move cli_open_db() else { return 1u8 }
-    defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
-    match verb {
-        "set" => {
-            let value = cli_read_line()
-            if value.is_empty() {
-                return cli_usage(usage)
+    let db_path = falq_db_path()
+    let res = try {
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions {}) } {
+            let db_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move db_pool)
+            scope {
+                let t_db = fork { store.serve_falq_db(db_pool, 1u64) }
+                defer { store.falq_db_pool_stop(db_pool); std.tasks.Task.join_ok(move t_db) }
+                provide { store.FalqDbLive(db_pool) } {
+                    let .Some(db) = move cli_open_db() else { return 1u8 }
+                    match verb {
+                        "set" => {
+                            let value = cli_read_line()
+                            if value.is_empty() {
+                                return cli_usage(usage)
+                            }
+                            let r = seal_secret(db, key.view_of(), name, value)
+                            if !r.ok { std.sys.Stdio.eprintln("falq: ${r.error}") }
+                            cli_status(r.ok)
+                        }
+                        "delete" => {
+                            let done = store.run_store< bool>(db) { mut s => (try s.vault_del(name)).is_ok() }
+                            cli_status(done)
+                        }
+                        _ => {
+                            let names = store.run_store< Vec<str>>(db) { mut s => s.vault_list_prefix("") ?? [] }
+                            let text = ""
+                            for n in names { text.push("${n}\n") }
+                            cli_status(cli_print(text))
+                        }
+                    }
+                }
             }
-            let r = seal_secret(db, key.view_of(), name, value)
-            if !r.ok { std.sys.Stdio.eprintln("falq: ${r.error}") }
-            cli_status(r.ok)
         }
-        "delete" => {
-            let done = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s => (try s.vault_del(name)).is_ok() }
-            cli_status(done)
-        }
-        _ => {
-            let names = std.sync.Shared.with_mutex<store.Store, Vec<str>>(db) { mut s => s.vault_list_prefix("") ?? [] }
-            let text = ""
-            for n in names { text.push("${n}\n") }
-            cli_status(cli_print(text))
+    }
+    match res {
+        .Ok(code) => code
+        .Err(e) => {
+            std.sys.Stdio.eprintln("falq: cannot open ${db_path}: ${std.text.show(e)}")
+            1u8
         }
     }
 }

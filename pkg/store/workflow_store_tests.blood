@@ -2,7 +2,7 @@
 /// LIFO saga compensations, routine schedule extensions, and webhook dedupe.
 namespace store
 
-priv fn wf_test_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+priv fn wf_test_store() -> Store needs { FalqDb, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let st = Store.open_memory()?
     errdefer Store.close(move st)
     st.ensure_workflow_engine_schema()?
@@ -10,7 +10,16 @@ priv fn wf_test_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsq
 }
 
 test "workflow_store schema is idempotent and preserves rows" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = wf_test_store()?
         defer Store.close(move st)
         st.wf_upsert_run(WfRunRow {
@@ -24,10 +33,21 @@ test "workflow_store schema is idempotent and preserves rows" {
         let loaded = st.wf_get_run("run-1")?
         assert loaded is .Some(r) && r.workflow == "deploy" && r.title == "Deploy v1"
     }
+        }
+    }
 }
 
 test "workflow_store run idempotency dedup, child runs, list filtering, and cascade delete" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = wf_test_store()?
         defer Store.close(move st)
 
@@ -98,10 +118,21 @@ test "workflow_store run idempotency dedup, child runs, list filtering, and casc
         assert st.wf_get_run("run-a")?.is_none()
         assert st.wf_list_steps("run-a")?.is_empty()
     }
+        }
+    }
 }
 
 test "workflow_store step memoization round-trip and ordering" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = wf_test_store()?
         defer Store.close(move st)
 
@@ -149,10 +180,21 @@ test "workflow_store step memoization round-trip and ordering" {
         let steps = st.wf_list_steps("run-s")?
         assert steps.len() == 2u64 && steps[0].step_name == "first" && steps[1].step_name == "second"
     }
+        }
+    }
 }
 
 test "workflow_store deferreds resolve exactly once and support token lookup" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = wf_test_store()?
         defer Store.close(move st)
 
@@ -191,10 +233,21 @@ test "workflow_store deferreds resolve exactly once and support token lookup" {
         assert after is .Some(d2) && d2.exit_status == "resolved" && d2.exit_json == "{\"approved\":true}" && d2.resolved_at_ms == 700i64
         assert st.wf_list_open_questions(10i64)?.is_empty()
     }
+        }
+    }
 }
 
 test "workflow_store claim_due_clocks fires each clock atomically once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = wf_test_store()?
         defer Store.close(move st)
 
@@ -232,10 +285,21 @@ test "workflow_store claim_due_clocks fires each clock atomically once" {
         assert batch2.len() == 1u64 && batch2[0].run_id == "r3" && batch2[0].fired
         assert st.wf_claim_due_clocks(9999i64, 10i64)?.is_empty()
     }
+        }
+    }
 }
 
 test "workflow_store FIFO concurrency pool acquire, ahead counts, and release wakeups" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = wf_test_store()?
         defer Store.close(move st)
 
@@ -273,10 +337,21 @@ test "workflow_store FIFO concurrency pool acquire, ahead counts, and release wa
         assert st.wf_pool_release("gpu", "r3", "train", 70i64)?.is_none()
         assert st.wf_pool_release("gpu", "r4", "train", 80i64)?.is_none()
     }
+        }
+    }
 }
 
 test "workflow_store LIFO saga compensations push, list, and mark" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = wf_test_store()?
         defer Store.close(move st)
 
@@ -314,10 +389,21 @@ test "workflow_store LIFO saga compensations push, list, and mark" {
         let remaining = st.wf_list_pending_compensations_lifo("run-saga")?
         assert remaining.len() == 1u64 && remaining[0].id == id1
     }
+        }
+    }
 }
 
 test "workflow_store counts needs_you, active, and total accurately" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = wf_test_store()?
         defer Store.close(move st)
 
@@ -343,10 +429,21 @@ test "workflow_store counts needs_you, active, and total accurately" {
         let c2 = st.wf_counts()?
         assert c2.needs_you == 1i64 && c2.active == 3i64 && c2.total == 4i64
     }
+        }
+    }
 }
 
 test "workflow_store routine_schedule_ext round-trip and list" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = wf_test_store()?
         defer Store.close(move st)
 
@@ -382,10 +479,21 @@ test "workflow_store routine_schedule_ext round-trip and list" {
         let all = st.list_routine_schedule_exts()?
         assert all.len() == 2u64 && all[0].routine_id == "rt-0" && all[1].routine_id == "rt-1"
     }
+        }
+    }
 }
 
 test "workflow_store webhook_dedupe replay, coalesce window, and expiration pruning" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = wf_test_store()?
         defer Store.close(move st)
 
@@ -404,5 +512,7 @@ test "workflow_store webhook_dedupe replay, coalesce window, and expiration prun
         assert pruned == 1i64
         assert !st.check_and_record_webhook_dedupe("wh-1", "coalesce", "deliv-1", 6500i64, 2000i64)?
         assert st.prune_expired_webhook_dedupe(7000i64)? == 1i64
+    }
+        }
     }
 }

@@ -2,7 +2,16 @@
 namespace store
 
 test "guest shares create, lookup by token hash, list, and revoke" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = Store.open_memory()?
         defer Store.close(move st)
 
@@ -57,10 +66,21 @@ test "guest shares create, lookup by token hash, list, and revoke" {
         let revoked_row = st.get_guest_share_by_token_hash("hash-a")?
         assert revoked_row is .Some(r) && r.revoked
     }
+        }
+    }
 }
 
 test "guest messages add, list by thread and status, update status, and cascade on delete_thread" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = Store.open_memory()?
         defer Store.close(move st)
 
@@ -120,5 +140,7 @@ test "guest messages add, list by thread and status, update status, and cascade 
         assert st.list_guest_shares("t1")?.is_empty()
         assert st.list_guest_messages("t1")?.is_empty()
         assert st.list_guest_messages("t2")?.len() == 1u64
+    }
+        }
     }
 }

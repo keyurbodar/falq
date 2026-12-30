@@ -70,8 +70,8 @@ priv fn worktree_args_ok(body: WorktreeRequest) -> bool {
 }
 
 /// The project a request is about: the one it names, or the one on this machine whose directory is the repository.
-priv fn worktree_project(fx: FalqRuntime, body: WorktreeRequest) -> Option<store.ProjectRow> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Option<store.ProjectRow>>(fx.db) { mut s =>
+priv fn worktree_project(fx: FalqRuntime, body: WorktreeRequest) -> Option<store.ProjectRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<store.ProjectRow>>(fx.db) { mut s =>
         if !body.project_id.is_empty() { return s.get_project(body.project_id) ?? .None }
         for p in s.list_projects() ?? [] {
             if p.machine_id == "local" && canonical_repo(p.cwd) == canonical_repo(body.repo_dir) { return .Some(p.clone()) }
@@ -82,7 +82,7 @@ priv fn worktree_project(fx: FalqRuntime, body: WorktreeRequest) -> Option<store
 
 /// Makes the worktree `body` asks for, or takes the one that is there, and starts its setup script when it is new or its
 /// last setup did not get to the end.
-priv fn add_worktree(fx: FalqRuntime, terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, body: WorktreeRequest) -> WorktreeReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
+priv fn add_worktree(fx: FalqRuntime, terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>, body: WorktreeRequest) -> WorktreeReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
     if !worktree_args_ok(body) || (body.path.is_empty() && body.branch.is_empty()) {
         return refused_worktree("invalid worktree arguments")
     }
@@ -150,7 +150,7 @@ priv fn checkout_worktree(fx: FalqRuntime, repo: str, path: str, body: WorktreeR
 }
 
 /// Removes a worktree in which nothing runs. One with uncommitted or untracked files stays unless `force` is set.
-priv fn drop_worktree(fx: FalqRuntime, body: WorktreeRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn drop_worktree(fx: FalqRuntime, body: WorktreeRequest) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !worktree_args_ok(body) || body.path.is_empty() {
         return OkReply { ok: false, error: "invalid worktree arguments" }
     }
@@ -182,7 +182,7 @@ priv const TASK_SETUP_LOOK_NS: u64 = 250_000_000u64
 
 /// Runs the setup script of the project in the new worktree of a task, before the task works in it. A script that fails is
 /// announced and stops nothing; it is run again when the task has its next turn.
-priv fn set_up_task_worktree(fx: FalqRuntime, job: agent.TurnJob, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv fn set_up_task_worktree(fx: FalqRuntime, job: agent.TurnJob, path: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     if turn_note(fx, job.thread_id, NOTE_SETUP_DUE) is .None {
         return
     }
@@ -200,7 +200,7 @@ priv fn set_up_task_worktree(fx: FalqRuntime, job: agent.TurnJob, path: str) nee
     }
     // Also execute `falq.yaml` setup commands ONLY when explicitly approved via `POST /api/v1/worktrees/layout/approve`.
     let canonical_repo = (try std.sys.Fs.resolve(repo)).ok() ?? repo.clone()
-    let approved_raw = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+    let approved_raw = store.run_store< Option<str>>(fx.db) { mut s =>
         (try s.get_meta("worktree_layout_approved:${canonical_repo}")).ok() ?? .None
     }
     if approved_raw is .Some(raw_json) && !raw_json.trim().is_empty() {
@@ -228,7 +228,7 @@ priv fn set_up_task_worktree(fx: FalqRuntime, job: agent.TurnJob, path: str) nee
             }
         }
     }
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+    store.run_store< ()>(fx.db) { mut s =>
         while (s.recv_workflow_mail(job.thread_id, NOTE_SETUP_DUE) ?? .None) is .Some(_) {}
     }
 }

@@ -208,8 +208,8 @@ priv fn pc_data_dir(fx: FalqRuntime) -> str {
     if dir.is_empty() { default_ext_data_dir(fx.home_dir) } else { dir }
 }
 
-priv fn pc_load_catalogs(fx: FalqRuntime) -> Vec<PluginCatalogSource> needs { std.sys.Fs } {
-    let raw: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+priv fn pc_load_catalogs(fx: FalqRuntime) -> Vec<PluginCatalogSource> needs { store.FalqDb, std.sys.Fs } {
+    let raw: Option<str> = store.run_store< Option<str>>(fx.db) { mut s =>
         (try s.get_meta(PLUGIN_CATALOGS_META_KEY)).ok() ?? .None
     }
     let text = raw ?? ""
@@ -221,9 +221,9 @@ priv fn pc_load_catalogs(fx: FalqRuntime) -> Vec<PluginCatalogSource> needs { st
     }
 }
 
-priv fn pc_save_catalogs(fx: FalqRuntime, catalogs: Vec<PluginCatalogSource>) -> Result<(), str> needs { std.sys.Fs } {
+priv fn pc_save_catalogs(fx: FalqRuntime, catalogs: Vec<PluginCatalogSource>) -> Result<(), str> needs { store.FalqDb, std.sys.Fs } {
     let encoded = std.json.encode(catalogs)
-    std.sync.Shared.with_mutex<store.Store, Result<(), str>>(fx.db) { mut s =>
+    store.run_store< Result<(), str>>(fx.db) { mut s =>
         match try s.set_meta(PLUGIN_CATALOGS_META_KEY, encoded) {
             .Ok(()) => .Ok(())
             .Err(e) => .Err(std.text.show(e))
@@ -420,7 +420,7 @@ priv fn pc_json_raw_response(status: u16, json_text: str) -> http.Response {
 
 // ---- Handlers: Git-Based Plugin Catalogs ----
 
-priv fn handle_catalogs_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+priv fn handle_catalogs_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let catalogs = pc_load_catalogs(fx)
     let all_entries: Vec<PluginCatalogEntry> = []
     for c in catalogs {
@@ -435,7 +435,7 @@ priv fn handle_catalogs_list(fx: FalqRuntime) -> http.Response needs { std.sys.F
     })
 }
 
-priv fn handle_catalogs_add(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn handle_catalogs_add(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let body = match pc_parse_body_json(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -512,7 +512,7 @@ priv fn handle_catalogs_add(fx: FalqRuntime, req: http.Request) -> http.Response
     http.Response.json(200u16, PluginCatalogAddReply { ok: true, catalog: src })
 }
 
-priv fn handle_catalogs_delete(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_catalogs_delete(fx: FalqRuntime, id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     if !pc_is_safe_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid catalog id")
     }
@@ -535,7 +535,7 @@ priv fn handle_catalogs_delete(fx: FalqRuntime, id: str) -> http.Response needs 
     http.Response.json(200u16, PluginCatalogDeleteReply { ok: true, deleted: id.clone() })
 }
 
-priv fn handle_catalogs_refresh(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn handle_catalogs_refresh(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let body = match pc_parse_body_json(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -569,7 +569,7 @@ priv fn handle_catalogs_refresh(fx: FalqRuntime, req: http.Request) -> http.Resp
     })
 }
 
-priv fn handle_catalogs_install(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv fn handle_catalogs_install(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let body = match pc_parse_body_json(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -855,7 +855,7 @@ priv fn handle_ext_panel_check(fx: FalqRuntime, req: http.Request, id: str) -> h
 
 // ---- Handler: WCAG 2-Token Auto-Derived Theme Engine API ----
 
-priv fn handle_theme_derive(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_theme_derive(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let body = match pc_parse_body_json(req) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -961,7 +961,7 @@ pub fn dispatch_plugin_catalog_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_PLUGIN_CATALOGS_LIST => .Some(handle_catalogs_list(fx))
         ROUTE_PLUGIN_CATALOGS_ADD => .Some(handle_catalogs_add(fx, req))

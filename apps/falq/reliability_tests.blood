@@ -1,7 +1,7 @@
 /// Unit & HTTP tests for Wave D Reliability, Host Boundary, Hibernation, Stall Watchdog, and Session Search (`reliability_api.blood`).
 namespace falq
 
-priv layer ReliabilityTestApp(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, http.SseHub, agent.LiveFanout } {
+priv layer ReliabilityTestApp(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, http.SseHub, agent.LiveFanout } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_reliability_routes(mut b, http.RoutePolicy {})?
     }
@@ -48,19 +48,27 @@ test "reliability write_hook_endpoint_env atomically writes restart-safe endpoin
 }
 
 test "reliability hibernation policy clamping and 7-gate sweep" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-hibernation")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let now_ms = 1_750_000_000_000i64
         let old_ms = now_ms - 45i64 * 60_000i64 // 45m ago
         let recent_ms = now_ms - 5i64 * 60_000i64 // 5m ago
 
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s =>
+        store.run_store< ()>(shared) { mut s =>
             // Eligible thread (passes all 7 gates)
             s.upsert_thread(make_test_thread("t-eligible", "Eligible", "/repo", "claude", "local", "done", old_ms, old_ms, old_ms - 1000i64))?
             // Gate 1 fail: running
@@ -93,7 +101,7 @@ test "reliability hibernation policy clamping and 7-gate sweep" {
             })?
             // Gate 7 fail: keystrokes/visit after done
             s.upsert_thread(make_test_thread("t-typed", "TypedAfterDone", "/repo", "pi", "local", "done", old_ms, old_ms, old_ms + 5000i64))?
-            let _ = s.db.exec("UPDATE threads SET last_visited_at_ms = ${old_ms + 5000i64}, last_run_completed_at_ms = ${old_ms} WHERE id = 't-typed'")?
+            let _ = store.db_exec("UPDATE threads SET last_visited_at_ms = ${old_ms + 5000i64}, last_run_completed_at_ms = ${old_ms} WHERE id = 't-typed'")?
             // Host boundary fail: remote thread whose host is unreachable -> ALWAYS unverifiable (never exited)
             s.upsert_thread(make_test_thread("t-remote-unreach", "RemoteUnreachable", "/srv/repo", "claude", "vps-unreach-1", "done", old_ms, old_ms, old_ms - 1000i64))?
         }
@@ -172,19 +180,29 @@ test "reliability hibernation policy clamping and 7-gate sweep" {
             assert slb.contains("\"t-remote-unreach\"") && slb.contains("\"t-eligible\"")
         }
     }
+        }
+    }
 }
 
 test "reliability hang diagnostics bounded 50-entry ring buffer, cross-host session search, and 3-state host boundary" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-rel-diag")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let now_ms = 1_750_000_000_000i64
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s =>
+        store.run_store< ()>(shared) { mut s =>
             s.upsert_thread(make_test_thread("t-vps", "Deploy Kubernetes Ingress", "/srv/infra", "codex", "vps-eu-1", "done", now_ms, now_ms, 0i64))?
             s.append_event(store.EventRow {
                 id: "ev-1",
@@ -222,14 +240,13 @@ test "reliability hang diagnostics bounded 50-entry ring buffer, cross-host sess
             let hb = hangs.body_text()?
             assert hb.contains("\"count\":50") && hb.contains("\"h-55\"") && !hb.contains("\"h-1\"")
 
-            // Verify hangs persisted in <data_dir>/telemetry.db and falq.db meta was untouched
-            let telemetry_db_path = "${home}/.falq/telemetry.db"
-            assert std.sys.Fs.exists(telemetry_db_path)?
-            let ts = store.TelemetryStore.open(telemetry_db_path)?
-            defer store.TelemetryStore.close(move ts)
-            let db_hangs = ts.list_hangs(50i64)?
+            // Verify hangs persisted in <data_dir>/telemetry.kv and falq.db meta was untouched
+            assert std.sys.Fs.exists("${home}/.falq/telemetry.kv")?
+            let db_hangs = std.sync.Shared.with_mutex<Option<store.TelemetryStore>, Vec<store.HangEventRow>>(fx.telemetry_db) { mut slot =>
+                if slot is .Some(ts) { ts.list_hangs(50i64) ?? [] } else { [] }
+            }
             assert db_hangs.len() == 50u64
-            let meta_untouched: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(shared) { mut s =>
+            let meta_untouched: Option<str> = store.run_store< Option<str>>(shared) { mut s =>
                 (try s.get_meta("hang_incidents_json")).ok() ?? .None
             }
             assert meta_untouched is .None
@@ -275,12 +292,22 @@ test "reliability hang diagnostics bounded 50-entry ring buffer, cross-host sess
             assert cm.contains("\"allows_respawn\":false") && cm.contains("\"allows_cleanup\":false")
         }
     }
+        }
+    }
 }
 
 test "reliability hang diagnostics falls back to meta when data_dir is empty" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-mem")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -302,6 +329,8 @@ test "reliability hang diagnostics falls back to meta when data_dir is empty" {
             assert hangs.status == 200u16 && hangs.body_text()?.contains("\"h-mem-1\"")
         }
     }
+        }
+    }
 }
 
 priv layer BoundaryStubTools: agent.ToolRunner {
@@ -311,9 +340,17 @@ priv layer BoundaryStubTools: agent.ToolRunner {
 }
 
 test "reliability tools_layer blocks local bash and read_file fallback when turn targets remote machine" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, agent.Embedder.None, BoundaryStubTools } {
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, agent.Embedder.None, BoundaryStubTools , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-host")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -345,6 +382,8 @@ test "reliability tools_layer blocks local bash and read_file fallback when turn
                 args_json: "{\"path\":\"/etc/hosts\"}",
             })
             assert read_res is .Err(e) && e.message.contains("execution host boundary violation")
+        }
+    }
         }
     }
 }

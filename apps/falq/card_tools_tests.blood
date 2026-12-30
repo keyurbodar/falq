@@ -2,7 +2,7 @@
 namespace falq
 
 /// The claims of the running turn `turn:p`, with its token's round trip.
-priv fn card_claims(fx: FalqRuntime, options: agent.TurnOptions) -> OrchestratorClaims needs { std.sys.Fs, std.sys.Clock } fails { std.NotFound } {
+priv fn card_claims(fx: FalqRuntime, options: agent.TurnOptions) -> OrchestratorClaims needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { std.NotFound } {
     add_thread(fx, "p")
     let _ = submit_turn(fx, caller_job(options))
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.listen_port) { p => p.store(4242u64, std.sync.Ordering.Release) }
@@ -13,7 +13,7 @@ priv fn card_claims(fx: FalqRuntime, options: agent.TurnOptions) -> Orchestrator
 }
 
 /// The cards of thread `p`, once there is one of `kind`.
-priv fn wait_card(fx: FalqRuntime, kind: str, other_than: str = "") -> PendingCard needs { std.sys.Fs } {
+priv fn wait_card(fx: FalqRuntime, kind: str, other_than: str = "") -> PendingCard needs { store.FalqDb, std.sys.Fs } {
     let pause = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move pause)
     for _ in 0u64..1000u64 {
@@ -26,7 +26,16 @@ priv fn wait_card(fx: FalqRuntime, kind: str, other_than: str = "") -> PendingCa
 priv fn secret_answer(card: PendingCard, key: str, value: str) -> SecretAnswerRequest { SecretAnswerRequest { call_id: card.call_id.clone(), key: key.clone(), value: value.clone() } }
 
 test "every harness is offered the cards and the todo list once each, a subagent is not, and nobody approves them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -45,16 +54,27 @@ test "every harness is offered the cards and the todo list once each, a subagent
             assert !read.is_error && read.text.contains("Paint it") && read.text.contains("in_progress")
             assert OrchestratorDispatch.call_tool(claims, "todo_write", "{\"items\":3}").is_error
         }
-        let kept = std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(fx.db) { mut s => s.list_todos("p") ?? [] }
+        let kept = store.run_store< Vec<store.TodoRow>>(fx.db) { mut s => s.list_todos("p") ?? [] }
         assert kept.len() == 1u64 && kept[0].content == "Paint it"
         assert frames_of(fx.hub, "p", "todo_updated").len() == 1u64
         assert waiting_card(fx, "p", "approval", "") is .None
         assert orchestrator_access(fx, caller_job(agent.TurnOptions { allowed_tools: ["ask_user"] }), false) is .Some(_)
     }
+        }
+    }
 }
 
 test "a question over MCP shows a card and answers with what the person said, while the turn runs on" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -81,10 +101,21 @@ test "a question over MCP shows a card and answers with what the person said, wh
         assert shown.len() == 3u64 && shown[0].data.contains("\"options\":[\"yes\",\"no\"]") && shown[0].data.contains("\"turn_id\":\"turn:p\"")
         assert frames_of(fx.hub, "p", "request_resolved").len() == 3u64 && waiting_card(fx, "p", "question", "") is .None
     }
+        }
+    }
 }
 
 test "a secret over MCP goes into the vault and never into the reply, multi-field emits one atomic card, and may be declined" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -130,7 +161,7 @@ test "a secret over MCP goes into the vault and never into the reply, multi-fiel
             assert !open_secret(fx.db, vault_key, "db.note").found
 
             // Verify reload persistence in turn_items (kind "secret") keeps url/placeholder/delivery/fields without leaking secrets.
-            let secret_items = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(fx.db) { mut s =>
+            let secret_items = store.run_store< Vec<store.TurnItemRow>>(fx.db) { mut s =>
                 [i.clone() for i in s.list_turn_items("p") ?? [] if i.kind == "secret"]
             }
             assert secret_items.len() == 2u64
@@ -160,10 +191,21 @@ test "a secret over MCP goes into the vault and never into the reply, multi-fiel
             assert gone.is_error && gone.text.contains(agent.CANCELLED_TOOL_OUTPUT)
         }
     }
+        }
+    }
 }
 
 test "ask_user supports multi-question wizard JSON alongside legacy question/options" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -188,10 +230,21 @@ test "ask_user supports multi-question wizard JSON alongside legacy question/opt
             assert q_inner.get("questions")?.is_array()
         }
     }
+        }
+    }
 }
 
 test "propose_plan persists proposed_plan item, flags thread, publishes live event, and survives turn settle" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -201,9 +254,9 @@ test "propose_plan persists proposed_plan item, flags thread, publishes live eve
             let reply = OrchestratorDispatch.call_tool(claims, "propose_plan", "{\"markdown\":\"# Migration Plan\\n- Step 1\\n- Step 2\",\"title\":\"Migration Plan\"}")
             assert !reply.is_error && reply.text.contains("\"ok\":true") && reply.text.contains("\"plan_id\":")
         }
-        let row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("p") ?? .None }
+        let row = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("p") ?? .None }
         assert row is .Some(r) && r.has_proposed_plan
-        let items = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(fx.db) { mut s =>
+        let items = store.run_store< Vec<store.TurnItemRow>>(fx.db) { mut s =>
             [i.clone() for i in s.list_turn_items("p") ?? [] if i.kind == "proposed_plan"]
         }
         assert items.len() == 1u64 && items[0].content.contains("Migration Plan") && items[0].meta_json.contains("\"open\":false") && items[0].meta_json.contains("\"title\":\"Migration Plan\"")
@@ -213,13 +266,24 @@ test "propose_plan persists proposed_plan item, flags thread, publishes live eve
         // Verify commit_result preserves has_proposed_plan = true for the turn that called propose_plan.
         let ended = commit_result(fx, caller_job(agent.TurnOptions {}), .Ok(agent.TurnOutcome { text: "Ready for review.", steps: 1u64, usage: agent.TokenUsage {}, messages: [] }), false, "", agent.TokenUsage {})
         assert ended.has_proposed_plan
-        let after = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("p") ?? .None }
+        let after = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("p") ?? .None }
         assert after is .Some(r) && r.has_proposed_plan
+    }
+        }
     }
 }
 
 test "approval cards and turn_items carry call_id, tool, args, and derived request_kind" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -228,7 +292,7 @@ test "approval cards and turn_items carry call_id, tool, args, and derived reque
         let job = agent.TurnJob { turn_id: "turn:a", thread_id: "a", op_id: "op-a", prompt: "go" }
         let _ = submit_turn(fx, job)
         let _ = fx.turns.claim_turn("turn:a")
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => s.start_durable_turn("turn:a", 1i64, wall_ms()) ?? false }
+        let _ = store.run_store< bool>(fx.db) { mut s => s.start_durable_turn("turn:a", 1i64, wall_ms()) ?? false }
         let done = scope {
             let ask = fork {
                 let inner = FalqRuntime.from_cell(cell)
@@ -255,15 +319,26 @@ test "approval cards and turn_items carry call_id, tool, args, and derived reque
         assert done == (true, true)
         let evs = frames_of(fx.hub, "a", "confirm_requested")
         assert evs.len() == 1u64 && evs[0].data.contains("\"args\":") && evs[0].data.contains("\"request_kind\":\"file-change\"")
-        let items = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(fx.db) { mut s =>
+        let items = store.run_store< Vec<store.TurnItemRow>>(fx.db) { mut s =>
             [i.clone() for i in s.list_turn_items("a") ?? [] if i.kind == "approval"]
         }
         assert items.len() == 1u64 && items[0].meta_json.contains("\"request_kind\":\"file-change\"") && items[0].meta_json.contains("\"args\":")
     }
+        }
+    }
 }
 
 test "request_machine_link and request_thread_handoff work end to end over HTTP routes and update turn_items" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.from_cell(f.cell)
@@ -304,7 +379,7 @@ test "request_machine_link and request_thread_handoff work end to end over HTTP 
             assert frames_of(fx.hub, "p", "link_requested").len() == 1u64
             let link_resolved = frames_of(fx.hub, "p", "card_resolved")
             assert link_resolved.len() == 1u64 && link_resolved[0].data.contains("\"kind\":\"link\"") && link_resolved[0].data.contains("env-vps-1")
-            let link_items = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(f.db) { mut s =>
+            let link_items = store.run_store< Vec<store.TurnItemRow>>(f.db) { mut s =>
                 [i.clone() for i in s.list_turn_items("p") ?? [] if i.kind == "link_request"]
             }
             assert link_items.len() == 1u64 && link_items[0].meta_json.contains("\"status\":\"linked\"") && link_items[0].meta_json.contains("env-vps-1")
@@ -328,16 +403,27 @@ test "request_machine_link and request_thread_handoff work end to end over HTTP 
             assert frames_of(fx.hub, "p", "handoff_requested").len() == 1u64
             let all_resolved = frames_of(fx.hub, "p", "card_resolved")
             assert all_resolved.len() == 2u64 && all_resolved[1].data.contains("\"kind\":\"handoff\"") && all_resolved[1].data.contains("ho-42")
-            let ho_items = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(f.db) { mut s =>
+            let ho_items = store.run_store< Vec<store.TurnItemRow>>(f.db) { mut s =>
                 [i.clone() for i in s.list_turn_items("p") ?? [] if i.kind == "handoff_request"]
             }
             assert ho_items.len() == 1u64 && ho_items[0].meta_json.contains("\"status\":\"accepted\"") && ho_items[0].meta_json.contains("ho-42")
         }
     }
+        }
+    }
 }
 
 test "bootstrap includes pending cards of all kinds from child subagent threads" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -352,7 +438,7 @@ test "bootstrap includes pending cards of all kinds from child subagent threads"
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "parent-t", "/tmp")?
-            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+            store.run_store< ()>(f.db) { mut s =>
                 let _ = (try s.upsert_thread(store.ThreadRow {
                     id: "child-t", title: "Subagent", cwd: "/tmp", model: "", harness: "adk", machine_id: "local",
                     interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "",
@@ -377,6 +463,8 @@ test "bootstrap includes pending cards of all kinds from child subagent threads"
             assert child_cards == ["approval", "secret", "question", "link", "handoff"]
         }
     }
+        }
+    }
 }
 
 priv layer AuthFailMcpTools: agent.McpTools {
@@ -392,7 +480,16 @@ priv layer AuthFailMcpTools: agent.McpTools {
 }
 
 test "MCP gateway, OAuth start/complete routes, and 401 mcp_sign_in_requested event work end to end" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-mcp-oauth-card")?
@@ -460,16 +557,27 @@ test "MCP gateway, OAuth start/complete routes, and 401 mcp_sign_in_requested ev
                 && sign_in_evs[0].data.contains("\"call_id\":\"call-401\"")
                 && sign_in_evs[0].data.contains("\"server\":\"linear\"")
                 && sign_in_evs[0].data.contains("\"requested\":true")
-            let sign_in_items = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(f.db) { mut s =>
+            let sign_in_items = store.run_store< Vec<store.TurnItemRow>>(f.db) { mut s =>
                 [i.clone() for i in s.list_turn_items("m1") ?? [] if i.kind == "mcp_sign_in"]
             }
             assert sign_in_items.len() == 1u64 && sign_in_items[0].name == "linear" && sign_in_items[0].meta_json.contains("\"requested\":true")
         }
     }
+        }
+    }
 }
 
 test "an answer that comes after the call gave up is there for the same call made again" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -489,10 +597,21 @@ test "an answer that comes after the call gave up is there for the same call mad
         }
         for id in busy { end_wait(fx, id) }
     }
+        }
+    }
 }
 
 test "an answer reaches every call that waited for it, and no call made after it was taken" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -520,6 +639,8 @@ test "an answer reaches every call that waited for it, and no call made after it
         forget_answers(fx, "turn:p", card.call_id)
         for _ in 0u64..2u64 { assert card_answer(fx, "turn:p", card.call_id, topic, before) == .Some("black") }
         assert card_answer(fx, "turn:p", card.call_id, topic, std.sys.Clock.now()) is .None
+    }
+        }
     }
 }
 

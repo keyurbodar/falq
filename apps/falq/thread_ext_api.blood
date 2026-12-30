@@ -177,8 +177,8 @@ priv fn wave2_str_list(obj: std.json.Value, key: str) -> Vec<str> {
     out
 }
 
-priv fn wave2_broadcast_thread_updated(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let published = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+priv fn wave2_broadcast_thread_updated(fx: FalqRuntime, thread_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let published = store.run_store< bool>(fx.db) { mut s =>
         if (s.get_thread(thread_id) ?? .None) is .Some(row) {
             publish_whole_thread(fx.hub, mut s, row)
             true
@@ -280,7 +280,7 @@ priv fn wave2_resolve_feedback_pending(
     fx: FalqRuntime,
     thread_id: str,
     body: std.json.Value,
-) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let req_call_id = wave2_str(body, "call_id")
     if req_call_id.is_empty() {
         req_call_id = wave2_str(body, "request_id")
@@ -295,7 +295,7 @@ priv fn wave2_resolve_feedback_pending(
     let answers_json = wave2_str(body, "answers_json")
     let dismissed = wave2_bool(body, "dismissed", false)
 
-    let (cards, raw_rows): (Vec<PendingCard>, Vec<store.PendingRequestRow>) = std.sync.Shared.with_mutex<store.Store, (Vec<PendingCard>, Vec<store.PendingRequestRow>)>(fx.db) { mut s =>
+    let (cards, raw_rows): (Vec<PendingCard>, Vec<store.PendingRequestRow>) = store.run_store< (Vec<PendingCard>, Vec<store.PendingRequestRow>)>(fx.db) { mut s =>
         let rows = s.list_pending_requests(thread_id) ?? []
         (cards_of(rows), rows)
     }
@@ -409,14 +409,14 @@ priv fn wave2_resolve_feedback_pending(
         if fx.turns.active_turn(thread_id) is .Some(active_turn) {
             let _ = agent.deliver_question_answer(fx.turns, fx.db, agent.parked_call(thread_id, active_turn, row.call_id), answer_text, wall_ms())
         }
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        store.run_store< ()>(fx.db) { mut s =>
             let _ = (try s.resolve_pending_request(row.call_id)).is_ok()
         }
         fx.turns.wake(thread_id)
     }
 }
 
-priv fn handle_wave2_thread_feedback_answer(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_wave2_thread_feedback_answer(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "thread id is required")
@@ -437,7 +437,7 @@ priv fn handle_wave2_thread_feedback_answer(fx: FalqRuntime, raw_id: str, req: h
     if stored_json.len() > WAVE2_MAX_META_JSON_BYTES {
         return http.Response.error_json(413u16, "payload_too_large", "feedback answer exceeds 64 KiB limit")
     }
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try s.set_meta("thread_feedback:${id}", stored_json)
     }
     if saved is .Err(e) {
@@ -450,7 +450,7 @@ priv fn handle_wave2_thread_feedback_answer(fx: FalqRuntime, raw_id: str, req: h
 
 // ---- 2. POST /api/v1/threads/{id}/handoff/adopt (10011) ----
 
-priv fn handle_wave2_thread_handoff_adopt(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_wave2_thread_handoff_adopt(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let source_id = raw_id.trim()
     if source_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "source thread id is required")
@@ -477,7 +477,7 @@ priv fn handle_wave2_thread_handoff_adopt(fx: FalqRuntime, raw_id: str, req: htt
     let harness_override = wave2_str(body, "harness")
     let machine_override = wave2_str(body, "machine_id")
 
-    let res: Result<store.ThreadRow, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<store.ThreadRow, bsqlite.Error>>(fx.db) { mut s =>
+    let res: Result<store.ThreadRow, sql.Error> = store.run_store< Result<store.ThreadRow, sql.Error>>(fx.db) { mut s =>
         try {
             let src = s.get_thread(source_id)?
             let existing_target = s.get_thread(target_id)?
@@ -553,7 +553,7 @@ priv fn handle_wave2_thread_handoff_adopt(fx: FalqRuntime, raw_id: str, req: htt
 
 // ---- 3. POST /api/v1/threads/{id}/mcp-app-context (10012) ----
 
-priv fn handle_wave2_thread_mcp_app_context(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+priv fn handle_wave2_thread_mcp_app_context(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let id = raw_id.trim()
     if id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "thread id is required")
@@ -566,7 +566,7 @@ priv fn handle_wave2_thread_mcp_app_context(fx: FalqRuntime, raw_id: str, req: h
     if encoded.len() > WAVE2_MAX_META_JSON_BYTES {
         return http.Response.error_json(413u16, "payload_too_large", "mcp-app-context exceeds 64 KiB limit")
     }
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try s.set_meta("thread_mcp_app_ctx:${id}", encoded)
     }
     match saved {
@@ -577,14 +577,14 @@ priv fn handle_wave2_thread_mcp_app_context(fx: FalqRuntime, raw_id: str, req: h
 
 // ---- 4 & 5. POST /api/v1/threads/{id}/issues/{link,unlink} (10013, 10014) ----
 
-priv fn wave2_load_linked_issues(mut s: store.Store, id: str) -> Vec<Wave2LinkedIssue> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [db_text(id)]
-    let rs = s.db.query_params(
+priv fn wave2_load_linked_issues(mut s: store.Store, id: str) -> Vec<Wave2LinkedIssue> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [db_text(id)]
+    let rs = store.db_query(
         "SELECT host, repository, number, url, title FROM thread_issue_links WHERE thread_id = ? ORDER BY created_at_ms ASC, rowid ASC",
         params.view_of(),
     )?
-    let out: Vec<Wave2LinkedIssue> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
+    let out: Vec<Wave2LinkedIssue> = Vec.with_capacity(rs.items.len())
+    for r in rs.items {
         let v = r.vals.view_of()
         out.push(Wave2LinkedIssue {
             host: db_str(v[0u64]),
@@ -597,7 +597,7 @@ priv fn wave2_load_linked_issues(mut s: store.Store, id: str) -> Vec<Wave2Linked
     out
 }
 
-priv fn handle_wave2_thread_issues_link(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_wave2_thread_issues_link(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "thread id is required")
@@ -623,22 +623,22 @@ priv fn handle_wave2_thread_issues_link(fx: FalqRuntime, raw_id: str, req: http.
         ""
     }
     let now_ms = wall_ms()
-    let updated: Result<Vec<Wave2LinkedIssue>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<Wave2LinkedIssue>, bsqlite.Error>>(fx.db) { mut s =>
+    let updated: Result<Vec<Wave2LinkedIssue>, sql.Error> = store.run_store< Result<Vec<Wave2LinkedIssue>, sql.Error>>(fx.db) { mut s =>
         try {
             if number > 0i64 && !repo.is_empty() {
-                let del_params: Vec<bsqlite.OwnedVal> = [db_text(id), db_text(host.lower()), db_text(repo.lower()), .Int(number)]
-                let _ = s.db.exec_params(
+                let del_params: Vec<sql.Val> = [db_text(id), db_text(host.lower()), db_text(repo.lower()), .Int(number)]
+                let _ = store.db_exec(
                     "DELETE FROM thread_issue_links WHERE thread_id = ? AND LOWER(host) = ? AND LOWER(repository) = ? AND number = ?",
                     del_params.view_of(),
                 )?
             } else if !url.is_empty() {
-                let del_params: Vec<bsqlite.OwnedVal> = [db_text(id), db_text(url)]
-                let _ = s.db.exec_params(
+                let del_params: Vec<sql.Val> = [db_text(id), db_text(url)]
+                let _ = store.db_exec(
                     "DELETE FROM thread_issue_links WHERE thread_id = ? AND url = ?",
                     del_params.view_of(),
                 )?
             }
-            let ins_params: Vec<bsqlite.OwnedVal> = [
+            let ins_params: Vec<sql.Val> = [
                 db_text(id),
                 db_text(host),
                 db_text(repo),
@@ -647,7 +647,7 @@ priv fn handle_wave2_thread_issues_link(fx: FalqRuntime, raw_id: str, req: http.
                 db_text(title),
                 .Int(now_ms),
             ]
-            let _ = s.db.exec_params(
+            let _ = store.db_exec(
                 "INSERT INTO thread_issue_links (thread_id, host, repository, number, url, title, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(thread_id, host, repository, number) DO UPDATE SET url = excluded.url, title = excluded.title, created_at_ms = excluded.created_at_ms",
                 ins_params.view_of(),
             )?
@@ -666,7 +666,7 @@ priv fn handle_wave2_thread_issues_link(fx: FalqRuntime, raw_id: str, req: http.
     }
 }
 
-priv fn handle_wave2_thread_issues_unlink(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_wave2_thread_issues_unlink(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "thread id is required")
@@ -683,23 +683,23 @@ priv fn handle_wave2_thread_issues_unlink(fx: FalqRuntime, raw_id: str, req: htt
     if repo.is_empty() && url.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "repository or url is required")
     }
-    let updated: Result<Vec<Wave2LinkedIssue>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<Wave2LinkedIssue>, bsqlite.Error>>(fx.db) { mut s =>
+    let updated: Result<Vec<Wave2LinkedIssue>, sql.Error> = store.run_store< Result<Vec<Wave2LinkedIssue>, sql.Error>>(fx.db) { mut s =>
         try {
             if number > 0i64 && !repo.is_empty() {
-                let del_params: Vec<bsqlite.OwnedVal> = [db_text(id), db_text(host.lower()), db_text(repo.lower()), .Int(number)]
-                let _ = s.db.exec_params(
+                let del_params: Vec<sql.Val> = [db_text(id), db_text(host.lower()), db_text(repo.lower()), .Int(number)]
+                let _ = store.db_exec(
                     "DELETE FROM thread_issue_links WHERE thread_id = ? AND LOWER(host) = ? AND LOWER(repository) = ? AND number = ?",
                     del_params.view_of(),
                 )?
             } else if !url.is_empty() {
-                let del_params: Vec<bsqlite.OwnedVal> = [db_text(id), db_text(url)]
-                let _ = s.db.exec_params(
+                let del_params: Vec<sql.Val> = [db_text(id), db_text(url)]
+                let _ = store.db_exec(
                     "DELETE FROM thread_issue_links WHERE thread_id = ? AND url = ?",
                     del_params.view_of(),
                 )?
             } else {
-                let del_params: Vec<bsqlite.OwnedVal> = [db_text(id), db_text(host.lower()), db_text(repo.lower())]
-                let _ = s.db.exec_params(
+                let del_params: Vec<sql.Val> = [db_text(id), db_text(host.lower()), db_text(repo.lower())]
+                let _ = store.db_exec(
                     "DELETE FROM thread_issue_links WHERE thread_id = ? AND LOWER(host) = ? AND LOWER(repository) = ?",
                     del_params.view_of(),
                 )?
@@ -721,7 +721,7 @@ priv fn handle_wave2_thread_issues_unlink(fx: FalqRuntime, raw_id: str, req: htt
 
 // ---- 6. POST /api/v1/threads/{id}/tool-overrides (10015) ----
 
-priv fn handle_wave2_thread_tool_overrides(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_wave2_thread_tool_overrides(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "thread id is required")
@@ -734,7 +734,7 @@ priv fn handle_wave2_thread_tool_overrides(fx: FalqRuntime, raw_id: str, req: ht
     if encoded.len() > WAVE2_MAX_META_JSON_BYTES {
         return http.Response.error_json(413u16, "payload_too_large", "tool overrides exceed 64 KiB limit")
     }
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try s.set_meta("thread_tool_overrides:${id}", encoded)
     }
     if saved is .Err(e) {
@@ -746,7 +746,7 @@ priv fn handle_wave2_thread_tool_overrides(fx: FalqRuntime, raw_id: str, req: ht
 
 // ---- 7. POST /api/v1/threads/{id}/auto-settle (10016) ----
 
-priv fn handle_wave2_thread_auto_settle(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_wave2_thread_auto_settle(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "thread id is required")
@@ -757,7 +757,7 @@ priv fn handle_wave2_thread_auto_settle(fx: FalqRuntime, raw_id: str, req: http.
     }
     let archive = wave2_bool(body, "archive", false)
     let now_ms = wall_ms()
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             let patch = store.ThreadPatch {
                 settled: .Some(true),
@@ -801,7 +801,7 @@ priv fn handle_wave2_thread_session_detach(
     fx: FalqRuntime,
     raw_id: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
     let id = raw_id.trim()
     if id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "thread id is required")
@@ -814,7 +814,7 @@ priv fn handle_wave2_thread_session_detach(
     let target_session = wave2_str(body, "session_id")
 
     // Read persisted session bindings on the thread so we can close active ACP sessions cleanly.
-    let (thread_harness, persisted_sessions): (str, Vec<(str, str)>) = std.sync.Shared.with_mutex<store.Store, (str, Vec<(str, str)>)>(fx.db) { mut s =>
+    let (thread_harness, persisted_sessions): (str, Vec<(str, str)>) = store.run_store< (str, Vec<(str, str)>)>(fx.db) { mut s =>
         let .Some(row) = (s.get_thread(id) ?? .None) else { return ("", []) }
         let pairs: Vec<(str, str)> = []
         if (try std.json.Value.parse(row.provider_session_ids_json)) is .Ok(.Object { keys, values }) {
@@ -854,12 +854,12 @@ priv fn handle_wave2_thread_session_detach(
     }
 
     // Clear persisted session id(s) on the thread row.
-    let cleared: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let cleared: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             if s.get_thread(id)? is .Some(row) {
                 let next_json = wave2_remove_session_key(row.provider_session_ids_json, target_harness)
-                let params: Vec<bsqlite.OwnedVal> = [db_text(next_json), db_text(id)]
-                let _ = s.db.exec_params("UPDATE threads SET provider_session_ids_json = ? WHERE id = ?", params.view_of())?
+                let params: Vec<sql.Val> = [db_text(next_json), db_text(id)]
+                let _ = store.db_exec("UPDATE threads SET provider_session_ids_json = ? WHERE id = ?", params.view_of())?
             }
         }
     }
@@ -1035,7 +1035,7 @@ priv fn wave2_builtin_mcp_icon(name: str, url: str) -> str {
     "mcp"
 }
 
-priv fn handle_wave2_mcp_icons(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
+priv fn handle_wave2_mcp_icons(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let icons: Map<str, str> = Map.new()
     icons.insert("falq", "falq")
 
@@ -1061,7 +1061,7 @@ priv fn handle_wave2_mcp_icons(fx: FalqRuntime) -> http.Response needs { std.sys
     }
 
     // Also include any servers that have synced tools in SQLite.
-    let tools = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(fx.db) { mut s =>
+    let tools = store.run_store< Vec<store.McpToolRow>>(fx.db) { mut s =>
         s.list_mcp_tools() ?? []
     }
     for t in tools {
@@ -1085,12 +1085,12 @@ priv fn handle_wave2_mcp_icons(fx: FalqRuntime) -> http.Response needs { std.sys
 
 // ---- 11. Webhook Deliveries & Secret Rotation (10020, 10021, 10022) ----
 
-priv fn handle_wave2_webhook_deliveries(fx: FalqRuntime, raw_id: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_wave2_webhook_deliveries(fx: FalqRuntime, raw_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let id = raw_id.trim()
     if id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "webhook id is required")
     }
-    let rows: Result<Vec<store.WebhookDeliveryRow>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.WebhookDeliveryRow>, bsqlite.Error>>(fx.db) { mut s =>
+    let rows: Result<Vec<store.WebhookDeliveryRow>, sql.Error> = store.run_store< Result<Vec<store.WebhookDeliveryRow>, sql.Error>>(fx.db) { mut s =>
         try s.list_webhook_deliveries(id, 50i64)
     }
     match rows {
@@ -1099,12 +1099,12 @@ priv fn handle_wave2_webhook_deliveries(fx: FalqRuntime, raw_id: str) -> http.Re
     }
 }
 
-priv fn handle_wave2_webhook_delivery_get(fx: FalqRuntime, raw_delivery_id: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_wave2_webhook_delivery_get(fx: FalqRuntime, raw_delivery_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let delivery_id = raw_delivery_id.trim()
     if delivery_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "delivery_id is required")
     }
-    let found: Result<Option<store.WebhookDeliveryRow>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Option<store.WebhookDeliveryRow>, bsqlite.Error>>(fx.db) { mut s =>
+    let found: Result<Option<store.WebhookDeliveryRow>, sql.Error> = store.run_store< Result<Option<store.WebhookDeliveryRow>, sql.Error>>(fx.db) { mut s =>
         try s.get_webhook_delivery(delivery_id)
     }
     match found {
@@ -1114,14 +1114,14 @@ priv fn handle_wave2_webhook_delivery_get(fx: FalqRuntime, raw_delivery_id: str)
     }
 }
 
-priv fn handle_wave2_webhook_rotate_token(fx: FalqRuntime, raw_id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn handle_wave2_webhook_rotate_token(fx: FalqRuntime, raw_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let id = raw_id.trim()
     if id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "webhook id is required")
     }
     let new_secret = wave2_random_hex_32()
     let now_ms = wall_ms()
-    let rotated: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+    let rotated: Result<bool, sql.Error> = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
         try {
             let .Some(prev) = s.get_webhook(id)? else { return .Ok(false) }
             let next = store.WebhookRow {
@@ -1142,7 +1142,7 @@ priv fn handle_wave2_webhook_rotate_token(fx: FalqRuntime, raw_id: str) -> http.
 
 // ---- 12. POST /api/v1/worktrees/layout/approve (10023) ----
 
-priv fn handle_wave2_worktrees_layout_approve(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_wave2_worktrees_layout_approve(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let body = match wave2_parse_json_object(req, false) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -1177,7 +1177,7 @@ priv fn handle_wave2_worktrees_layout_approve(fx: FalqRuntime, req: http.Request
     if payload.len() > WAVE2_MAX_META_JSON_BYTES {
         return http.Response.error_json(413u16, "payload_too_large", "approved layout payload exceeds 64 KiB limit")
     }
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try s.set_meta("worktree_layout_approved:${canonical}", payload)
     }
     match saved {
@@ -1188,7 +1188,7 @@ priv fn handle_wave2_worktrees_layout_approve(fx: FalqRuntime, req: http.Request
 
 // ---- 13. POST /api/v1/harnesses & DELETE /api/v1/harnesses/{id} (10024, 10025) ----
 
-priv fn wave2_load_custom_harnesses(mut s: store.Store) -> Vec<Wave2CustomHarness> needs { std.sys.Fs } {
+priv fn wave2_load_custom_harnesses(mut s: store.Store) -> Vec<Wave2CustomHarness> needs { store.FalqDb, std.sys.Fs } {
     let raw = (try s.get_meta(WAVE2_CUSTOM_HARNESSES_META_KEY)).ok() ?? .None
     let text = raw ?? ""
     if text.trim().is_empty() {
@@ -1197,7 +1197,7 @@ priv fn wave2_load_custom_harnesses(mut s: store.Store) -> Vec<Wave2CustomHarnes
     std.json.decode<Vec<Wave2CustomHarness>>(text) ?? []
 }
 
-priv fn handle_wave2_harnesses_upsert(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_wave2_harnesses_upsert(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let body = match wave2_parse_json_object(req, false) {
         .Ok(v) => v
         .Err(resp) => return resp
@@ -1224,7 +1224,7 @@ priv fn handle_wave2_harnesses_upsert(fx: FalqRuntime, req: http.Request) -> htt
         enabled: enabled,
         updated_at_ms: now_ms,
     }
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             let list = wave2_load_custom_harnesses(mut s)
             let found_idx: Option<u64> = .None
@@ -1254,12 +1254,12 @@ priv fn handle_wave2_harnesses_upsert(fx: FalqRuntime, req: http.Request) -> htt
     }
 }
 
-priv fn handle_wave2_harnesses_delete(fx: FalqRuntime, raw_id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_wave2_harnesses_delete(fx: FalqRuntime, raw_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = raw_id.trim()
     if id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "harness id is required")
     }
-    let deleted: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+    let deleted: Result<bool, sql.Error> = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
         try {
             let list = wave2_load_custom_harnesses(mut s)
             let kept: Vec<Wave2CustomHarness> = []
@@ -1317,7 +1317,7 @@ pub fn dispatch_wave2_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
     match route_id {
         ROUTE_WAVE2_THREAD_FEEDBACK_ANSWER => .Some(handle_wave2_thread_feedback_answer(fx, decode_path_segment(req.param(0u64) ?? ""), req))
         ROUTE_WAVE2_THREAD_HANDOFF_ADOPT => .Some(handle_wave2_thread_handoff_adopt(fx, decode_path_segment(req.param(0u64) ?? ""), req))

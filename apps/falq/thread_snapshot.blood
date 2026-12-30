@@ -70,8 +70,8 @@ priv const SNAPSHOT_TEXT_BYTES: u64 = 4_194_304u64
 priv const SNAPSHOT_TURNS: i64 = 10i64
 priv const TURN_FILES_CACHED: u64 = 2000u64
 
-priv fn cell_text(v: bsqlite.OwnedVal) -> str {
-    if v is .Text(raw) { std.text.from_utf8_lossy(raw.view_of()) } else { "" }
+priv fn cell_text(v: sql.Val) -> str {
+    store.val_text(v)
 }
 
 // ---- bootstrap ----
@@ -83,7 +83,7 @@ priv fn with_lineage(rows: Vec<(store.ThreadRow, Option<store.ThreadLineage>)>) 
 // ---- snapshot ----
 
 /// The last `tail` items of a thread before `before_seq`, or of all with 0, oldest first, and whether there are more.
-priv fn list_items_before(mut s: store.Store, thread_id: str, before_seq: i64, tail: i64) -> (Vec<store.TurnItemRow>, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn list_items_before(mut s: store.Store, thread_id: str, before_seq: i64, tail: i64) -> (Vec<store.TurnItemRow>, bool) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let page = s.list_turn_items_tail(thread_id, tail, before_seq)?
     let (items, is_cut) = newest_that_fit(page.items)
     (items, page.has_more || is_cut)
@@ -102,7 +102,7 @@ priv fn newest_that_fit(items: [store.TurnItemRow]) -> (Vec<store.TurnItemRow>, 
 }
 
 /// The last turns of a thread, or its last `tail` items when that is given.
-priv fn latest_items(mut s: store.Store, id: str, tail: Option<i64>) -> store.TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn latest_items(mut s: store.Store, id: str, tail: Option<i64>) -> store.TurnWindowPage needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     if tail is .Some(most) {
         let (items, more) = list_items_before(mut s, id, 0i64, most)?
         return store.TurnWindowPage { oldest_seq: first_seq(items), items: items, has_more: more }
@@ -135,48 +135,39 @@ priv fn latest_items(mut s: store.Store, id: str, tail: Option<i64>) -> store.Tu
 priv fn first_seq(items: [store.TurnItemRow]) -> i64 { if items.is_empty() { 0i64 } else { items[0].seq } }
 
 /// The blobs of `ids` that are there, each once. Reads no content.
-priv fn list_blob_meta(mut s: store.Store, ids: [str]) -> Vec<BlobMetaWire> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn list_blob_meta(mut s: store.Store, ids: [str]) -> Vec<BlobMetaWire> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     [BlobMetaWire { id: b.id.clone(), mime_type: b.mime_type.clone(), filename: b.filename.clone(), size_bytes: b.size_bytes } for b in s.list_blob_metas(ids)?]
 }
 
 /// The turns of a thread that completed last, latest first.
-priv fn list_completed_turns(mut db: bsqlite.Database, thread_id: str, limit: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [db_text(thread_id), .Int(limit)]
-    let rs = db.query_params("SELECT id FROM durable_turns WHERE thread_id = ? AND phase IN ('completed', 'done') ORDER BY created_at DESC, rowid DESC LIMIT ?", params.view_of())?
-    [cell_text(r.vals[0]) for r in rs.rows]
+priv fn list_completed_turns(thread_id: str, limit: i64) -> Vec<str> needs { store.FalqDb } fails { sql.Error } {
+    let params: Vec<sql.Val> = [db_text(thread_id), .Int(limit)]
+    let rs = store.db_query("SELECT id FROM durable_turns WHERE thread_id = ? AND phase IN ('completed', 'done') ORDER BY created_at DESC, rowid DESC LIMIT ?", params.view_of())?
+    [cell_text(r.vals[0]) for r in rs.items]
 }
 
-/// [[read_snapshot]] as of one moment, without the writer when the database is a file.
-priv fn load_snapshot(fx: FalqRuntime, id: str, tail: Option<i64>, before_seq: i64) -> (ThreadSnapshotReply, Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    if fx.snapshot_db is .Some(db) {
-        // An old thread has events but no items until the writer makes them.
-        let is_ready = before_seq > 0i64 || std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s => (try is_backfilled(mut s, id)) == .Ok(true) }
-        if !is_ready { std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try backfill_timeline(mut s, id) }? }
-        let read = std.sync.Shared.with_mutex<store.Store, Result<(ThreadSnapshotReply, Vec<str>), bsqlite.Error>>(db) { mut s =>
-            if (try s.db.exec("BEGIN")) is .Err(e) { return .Err(e) }
-            let found = try read_snapshot(mut s, id, tail, before_seq)
-            let _ = (try s.db.exec("COMMIT")).is_ok()
-            found
-        }
-        if read is .Ok(found) { return found }
+/// [[read_snapshot]] as of one moment using `store.db_tx_ro` on `sql.sqlite.Open`'s WAL readers.
+priv fn load_snapshot(fx: FalqRuntime, id: str, tail: Option<i64>, before_seq: i64) -> (ThreadSnapshotReply, Vec<str>) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    if before_seq <= 0i64 {
+        let is_ready = store.run_store< bool>(fx.db) { mut s => (try is_backfilled(mut s, id)) == .Ok(true) }
+        if !is_ready { store.run_store< Result<(), sql.Error>>(fx.db) { mut s => try backfill_timeline(mut s, id) }? }
     }
-    std.sync.Shared.with_mutex<store.Store, Result<(ThreadSnapshotReply, Vec<str>), bsqlite.Error>>(fx.db) { mut s =>
-        try {
-            if before_seq <= 0i64 { backfill_timeline(mut s, id)? }
-            .Ok(read_snapshot(mut s, id, tail, before_seq)?)
-        } catch { e => .Err(e) }
+    store.db_tx_ro { _ =>
+        store.run_store< Result<(ThreadSnapshotReply, Vec<str>), sql.Error>>(fx.db) { mut s =>
+            try read_snapshot(mut s, id, tail, before_seq)
+        }?
     }?
 }
 
 /// Whether the timeline of a thread holds what was said in it before there were timelines.
-priv fn is_backfilled(mut s: store.Store, id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn is_backfilled(mut s: store.Store, id: str) -> bool needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     if !s.list_turn_items_tail(id, 1i64)?.items.is_empty() { return true }
     let (events, _) = s.list_events_after_seq(id, 0i64, 1i64)?
     events.is_empty()
 }
 
 /// Everything of a snapshot that is in the store, and the turns to summarize.
-priv fn read_snapshot(mut s: store.Store, id: str, tail: Option<i64>, before_seq: i64) -> (ThreadSnapshotReply, Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn read_snapshot(mut s: store.Store, id: str, tail: Option<i64>, before_seq: i64) -> (ThreadSnapshotReply, Vec<str>) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     if before_seq > 0i64 {
         // An older page. Everything around the items came with the first one.
         let (items, more) = list_items_before(mut s, id, before_seq, tail ?? SNAPSHOT_TAIL)?
@@ -203,15 +194,12 @@ priv fn read_snapshot(mut s: store.Store, id: str, tail: Option<i64>, before_seq
         items: page.items,
         queue: queue,
     }
-    (out, list_completed_turns(mut s.db, id, SNAPSHOT_TURNS)?)
+    (out, list_completed_turns(id, SNAPSHOT_TURNS)?)
 }
 
 /// The per-file checkpoints of a turn with what became of each file.
-priv fn turn_spans(fx: FalqRuntime, turn_id: str) -> store.CheckpointSpans needs { std.sys.Fs } fails { bsqlite.Error } {
-    if fx.readers is .Some(rp) && (try rp.turn_checkpoint_spans(turn_id)) is .Ok(found) {
-        return found
-    }
-    std.sync.Shared.with_mutex<store.Store, Result<store.CheckpointSpans, bsqlite.Error>>(fx.db) { mut s => try s.turn_checkpoint_spans(turn_id) }?
+priv fn turn_spans(fx: FalqRuntime, turn_id: str) -> store.CheckpointSpans needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.run_store< Result<store.CheckpointSpans, sql.Error>>(fx.db) { mut s => try s.turn_checkpoint_spans(turn_id) }?
 }
 
 /// How many lines the change of one file adds and removes.
@@ -232,7 +220,7 @@ priv fn span_stat(name: str, before: str, after: Option<str>) -> store.GitFileSt
 
 /// What a completed turn changed, from the checkpoints of its worktree, or without those from the ones of single files.
 /// `cache` keeps the former, which never change, by turn. `row` is the checkpoint of its worktree, if it has one.
-priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<WarmCache<TurnFilesSummary>>>, turn_id: str, row: Option<store.VcsCheckpointRow>) -> TurnFilesSummary needs { std.sys.Fs, std.sys.Process } {
+priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<WarmCache<TurnFilesSummary>>>, turn_id: str, row: Option<store.VcsCheckpointRow>) -> TurnFilesSummary needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
     let known = std.sync.Shared.with_mutex<WarmCache<TurnFilesSummary>, Option<TurnFilesSummary>>(cache) { mut c => c.look(turn_id) { mut f => .Some(f.clone()) } }
     if known is .Some(found) {
         return found
@@ -249,7 +237,7 @@ priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Wa
         std.sync.Shared.with_mutex<WarmCache<TurnFilesSummary>, ()>(cache) { mut c => c.put(turn_id, out.clone()) }
         return out
     }
-    let read: Result<store.CheckpointSpans, bsqlite.Error> = try turn_spans(fx, turn_id)
+    let read: Result<store.CheckpointSpans, sql.Error> = try turn_spans(fx, turn_id)
     let .Ok(found) = read else { return unknown }
     let files: Vec<store.GitFileStat> = []
     for s in found.spans {
@@ -261,10 +249,9 @@ priv fn summarize_turn(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<Wa
 }
 
 /// The checkpoints of the worktrees of `turns`, by turn.
-priv fn worktree_checkpoints(fx: FalqRuntime, turns: [str]) -> Map<str, store.VcsCheckpointRow> needs { std.sys.Fs } {
+priv fn worktree_checkpoints(fx: FalqRuntime, turns: [str]) -> Map<str, store.VcsCheckpointRow> needs { store.FalqDb, std.sys.Fs } {
     if turns.is_empty() { return Map.new() }
-    if fx.readers is .Some(rp) && (try rp.list_vcs_checkpoints_for_turns(turns)) is .Ok(rows) { return rows }
-    std.sync.Shared.with_mutex<store.Store, Map<str, store.VcsCheckpointRow>>(fx.db) { mut s => s.list_vcs_checkpoints_for_turns(turns) ?? Map.new() }
+    store.run_store< Map<str, store.VcsCheckpointRow>>(fx.db) { mut s => s.list_vcs_checkpoints_for_turns(turns) ?? Map.new() }
 }
 
 /// The epoch of the live channels and the last offset of `topic`.
@@ -275,7 +262,7 @@ priv fn channel_position(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState
 
 /// The end of a thread, by turns unless `tail` says how many items, or the items before `before_seq`, with all a client shows
 /// around them.
-priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<WarmCache<TurnFilesSummary>>>, id: str, tail: Option<i64>, before_seq: i64) -> ThreadSnapshotReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.McpTools } fails { bsqlite.Error } {
+priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<WarmCache<TurnFilesSummary>>>, id: str, tail: Option<i64>, before_seq: i64) -> ThreadSnapshotReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.McpTools } fails { sql.Error } {
     let pos = channel_position(fx.hub, "thread:${id}")
     let .Some(thread) = load_thread(fx, id) else { return ThreadSnapshotReply {} }
     let (out, turns) = load_snapshot(fx, id, tail, before_seq)?
@@ -285,11 +272,7 @@ priv fn thread_snapshot_of(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mute
         out.rev = wire_rev(std.json.encode(out))
         return out
     }
-    out.todos = if fx.readers is .Some(rp) && (try rp.list_todos(id)) is .Ok(rows) {
-        rows
-    } else {
-        std.sync.Shared.with_mutex<store.Store, Result<Vec<store.TodoRow>, bsqlite.Error>>(fx.db) { mut s => try s.list_todos(id) }?
-    }
+    out.todos = store.run_store< Result<Vec<store.TodoRow>, sql.Error>>(fx.db) { mut s => try s.list_todos(id) }?
     out.context_tokens = context_tokens_of(fx, thread)
     let checkpoints = worktree_checkpoints(fx, turns.view_of())
     out.recent_turn_files = [summarize_turn(fx, cache, t, checkpoints.get_cloned(t)) for t in turns]

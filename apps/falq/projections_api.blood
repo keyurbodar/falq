@@ -49,7 +49,7 @@ pub struct ThemeActivateReq {
 pub fn handle_theme_activate(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let body = std.json.decode_bytes<ThemeActivateReq>(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -203,7 +203,7 @@ priv fn sort_widgets_by_order(mut widgets: Vec<HomeWidget>) -> () {
     }
 }
 
-priv fn load_home_widgets(mut s: store.Store) -> Vec<HomeWidget> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn load_home_widgets(mut s: store.Store) -> Vec<HomeWidget> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let raw = s.get_meta(HOME_WIDGETS_META_KEY)?
     match raw {
         .Some(txt) if !txt.trim().is_empty() => {
@@ -220,8 +220,8 @@ priv fn load_home_widgets(mut s: store.Store) -> Vec<HomeWidget> needs { std.sys
 }
 
 /// `GET /api/v1/home-widgets`: returns persisted home widgets (or sensible defaults when unset).
-pub fn handle_home_widgets_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
-    let res: Result<Vec<HomeWidget>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<HomeWidget>, bsqlite.Error>>(fx.db) { mut s =>
+pub fn handle_home_widgets_get(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let res: Result<Vec<HomeWidget>, sql.Error> = store.run_store< Result<Vec<HomeWidget>, sql.Error>>(fx.db) { mut s =>
         try load_home_widgets(mut s)
     }
     match res {
@@ -231,7 +231,7 @@ pub fn handle_home_widgets_get(fx: FalqRuntime) -> http.Response needs { std.sys
 }
 
 /// `POST /api/v1/home-widgets`: replaces/reorders all widgets (`{ widgets: [...] }`) or upserts one widget.
-pub fn handle_home_widgets_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+pub fn handle_home_widgets_post(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let raw_str = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "request body must be valid UTF-8")
     }
@@ -265,7 +265,7 @@ pub fn handle_home_widgets_post(fx: FalqRuntime, req: http.Request) -> http.Resp
             idx += 1i64
         }
         sort_widgets_by_order(mut cleaned)
-        let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
             try s.set_meta(HOME_WIDGETS_META_KEY, std.json.encode(cleaned))
         }
         return match saved {
@@ -286,7 +286,7 @@ pub fn handle_home_widgets_post(fx: FalqRuntime, req: http.Request) -> http.Resp
     if title.is_empty() && single.id.trim().is_empty() {
         return http.Response.error_json(400u16, "bad_request", "title or id is required")
     }
-    let saved: Result<Vec<HomeWidget>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<HomeWidget>, bsqlite.Error>>(fx.db) { mut s =>
+    let saved: Result<Vec<HomeWidget>, sql.Error> = store.run_store< Result<Vec<HomeWidget>, sql.Error>>(fx.db) { mut s =>
         try {
             let cur = load_home_widgets(mut s)?
             let replaced = for i in 0u64..cur.len() {
@@ -327,12 +327,12 @@ pub fn handle_home_widgets_post(fx: FalqRuntime, req: http.Request) -> http.Resp
 }
 
 /// `DELETE /api/v1/home-widgets/{id}`: removes a home widget by id.
-pub fn handle_home_widgets_delete(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs } {
+pub fn handle_home_widgets_delete(fx: FalqRuntime, id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let clean_id = id.trim()
     if clean_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "widget id is required")
     }
-    let res: Result<(bool, Vec<HomeWidget>), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(bool, Vec<HomeWidget>), bsqlite.Error>>(fx.db) { mut s =>
+    let res: Result<(bool, Vec<HomeWidget>), sql.Error> = store.run_store< Result<(bool, Vec<HomeWidget>), sql.Error>>(fx.db) { mut s =>
         try {
             let cur = load_home_widgets(mut s)?
             let next: Vec<HomeWidget> = []
@@ -376,8 +376,8 @@ pub struct TriageReply {
 }
 
 /// `GET /api/v1/triage`: aggregates pending approval/question/secret cards, waiting turns, failed threads, and unread threads.
-pub fn handle_triage_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
-    let res: Result<Vec<TriageItem>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<TriageItem>, bsqlite.Error>>(fx.db) { mut s =>
+pub fn handle_triage_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let res: Result<Vec<TriageItem>, sql.Error> = store.run_store< Result<Vec<TriageItem>, sql.Error>>(fx.db) { mut s =>
         try {
             let items: Vec<TriageItem> = []
             let threads = s.list_threads(200i64)?
@@ -491,9 +491,9 @@ pub struct StorageCleanupReply {
     pub pruned_items: u64 = 0u64
 }
 
-priv fn db_wal_size_bytes(mut s: store.Store) -> i64 needs { std.sys.Fs } {
-    let rs = s.db.query("PRAGMA database_list") ?? return 0i64
-    for row in rs.rows {
+priv fn db_wal_size_bytes(mut s: store.Store) -> i64 needs { store.FalqDb, std.sys.Fs } {
+    let rs = store.db_query("PRAGMA database_list") ?? return 0i64
+    for row in rs.items {
         if row.vals.len() >= 3u64 {
             let name = wf_val_text(row.vals[1])
             let file_path = wf_val_text(row.vals[2])
@@ -509,8 +509,8 @@ priv fn db_wal_size_bytes(mut s: store.Store) -> i64 needs { std.sys.Fs } {
 }
 
 /// `GET /api/v1/storage/cleanup`: dry-run scan of reclaimable SQLite pages, WAL size, and stale/prunable item counts.
-pub fn handle_storage_cleanup_scan(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
-    let res: Result<StorageCleanupScanReply, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<StorageCleanupScanReply, bsqlite.Error>>(fx.db) { mut s =>
+pub fn handle_storage_cleanup_scan(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let res: Result<StorageCleanupScanReply, sql.Error> = store.run_store< Result<StorageCleanupScanReply, sql.Error>>(fx.db) { mut s =>
         try {
             let stats = s.database_storage_stats()?
             let wal_bytes = db_wal_size_bytes(mut s)
@@ -534,10 +534,10 @@ pub fn handle_storage_cleanup_scan(fx: FalqRuntime) -> http.Response needs { std
 }
 
 /// `POST /api/v1/storage/cleanup`: runs retention prune + incremental vacuum + WAL truncate checkpoint.
-pub fn handle_storage_cleanup_run(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+pub fn handle_storage_cleanup_run(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let cfg = fx.current_config()
     let now_ms = wall_ms()
-    let res: Result<StorageCleanupReply, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<StorageCleanupReply, bsqlite.Error>>(fx.db) { mut s =>
+    let res: Result<StorageCleanupReply, sql.Error> = store.run_store< Result<StorageCleanupReply, sql.Error>>(fx.db) { mut s =>
         try {
             let wal_before = db_wal_size_bytes(mut s)
             let report = s.prune_with_config(cfg.storage, now_ms)?
@@ -596,7 +596,7 @@ pub fn dispatch_parity_route(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_PARITY_THEME => .Some(handle_theme_activate(fx, req))
         ROUTE_PARITY_SECRETS_CHECK => .Some(handle_secrets_check(fx))

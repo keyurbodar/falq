@@ -4,7 +4,7 @@ namespace falq
 
 priv layer ReviewAnnotationsTestApp(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_review_annotation_routes(mut b, http.RoutePolicy { body_plan: .Buffer })?
     }
@@ -57,13 +57,21 @@ test "review_annotations: pure AI vs human line attribution splits overlapped AI
 }
 
 test "review_annotations: full HTTP lifecycle CRUD, replies, reanchor, send-batch, attribution, and live events" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-review-ann")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-review")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -169,15 +177,17 @@ test "review_annotations: full HTTP lifecycle CRUD, replies, reanchor, send-batc
         assert saw_ann_event && saw_attr_event
 
         // Verify rows persisted directly in indexed SQLite tables (not falq_meta blobs).
-        let (ann_rows, attr_rows) = std.sync.Shared.with_mutex<store.Store, Result<(u64, u64), bsqlite.Error>>(fx.db) { mut s =>
+        let (ann_rows, attr_rows) = store.run_store< Result<(u64, u64), sql.Error>>(fx.db) { mut _s =>
             try {
-                let a_rs = s.db.query("SELECT id FROM review_annotations")?
-                let l_rs = s.db.query("SELECT line_start, line_end, author FROM review_line_attributions")?
-                (a_rs.rows.len(), l_rs.rows.len())
+                let a_rs = store.db_query("SELECT id FROM review_annotations")?
+                let l_rs = store.db_query("SELECT line_start, line_end, author FROM review_line_attributions")?
+                (a_rs.items.len(), l_rs.items.len())
             }
         }?
         assert ann_rows == 1u64
         assert attr_rows == 3u64
+    }
+        }
     }
 }
 
@@ -206,7 +216,16 @@ index 1111111..2222222 100644
 }
 
 test "review_annotations: legacy falq_meta migration, automatic git-diff reanchor, and send-batch turn dispatch" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-review-git")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -260,10 +279,9 @@ test "review_annotations: legacy falq_meta migration, automatic git-diff reancho
         // Insert 3 lines before L1 so original line 7 shifts to line 10.
         std.sys.write_text(demo_path, "NEW1\nNEW2\nNEW3\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\n")?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         // Seed legacy falq_meta blobs before any HTTP call to verify transparent migration.
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+        store.run_store< Result<(), sql.Error>>(shared) { mut s =>
             try {
                 let legacy_anns: Vec<ReviewAnnotation> = [ReviewAnnotation {
                     id: "ann-legacy-1",
@@ -340,14 +358,16 @@ test "review_annotations: legacy falq_meta migration, automatic git-diff reancho
             assert batch.prompt.contains("Check legacy line 7")
 
             // Verify durable_turns row was persisted for the dispatched turn.
-            let turn_count = std.sync.Shared.with_mutex<store.Store, Result<u64, bsqlite.Error>>(fx.db) { mut s =>
+            let turn_count = store.run_store< Result<u64, sql.Error>>(fx.db) { mut _s =>
                 try {
-                    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(batch.turn_id))]
-                    let rs = s.db.query_params("SELECT id, thread_id, phase FROM durable_turns WHERE id = ?1", params.view_of())?
-                    rs.rows.len()
+                    let params: Vec<sql.Val> = [.Text(batch.turn_id)]
+                    let rs = store.db_query("SELECT id, thread_id, phase FROM durable_turns WHERE id = ?1", params.view_of())?
+                    rs.items.len()
                 }
             }?
             assert turn_count == 1u64
+        }
+    }
         }
     }
 }

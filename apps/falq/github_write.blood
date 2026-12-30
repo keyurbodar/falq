@@ -128,7 +128,7 @@ priv fn reaction_content(content: str) -> str fails { GhError } {
 }
 
 /// Marks files as looked at or not, on GitHub and in what is kept.
-priv fn set_files_viewed(fx: FalqRuntime, t: PrTarget, body: std.json.Value) needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn set_files_viewed(fx: FalqRuntime, t: PrTarget, body: std.json.Value) needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let marks: Vec<store.PrFileViewed> = []
     if sent(body, "files") is .Some(list) {
         for i in 0u64..list.len() {
@@ -152,12 +152,12 @@ priv fn set_files_viewed(fx: FalqRuntime, t: PrTarget, body: std.json.Value) nee
         let _ = gh_graphql(fx, t.host, document, [], "")?
         at += 50u64
     }
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.set_pr_files_viewed(t.host, t.repository, t.number, marks.view_of())).is_ok() }
+    store.run_store< ()>(fx.db) { mut s => let _ = (try s.set_pr_files_viewed(t.host, t.repository, t.number, marks.view_of())).is_ok() }
 }
 
 /// Which files the person has looked at. GitHub knows; what is kept answers when it cannot be asked.
-priv fn files_viewed(fx: FalqRuntime, t: PrTarget) -> Vec<store.PrFileViewed> needs { std.sys.Fs, std.sys.Process } fails { GhError } {
-    let kept = std.sync.Shared.with_mutex<store.Store, Vec<store.PrFileViewed>>(fx.db) { mut s => s.list_pr_files_viewed(t.host, t.repository, t.number) ?? [] }
+priv fn files_viewed(fx: FalqRuntime, t: PrTarget) -> Vec<store.PrFileViewed> needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
+    let kept = store.run_store< Vec<store.PrFileViewed>>(fx.db) { mut s => s.list_pr_files_viewed(t.host, t.repository, t.number) ?? [] }
     match try pr_files(fx, t) {
         .Ok((files, _)) => {
             let out: Vec<store.PrFileViewed> = []
@@ -268,7 +268,7 @@ priv fn approve_workflows(fx: FalqRuntime, t: PrTarget, pr: std.json.Value) need
 }
 
 /// One change named `op`, and the kinds that clients have to read again after it.
-priv fn change_pr(fx: FalqRuntime, t: PrTarget, op: str, body: std.json.Value) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { GhError } {
+priv fn change_pr(fx: FalqRuntime, t: PrTarget, op: str, body: std.json.Value) -> Vec<str> needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { GhError } {
     let args: Vec<str> = []
     let issue = "repos/${t.repository}/issues/${t.number}"
     let pull = "repos/${t.repository}/pulls/${t.number}"

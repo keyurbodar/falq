@@ -776,7 +776,7 @@ priv fn answered(status: u16, code: str, message: str) -> http.Answered {
     http.Answered { answer: http.Response.error_json(status, code, message) }
 }
 
-priv fn store_failed(e: bsqlite.Error) -> http.Answered {
+priv fn store_failed(e: sql.Error) -> http.Answered {
     answered(500u16, "store_error", std.text.show(e))
 }
 
@@ -791,9 +791,8 @@ priv fn check_json_object(field: str, raw: str, max: u64) fails { http.Answered 
 }
 
 /// The stored settings of the web app; `{}` before there are any.
-priv fn web_settings(fx: FalqRuntime) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
-    if fx.readers is .Some(rp) && (try rp.get_meta(WEB_SETTINGS_KEY)) is .Ok(found) { return found ?? "{}" }
-    std.sync.Shared.with_mutex<store.Store, Result<Option<str>, bsqlite.Error>>(fx.db) { mut s => try s.get_meta(WEB_SETTINGS_KEY) }? ?? "{}"
+priv fn web_settings(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.run_store< Result<Option<str>, sql.Error>>(fx.db) { mut s => try s.get_meta(WEB_SETTINGS_KEY) }? ?? "{}"
 }
 
 priv fn limit_of(asked: Option<u64>, default: u64, most: u64) -> u64 {
@@ -816,7 +815,7 @@ pub struct CommandCache {
 
 /// [[find_commands]], from `cache` when nothing it was found from changed since. What no watcher sees may be
 /// [[DISCOVERY_MAX_AGE_MS]] late, as for turns.
-priv fn available_commands(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<CommandCache>>) -> Vec<agent.CommandInfo> needs { std.sys.Fs, std.sys.Clock } {
+priv fn available_commands(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mutex<CommandCache>>) -> Vec<agent.CommandInfo> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let stored = stored_plugin_rows(fx)
     let root = skill_root(fx, "")
     let now = std.sys.Clock.now()
@@ -836,11 +835,8 @@ priv fn available_commands(fx: FalqRuntime, cache: std.sync.Shared<std.sync.Mute
     found
 }
 
-priv fn stored_plugin_rows(fx: FalqRuntime) -> Vec<store.PluginRow> needs { std.sys.Fs } {
-    if fx.readers is .Some(rp) && (try rp.list_plugins()) is .Ok(rows) {
-        return rows
-    }
-    std.sync.Shared.with_mutex<store.Store, Vec<store.PluginRow>>(fx.db) { mut s => s.list_plugins() ?? [] }
+priv fn stored_plugin_rows(fx: FalqRuntime) -> Vec<store.PluginRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Vec<store.PluginRow>>(fx.db) { mut s => s.list_plugins() ?? [] }
 }
 
 /// What a person can run by name where turns run by default, with `stored` over the installed extensions.
@@ -886,12 +882,8 @@ priv fn checked_runtime_mode(mode: str) -> str fails { http.Answered } {
     if mode == AUTO_ACCEPT_EDITS { mode.clone() } else { m.as_str() }
 }
 
-priv fn queue_reply(fx: FalqRuntime, thread_id: str) -> QueueReply needs { std.sys.Fs } fails { http.Answered } {
-    if fx.readers is .Some(rp) {
-        let found: Result<QueueReply, bsqlite.Error> = try { .Ok(QueueReply { items: rp.list_queued_messages(thread_id)?, held: rp.is_queue_held(thread_id)? }) } catch { e => .Err(e) }
-        if found is .Ok(reply) { return reply }
-    }
-    let read = std.sync.Shared.with_mutex<store.Store, Result<QueueReply, bsqlite.Error>>(fx.db) { mut s =>
+priv fn queue_reply(fx: FalqRuntime, thread_id: str) -> QueueReply needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
+    let read = store.run_store< Result<QueueReply, sql.Error>>(fx.db) { mut s =>
         try { .Ok(QueueReply { items: s.list_queued_messages(thread_id)?, held: s.is_queue_held(thread_id)? }) } catch { e => .Err(e) }
     }
     match read {
@@ -902,7 +894,7 @@ priv fn queue_reply(fx: FalqRuntime, thread_id: str) -> QueueReply needs { std.s
 
 /// The directory a thread may move to: on this machine one that is there, named without symlinks. A thread on another
 /// machine only needs an absolute path.
-priv fn checked_move(fx: FalqRuntime, id: str, cwd: str) -> str needs { std.sys.Fs } fails { http.Answered } {
+priv fn checked_move(fx: FalqRuntime, id: str, cwd: str) -> str needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let t = existing_thread(fx, id)?
     if fx.turns.active_turn(id) is .Some(_) {
         fail answered(409u16, "thread_busy", "thread '${id}' is still running")
@@ -1087,7 +1079,7 @@ pub fn directory_status_for(fx: FalqRuntime, raw_path: str) -> DirectoryStatusRe
     }
 }
 
-pub fn recover_directory_for(fx: FalqRuntime, body: RecoverDirectoryRequest) -> RecoverDirectoryReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } fails { http.Answered } {
+pub fn recover_directory_for(fx: FalqRuntime, body: RecoverDirectoryRequest) -> RecoverDirectoryReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } fails { http.Answered } {
     let action = body.action.trim().lower()
     let thread_id = if body.thread_id is .Some(tid) { tid.trim().clone() } else { "" }
     let project_id = if body.project_id is .Some(pid) { pid.trim().clone() } else { "" }
@@ -1118,7 +1110,7 @@ pub fn recover_directory_for(fx: FalqRuntime, body: RecoverDirectoryRequest) -> 
         if !thread_id.is_empty() {
             close_kept_agents(fx, thread_id)
         }
-        let write = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        let write = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
             try {
                 if !project_id.is_empty() {
                     if s.update_project(project_id, .None, .Some(real.clone()), .None, .None, .None)? is .Some(row) {
@@ -1150,7 +1142,7 @@ pub fn recover_directory_for(fx: FalqRuntime, body: RecoverDirectoryRequest) -> 
         let scratch = ensure_scratch_project(fx)?
         if !thread_id.is_empty() {
             close_kept_agents(fx, thread_id)
-            let write = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+            let write = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
                 try {
                     s.move_thread(thread_id, scratch.cwd.clone())?
                     if s.get_thread(thread_id)? is .Some(trow) {
@@ -1177,7 +1169,7 @@ pub fn recover_directory_for(fx: FalqRuntime, body: RecoverDirectoryRequest) -> 
             fail answered(400u16, "missing_thread_id", "thread_id is required for archive")
         }
         let patch = store.ThreadPatch { archived: .Some(true) }
-        let write = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadRow>, bsqlite.Error>>(fx.db) { mut s =>
+        let write = store.run_store< Result<Option<store.ThreadRow>, sql.Error>>(fx.db) { mut s =>
             let res = try s.update_thread_meta(thread_id, patch)
             if res is .Ok(.Some(row)) {
                 publish_whole_thread(fx.hub, mut s, row)
@@ -1205,15 +1197,15 @@ priv const FOLDER_PROJECT: str = "folder:"
 
 /// Project `id`, or the one that stands for a folder. Only a folder that a thread on this machine works in counts, or the
 /// id could name any directory.
-priv fn workspace_project(fx: FalqRuntime, id: str) -> store.ProjectRow needs { std.sys.Fs } fails { http.Answered } {
+priv fn workspace_project(fx: FalqRuntime, id: str) -> store.ProjectRow needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     if !id.starts_with(FOLDER_PROJECT) {
         return load_project(fx, id)?
     }
     let folder = id[FOLDER_PROJECT.len()..id.len()].clone()
     let real = checked_root(folder, true, fx.home_dir)?
-    let find: Vec<bsqlite.OwnedVal> = [db_text(folder), db_text(real)]
-    let is_used = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-        if (try s.db.query_params("SELECT 1 FROM threads WHERE cwd IN (?, ?) AND machine_id IN ('', 'local') LIMIT 1", find.view_of())) is .Ok(found) { !found.rows.is_empty() } else { false }
+    let find: Vec<sql.Val> = [db_text(folder), db_text(real)]
+    let is_used = store.run_store< bool>(fx.db) { mut _s =>
+        if (try store.db_query("SELECT 1 FROM threads WHERE cwd IN (?, ?) AND machine_id IN ('', 'local') LIMIT 1", find.view_of())) is .Ok(found) { !found.items.is_empty() } else { false }
     }
     if !is_used {
         fail answered(404u16, "unknown_project", "no thread works in '${folder}'")
@@ -1221,16 +1213,12 @@ priv fn workspace_project(fx: FalqRuntime, id: str) -> store.ProjectRow needs { 
     store.ProjectRow { id: id.clone(), name: "", cwd: real, setup_script: "", machine_id: "local", created_at: 0i64, updated_at: 0i64 }
 }
 
-priv fn is_local(p: store.ProjectRow) -> bool {
+priv fn is_local(p: store.ProjectRow) -> bool needs { store.FalqDb } {
     p.machine_id.is_empty() || p.machine_id == "local"
 }
 
-priv fn load_project(fx: FalqRuntime, id: str) -> store.ProjectRow needs { std.sys.Fs } fails { http.Answered } {
-    let read: Result<Option<store.ProjectRow>, bsqlite.Error> = if fx.readers is .Some(rp) && (try rp.get_project(id)) is .Ok(row) {
-        .Ok(row)
-    } else {
-        std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(fx.db) { mut s => try s.get_project(id) }
-    }
+priv fn load_project(fx: FalqRuntime, id: str) -> store.ProjectRow needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
+    let read: Result<Option<store.ProjectRow>, sql.Error> = store.run_store< Result<Option<store.ProjectRow>, sql.Error>>(fx.db) { mut s => try s.get_project(id) }
     match read {
         .Ok(.Some(p)) => p
         .Ok(.None) => fail answered(404u16, "unknown_project", "no project '${id}'")
@@ -1238,7 +1226,7 @@ priv fn load_project(fx: FalqRuntime, id: str) -> store.ProjectRow needs { std.s
     }
 }
 
-priv fn existing_thread(fx: FalqRuntime, id: str) -> store.ThreadRow needs { std.sys.Fs } fails { http.Answered } {
+priv fn existing_thread(fx: FalqRuntime, id: str) -> store.ThreadRow needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let .Some(t) = load_thread(fx, id) else {
         fail answered(404u16, "unknown_thread", "no thread '${id}'")
     }
@@ -1248,7 +1236,7 @@ priv fn existing_thread(fx: FalqRuntime, id: str) -> store.ThreadRow needs { std
 // ---- follow-ups ----
 
 /// `raw` when it is an array of blob ids.
-priv fn checked_attachments(raw: str) -> str fails { http.Answered } {
+priv fn checked_attachments(raw: str) -> str needs { store.FalqDb } fails { http.Answered } {
     let .Some(ids) = attachment_ids_of(raw) else {
         fail answered(400u16, "invalid_attachments", "attachments_json must be a JSON array of blob ids")
     }
@@ -1256,7 +1244,7 @@ priv fn checked_attachments(raw: str) -> str fails { http.Answered } {
 }
 
 /// The follow-up `body` asks for, without its place in the queue.
-priv fn checked_followup(id: str, body: EnqueueRequest) -> store.QueuedMessageRow needs { std.sys.Clock } fails { http.Answered } {
+priv fn checked_followup(id: str, body: EnqueueRequest) -> store.QueuedMessageRow needs { store.FalqDb, std.sys.Clock } fails { http.Answered } {
     let attachments = checked_attachments(body.attachments_json)?
     if body.content.trim().is_empty() && attachments == "[]" {
         fail answered(400u16, "empty_message", "a follow-up needs text or attachments")
@@ -1278,7 +1266,7 @@ priv fn checked_followup(id: str, body: EnqueueRequest) -> store.QueuedMessageRo
 }
 
 /// Applies `body` to the follow-up; `.None` when the thread has no such one.
-priv fn patch_followup(mut s: store.Store, id: str, queue_id: str, body: QueuePatchRequest) -> Option<Vec<store.QueuedMessageRow>> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn patch_followup(mut s: store.Store, id: str, queue_id: str, body: QueuePatchRequest) -> Option<Vec<store.QueuedMessageRow>> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let found: Option<store.QueuedMessageRow> = .None
     for q in s.list_queued_messages(id)? {
         if q.id == queue_id { found = .Some(q.clone()) }
@@ -1340,7 +1328,7 @@ priv fn resolve_project_path(root: str, rel: str) -> ProjectPath needs { std.sys
 }
 
 /// The directory of project `id`, which must be on this machine, or its worktree `cwd`.
-priv fn project_root(fx: FalqRuntime, id: str, cwd: str) -> str needs { std.sys.Fs } fails { http.Answered } {
+priv fn project_root(fx: FalqRuntime, id: str, cwd: str) -> str needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let p = workspace_project(fx, id)?
     if !is_local(p) {
         fail answered(400u16, "remote_project", "the files of project '${id}' are on machine '${p.machine_id}'")
@@ -1361,7 +1349,7 @@ priv fn project_root(fx: FalqRuntime, id: str, cwd: str) -> str needs { std.sys.
 }
 
 /// [[resolve_project_path]] in the [[project_root]] of `id` and `cwd`.
-priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str, rel: str, cwd: str) -> ProjectPath needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { http.Answered } {
+priv fn project_path(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, id: str, rel: str, cwd: str) -> ProjectPath needs { store.FalqDb, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { http.Answered } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     resolve_project_path(project_root(fx, id, cwd)?, rel)?
@@ -1986,11 +1974,11 @@ priv fn git_on_paths(fx: FalqRuntime, body: GitPathsRequest, args: Vec<str>, eve
 }
 
 /// Keeps turns from starting in the worktree of `cwd` while its branch changes. Returns why it could not, or "".
-priv fn lease_checkout(fx: FalqRuntime, holder: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn lease_checkout(fx: FalqRuntime, holder: str, cwd: str) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     lease_workspaces(fx, holder, lease_roots(fx, cwd), .Checkout, REQUEST_LEASE_WAIT_MS)
 }
 
-priv fn checkout_branch(fx: FalqRuntime, body: GitCheckoutRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn checkout_branch(fx: FalqRuntime, body: GitCheckoutRequest) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !is_ref_name(body.branch) {
         return OkReply { ok: false, error: "invalid branch name '${body.branch}'" }
     }
@@ -2011,7 +1999,7 @@ priv fn current_branch(cwd: str) -> Option<str> needs { std.sys.Fs } {
     head ?? .None
 }
 
-priv fn push_branch(fx: FalqRuntime, body: GitPushRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn push_branch(fx: FalqRuntime, body: GitPushRequest) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !body.remote.is_empty() && !is_ref_name(body.remote) {
         return OkReply { ok: false, error: "invalid remote name '${body.remote}'" }
     }
@@ -2061,8 +2049,8 @@ priv struct MergeBackMeta {
 }
 
 /// Appends what came of `t` to its parent, and with `apply_patch` first applies its worktree there.
-priv fn merge_thread_back(fx: FalqRuntime, t: store.ThreadRow, body: MergeBackRequest) -> MergeBackReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
-    let found = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadLineage>>(fx.db) { mut s => s.get_thread_lineage(t.id) ?? .None }
+priv fn merge_thread_back(fx: FalqRuntime, t: store.ThreadRow, body: MergeBackRequest) -> MergeBackReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { http.Answered } {
+    let found = store.run_store< Option<store.ThreadLineage>>(fx.db) { mut s => s.get_thread_lineage(t.id) ?? .None }
     let lineage = found ?? store.ThreadLineage { thread_id: t.id.clone() }
     let parent = lineage.parent_thread_id.clone()
     if parent.is_empty() {
@@ -2106,7 +2094,7 @@ priv fn merge_thread_back(fx: FalqRuntime, t: store.ThreadRow, body: MergeBackRe
     }))
     let now_ms = wall_ms()
     let id = fresh_op_id("merge")
-    let saved = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+    let saved = store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
         try {
             backfill_timeline(mut s, parent)?
             let _ = s.append_event(store.EventRow { id: id.clone(), thread_id: parent.clone(), author: "user", text: message.clone(), created_at: now_ms })?
@@ -2144,39 +2132,27 @@ priv struct BootstrapRows {
     pub branch_prs: Vec<store.PrCacheEntry>
 }
 
-priv fn read_bootstrap_rows(fx: FalqRuntime) -> BootstrapRows needs { std.sys.Fs } fails { bsqlite.Error } {
-    if fx.readers is .Some(rp) {
-        return BootstrapRows {
-            projects: rp.list_projects()?,
-            machines: rp.list_machines()?,
-            // Subagents and side chats come apart from the others, which they would crowd out.
-            threads: with_lineage(rp.list_threads_with_lineage(false, BOOTSTRAP_THREADS)?),
-            children: with_lineage(rp.list_threads_with_lineage(true, BOOTSTRAP_THREADS)?),
-            pending_turns: rp.list_incomplete_turns()?,
-            pending_requests: cards_of(rp.list_pending_cards()?),
-            subagents: rp.list_subagents(i64.MAX)?,
-            pull_requests: rp.list_all_thread_prs()?,
-            branch_prs: rp.list_branch_pr_cache()?,
-        }
-    }
-    std.sync.Shared.with_mutex<store.Store, Result<BootstrapRows, bsqlite.Error>>(fx.db) { mut s =>
-        try {
-            .Ok(BootstrapRows {
-                projects: s.list_projects()?,
-                machines: s.list_machines()?,
-                threads: with_lineage(s.list_threads_with_lineage(false, BOOTSTRAP_THREADS)?),
-                children: with_lineage(s.list_threads_with_lineage(true, BOOTSTRAP_THREADS)?),
-                pending_turns: s.list_incomplete_turns()?,
-                pending_requests: pending_cards(mut s),
-                subagents: s.list_subagents()?,
-                pull_requests: s.list_all_thread_prs()?,
-                branch_prs: s.list_branch_pr_cache()?,
-            })
-        } catch { e => .Err(e) }
+priv fn read_bootstrap_rows(fx: FalqRuntime) -> BootstrapRows needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.db_tx_ro { _ =>
+        store.run_store< Result<BootstrapRows, sql.Error>>(fx.db) { mut s =>
+            try {
+                .Ok(BootstrapRows {
+                    projects: s.list_projects()?,
+                    machines: s.list_machines()?,
+                    threads: with_lineage(s.list_threads_with_lineage(false, BOOTSTRAP_THREADS)?),
+                    children: with_lineage(s.list_threads_with_lineage(true, BOOTSTRAP_THREADS)?),
+                    pending_turns: s.list_incomplete_turns()?,
+                    pending_requests: pending_cards(mut s),
+                    subagents: s.list_subagents()?,
+                    pull_requests: s.list_all_thread_prs()?,
+                    branch_prs: s.list_branch_pr_cache()?,
+                })
+            } catch { e => .Err(e) }
+        }?
     }?
 }
 
-priv fn project_identities(projects: Vec<store.ProjectRow>) -> Map<str, store.GitRepoIdentity> needs { std.sys.Fs } {
+priv fn project_identities(projects: Vec<store.ProjectRow>) -> Map<str, store.GitRepoIdentity> needs { store.FalqDb, std.sys.Fs } {
     let out: Map<str, store.GitRepoIdentity> = Map.new()
     for p in projects {
         if is_local(p) && store.git_repo_identity(p.cwd) is .Some(id) { out.insert(p.id.clone(), id) }
@@ -2185,7 +2161,7 @@ priv fn project_identities(projects: Vec<store.ProjectRow>) -> Map<str, store.Gi
 }
 
 /// The branch checked out in each directory of `projects` and `threads` on this machine.
-priv fn checked_out_branches(projects: Vec<store.ProjectRow>, threads: [[BootstrapThread]]) -> Map<str, str> needs { std.sys.Fs } {
+priv fn checked_out_branches(projects: Vec<store.ProjectRow>, threads: [[BootstrapThread]]) -> Map<str, str> needs { store.FalqDb, std.sys.Fs } {
     let dirs: Set<str> = Set.new()
     for p in projects { if is_local(p) { let _ = dirs.insert(p.cwd.clone()) } }
     for list in threads {
@@ -2223,7 +2199,7 @@ priv fn branch_pull_requests(branches: Map<str, str>, cached: Vec<store.PrCacheE
 }
 
 /// The text of the `t3.json` of each project on this machine that has one.
-priv fn project_t3_files(projects: Vec<store.ProjectRow>) -> Map<str, str> needs { std.sys.Fs } {
+priv fn project_t3_files(projects: Vec<store.ProjectRow>) -> Map<str, str> needs { store.FalqDb, std.sys.Fs } {
     let out: Map<str, str> = Map.new()
     for p in projects {
         if is_local(p) && std.path.is_abs(p.cwd) && read_small_text(std.path.join(p.cwd, "t3.json"), MAX_T3_JSON_BYTES) is .Some(text) { out.insert(p.id.clone(), text) }
@@ -2241,7 +2217,7 @@ priv fn read_bootstrap(
     fx: FalqRuntime,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
-) -> BootstrapReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { http.Answered } {
+) -> BootstrapReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { http.Answered } {
     // Before the rows: a change in between is then sent again rather than missed.
     let (epoch, seq) = std.sync.Shared.with_mutex<agent.EventHubState, (str, u64)>(hub) { mut h =>
         let pos = h.broker.recover(agent.APP_EVENTS_TOPIC, std.u64.MAX, "").pos
@@ -2290,11 +2266,11 @@ priv fn is_wanted(asked: Option<str>, known: bool) -> bool {
 }
 
 pub layer FalqWebApiLive(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): FalqWebApi needs { agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+): FalqWebApi needs { store.FalqDb, agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
     let indexes: std.sync.Shared<std.sync.Mutex<FileIndexCache>> = std.sync.Shared.new_mutex<FileIndexCache>(FileIndexCache {})
 
     fn bootstrap() -> BootstrapReply fails { http.Answered } {
@@ -2317,7 +2293,7 @@ pub layer FalqWebApiLive(
         }
         // Published before the store is free again, so events come in the order of the writes.
         let goal_changed = body.goal_json.is_some()
-        let done = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ThreadRow>, bsqlite.Error>>(db_ref) { mut s =>
+        let done = store.run_store< Result<Option<store.ThreadRow>, sql.Error>>(db_ref) { mut s =>
             if moved is .Some(cwd) && (try s.move_thread(id, cwd)) is .Err(e) { return .Err(e) }
             let res = try s.update_thread_meta(id, patch)
             if res is .Ok(.Some(row)) {
@@ -2393,7 +2369,7 @@ pub layer FalqWebApiLive(
         if body.attachments_json is .Some(raw) {
             patch.attachments_json = .Some(checked_attachments(raw)?)
         }
-        let done = std.sync.Shared.with_mutex<store.Store, Result<Option<Vec<store.QueuedMessageRow>>, bsqlite.Error>>(db_ref) { mut s =>
+        let done = store.run_store< Result<Option<Vec<store.QueuedMessageRow>>, sql.Error>>(db_ref) { mut s =>
             let res = try patch_followup(mut s, id, queue_id, patch)
             if res is .Ok(.Some(_)) { publish_queue(fx, mut s, id) }
             res
@@ -2408,7 +2384,7 @@ pub layer FalqWebApiLive(
     fn delete_queued_message(id: str, queue_id: str) -> OkReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let done = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(db_ref) { mut s =>
+        let done = store.run_store< Result<bool, sql.Error>>(db_ref) { mut s =>
             let res = try s.delete_queued_message(id, queue_id)
             if res is .Ok(true) { publish_queue(fx, mut s, id) }
             res
@@ -2423,7 +2399,7 @@ pub layer FalqWebApiLive(
     fn promote_queued_message(id: str, queue_id: str) -> PromoteReply fails { http.Answered } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let taken = std.sync.Shared.with_mutex<store.Store, Result<Option<store.QueuedMessageRow>, bsqlite.Error>>(db_ref) { mut s =>
+        let taken = store.run_store< Result<Option<store.QueuedMessageRow>, sql.Error>>(db_ref) { mut s =>
             let res = try s.take_queued_message(id, queue_id)
             if res is .Ok(.Some(_)) { publish_queue(fx, mut s, id) }
             res
@@ -2460,8 +2436,7 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = existing_thread(fx, id)?
-        if fx.readers is .Some(rp) && (try rp.list_side_chats(id)) is .Ok(items) { return SideChatsReply { items: items } }
-        match std.sync.Shared.with_mutex<store.Store, Result<Vec<store.SideChatLink>, bsqlite.Error>>(db_ref, { mut s => try s.list_side_chats(id) }) {
+        match store.run_store< Result<Vec<store.SideChatLink>, sql.Error>>(db_ref, { mut s => try s.list_side_chats(id) }) {
             .Ok(items) => SideChatsReply { items: items.clone() }
             .Err(e) => fail store_failed(e)
         }
@@ -2471,8 +2446,7 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = existing_thread(fx, id)?
-        if fx.readers is .Some(rp) && (try rp.list_thread_family(id)) is .Ok(nodes) { return ThreadFamilyReply { threads: nodes } }
-        match std.sync.Shared.with_mutex<store.Store, Result<Vec<store.ThreadFamilyNode>, bsqlite.Error>>(db_ref, { mut s => try s.get_thread_family(id) }) {
+        match store.run_store< Result<Vec<store.ThreadFamilyNode>, sql.Error>>(db_ref, { mut s => try s.get_thread_family(id) }) {
             .Ok(nodes) => ThreadFamilyReply { threads: nodes.clone() }
             .Err(e) => fail store_failed(e)
         }
@@ -2482,7 +2456,7 @@ pub layer FalqWebApiLive(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = existing_thread(fx, id)?
-        match std.sync.Shared.with_mutex<store.Store, Result<store.SubtreeUsageSummary, bsqlite.Error>>(db_ref, { mut s => try s.usage_summary_subtree(id) }) {
+        match store.run_store< Result<store.SubtreeUsageSummary, sql.Error>>(db_ref, { mut s => try s.usage_summary_subtree(id) }) {
             .Ok(used) => used.clone()
             .Err(e) => fail store_failed(e)
         }
@@ -2491,7 +2465,7 @@ pub layer FalqWebApiLive(
     fn thread_timeline(id: str, after_seq: Option<i64>, limit: Option<u64>) -> TimelineReply fails { http.Answered } {
         let after = after_seq ?? 0i64
         let most = limit_of(limit, MAX_TIMELINE_ITEMS, MAX_TIMELINE_ITEMS)
-        let read = std.sync.Shared.with_mutex<store.Store, Result<TimelineReply, bsqlite.Error>>(db_ref) { mut s =>
+        let read = store.run_store< Result<TimelineReply, sql.Error>>(db_ref) { mut s =>
             try {
                 backfill_timeline(mut s, id)?
                 let items = s.list_turn_items(id, after, most.to_i64())?
@@ -2546,7 +2520,7 @@ pub layer FalqWebApiLive(
         }
         if body.ui_meta_json is .Some(raw) { check_json_object("ui_meta_json", raw, PROJECT_UI_META_MAX_BYTES)? }
         let root: Option<str> = if body.root_path is .Some(path) { .Some(checked_root(path, is_local(old), fx.home_dir)?) } else { .None }
-        let done = std.sync.Shared.with_mutex<store.Store, Result<Option<store.ProjectRow>, bsqlite.Error>>(db_ref) { mut s =>
+        let done = store.run_store< Result<Option<store.ProjectRow>, sql.Error>>(db_ref) { mut s =>
             let res = try s.update_project(id, body.name, root, body.default_model, body.default_harness, body.ui_meta_json)
             if res is .Ok(.Some(row)) {
                 agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "project_updated", std.json.encode(ProjectUpdatedEvent { project: row.clone() }))
@@ -2561,7 +2535,7 @@ pub layer FalqWebApiLive(
     }
 
     fn delete_project(id: str) -> OkReply fails { http.Answered } {
-        let done = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(db_ref) { mut s =>
+        let done = store.run_store< Result<bool, sql.Error>>(db_ref) { mut s =>
             let res = try s.delete_project(id)
             if res is .Ok(true) {
                 agent.publish_live(hub, agent.APP_EVENTS_TOPIC, "project_removed", std.json.encode(ProjectRemovedEvent { project_id: id.clone() }))
@@ -2582,10 +2556,7 @@ pub layer FalqWebApiLive(
             store.ScmError { message, .. } => fail answered(409u16, "diff_failed", message)
         }
         if whole is .Some(reply) { return reply }
-        if fx.readers is .Some(rp) && (try rp.thread_checkpoint_spans(id)) is .Ok(found) {
-            return render_spans(found)
-        }
-        match std.sync.Shared.with_mutex<store.Store, Result<store.CheckpointSpans, bsqlite.Error>>(db_ref, { mut s => try s.thread_checkpoint_spans(id) }) {
+        match store.run_store< Result<store.CheckpointSpans, sql.Error>>(db_ref, { mut s => try s.thread_checkpoint_spans(id) }) {
             .Ok(found) => render_spans(found)
             .Err(e) => fail store_failed(e)
         }
@@ -2827,7 +2798,7 @@ pub layer FalqWebApiLive(
             fail answered(400u16, "empty_body", "the body is the content to store")
         }
         let mime = plain_mime(req.header("Content-Type") ?? std.mime.sniff(data))
-        let read = std.sync.Shared.with_mutex<store.Store, Result<store.BlobMeta, bsqlite.Error>>(db_ref) { mut s => try s.put_blob(mime, upload_name(req), data, wall_ms()) }
+        let read = store.run_store< Result<store.BlobMeta, sql.Error>>(db_ref) { mut s => try s.put_blob(mime, upload_name(req), data, wall_ms()) }
         match read {
             .Ok(meta) => RawBlobReply {
                 ok: true,

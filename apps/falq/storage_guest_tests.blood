@@ -97,7 +97,16 @@ test "parse_pi_models_response parses get_available_models with contextWindow an
 }
 
 test "guest share lifecycle enforces public token auth, redaction, comment toggle, dismiss, and revoke" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64)?
@@ -116,7 +125,7 @@ test "guest share lifecycle enforces public token auth, redaction, comment toggl
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "thr-share", "/repo")?
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s =>
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
                 try {
                     let _ = s.append_turn_item(store.TurnItemRow { id: "i1", thread_id: "thr-share", turn_id: "t1", kind: "user", content: "hello guest", created_at: 10i64 })?
                     let _ = s.append_turn_item(store.TurnItemRow { id: "i2", thread_id: "thr-share", turn_id: "t1", kind: "secret", content: "TOP_SECRET_PROMPT", created_at: 20i64 })?
@@ -164,10 +173,21 @@ test "guest share lifecycle enforces public token auth, redaction, comment toggl
             assert srv.call(http.TestReq.get("/api/v1/guest/${created.token}")).status == 410u16
         }
     }
+        }
+    }
 }
 
 test "conversation-only rewind and storage stats/reclaim routes work end to end" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.open(f.db, f.hub, f.subagents, EDGE_JWT, 2u64)?
@@ -186,7 +206,7 @@ test "conversation-only rewind and storage stats/reclaim routes work end to end"
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "thr-rw", "/repo")?
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s =>
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
                 try {
                     if s.get_thread("thr-rw")? is .Some(row) {
                         s.upsert_thread(store.ThreadRow { provider_session_ids_json: "{\"claude\":\"sess-1\"}", ..row })?
@@ -230,10 +250,21 @@ test "conversation-only rewind and storage stats/reclaim routes work end to end"
             assert srv.call(http.TestReq.get("/api/v1/guest/${sh.token}")).status == 410u16
         }
     }
+        }
+    }
 }
 
 test "guests see only what was said, and a share limits its own comments, lifetime and expiry" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -251,7 +282,7 @@ test "guests see only what was said, and a share limits its own comments, lifeti
             let kinds = ["user", "tool_call", "tool_result", "thinking", "error", "approval", "handoff", "steer", "assistant"]
             for i in 0u64..kinds.len() {
                 let row = store.TurnItemRow { id: "i${i}", thread_id: "t", turn_id: "t1", kind: kinds[i].clone(), content: "says ${kinds[i]}", created_at: i.to_i64() + 1i64 }
-                assert std.sync.Shared.with_mutex<store.Store, bool>(f.db) { mut s => (try s.append_turn_item(row)).is_ok() }
+                assert store.run_store< bool>(f.db) { mut s => (try s.append_turn_item(row)).is_ok() }
             }
             let path = "/api/v1/threads/t/guest-share"
             let one = srv.call(ask_post(path, "{\"allow_comments\":true}")).json<GuestShareCreateReply>()?
@@ -290,16 +321,27 @@ test "guests see only what was said, and a share limits its own comments, lifeti
             assert srv.call(http.TestReq.post("/api/v1/guest/${past.token}/messages").body_json(say)).status == 410u16
         }
     }
+        }
+    }
 }
 
 /// When pruning last ran, after a look at `now`.
-priv fn pruned_at(fx: FalqRuntime, last: std.sync.Atomic<u64>, now: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+priv fn pruned_at(fx: FalqRuntime, last: std.sync.Atomic<u64>, now: u64) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     maybe_prune_storage(fx, last, now)
     last.load(std.sync.Ordering.Relaxed)
 }
 
 test "storage is pruned every interval but not at the first look, and never when the interval is 0" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let last = std.sync.Atomic.new<u64>(0u64)
@@ -309,5 +351,7 @@ test "storage is pruned every interval but not at the first look, and never when
         assert pruned_at(fx, last, 1_000u64) == 1_000u64
         assert pruned_at(fx, last, 7_200_999u64) == 1_000u64
         assert pruned_at(fx, last, 7_201_000u64) == 7_201_000u64
+    }
+        }
     }
 }

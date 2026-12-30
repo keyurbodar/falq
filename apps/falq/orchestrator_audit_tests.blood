@@ -1,8 +1,8 @@
 /// What the audits of the orchestrator, the timeline and the API found, each as the test that failed before its fix.
 namespace falq
 
-priv fn probe_items(fx: FalqRuntime, id: str) -> str needs { std.sys.Fs } {
-    let items = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(fx.db) { mut s => s.list_turn_items(id, 0i64, 200i64) ?? [] }
+priv fn probe_items(fx: FalqRuntime, id: str) -> str needs { store.FalqDb, std.sys.Fs } {
+    let items = store.run_store< Vec<store.TurnItemRow>>(fx.db) { mut s => s.list_turn_items(id, 0i64, 200i64) ?? [] }
     std.text.join(["${i.kind}=${i.content}" for i in items], "|")
 }
 
@@ -14,7 +14,16 @@ priv layer PartialLlm: agent.Llm {
 }
 
 test "audit A external child must not escape allowed_tools" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "p")
@@ -22,10 +31,21 @@ test "audit A external child must not escape allowed_tools" {
         let out = orch(fx, bound, "delegate_task", "{\"task\":\"x\",\"task_id\":\"a\",\"harness\":\"claude\"}")
         assert out.starts_with("error: ")
     }
+        }
+    }
 }
 
 test "audit F partial text of a failed turn must be in the timeline" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t")
@@ -37,10 +57,21 @@ test "audit F partial text of a failed turn must be in the timeline" {
         }
         assert probe_items(fx, "t").contains("PARTIAL-ANSWER")
     }
+        }
+    }
 }
 
 test "audit M a task cancelled by a person must be reported to its parent" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "p")
@@ -49,10 +80,21 @@ test "audit M a task cancelled by a person must be reported to its parent" {
         let _ = drain(fx)
         assert texts(fx, "p").contains("Subagent a cancelled")
     }
+        }
+    }
 }
 
 test "audit Q a queued turn cancelled before it ran must keep the prompt" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t")
@@ -61,22 +103,44 @@ test "audit Q a queued turn cancelled before it ran must keep the prompt" {
         let _ = drain(fx)
         assert probe_items(fx, "t").contains("precious prompt")
     }
+        }
+    }
 }
 
 test "audit V deleting a thread must delete its history" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t")
         assert queue_turn(fx, "t", "secret text") is .Queued
         assert drain(fx) == 1u64
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.delete_thread("t")).is_ok() }
+        store.run_store< ()>(fx.db) { mut s => let _ = (try s.delete_thread("t")).is_ok() }
         assert texts(fx, "t") == ""
+    }
+        }
     }
 }
 
 test "audit W a follow-up to an isolated task must run in its worktree" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-audit")?
         defer { td.close() ?? () }
         let repo = std.sys.Fs.resolve(td.path())?
@@ -93,10 +157,21 @@ test "audit W a follow-up to an isolated task must run in its worktree" {
         assert drain_native(fx) == 1u64
         assert std.sys.Fs.exists("${repo}/.falq/worktrees/sub-w/follow.txt")?
     }
+        }
+    }
 }
 
 test "audit Z a token must die with its turn" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -123,10 +198,21 @@ test "audit Z a token must die with its turn" {
             assert got.is_error
         }
     }
+        }
+    }
 }
 
 test "audit P a project with a missing cwd must be refused" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -144,6 +230,8 @@ test "audit P a project with a missing cwd must be refused" {
             assert res.status >= 400u16 || !res.json<OkReply>()?.ok
         }
     }
+        }
+    }
 }
 
 priv fn probe_repo(repo: str) -> bool needs { std.sys.Fs, std.sys.Process } {
@@ -154,7 +242,16 @@ priv fn probe_repo(repo: str) -> bool needs { std.sys.Fs, std.sys.Process } {
 }
 
 test "audit X a resumed task must keep its merge_back" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-audit-x")?
         defer { td.close() ?? () }
         let repo = std.sys.Fs.resolve(td.path())?
@@ -168,25 +265,47 @@ test "audit X a resumed task must keep its merge_back" {
         let _ = drain_native(fx)
         assert std.sys.Fs.exists("${repo}/two.txt")?
     }
+        }
+    }
 }
 
 test "audit T a fork must show the tool calls of its source" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t")
         assert queue_turn(fx, "t", "call probe {}") is .Queued
         assert drain(fx) == 1u64
-        let made = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (s.fork_thread(store.ForkThreadInput { source_id: "t", new_id: "f", now_ms: 5i64 }) ?? .None).is_some() }
+        let made = store.run_store< bool>(fx.db) { mut s => (s.fork_thread(store.ForkThreadInput { source_id: "t", new_id: "f", now_ms: 5i64 }) ?? .None).is_some() }
         assert made
         assert queue_turn(fx, "f", "next") is .Queued
         assert drain(fx) == 1u64
         assert probe_items(fx, "f").contains("tool_call=")
     }
+        }
+    }
 }
 
 test "audit H a waited result must not arrive twice after a restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-audit-h")?
         defer { td.close() ?? () }
         let path = "${td.path()}/falq.db"
@@ -215,10 +334,21 @@ test "audit H a waited result must not arrive twice after a restart" {
         assert done
         assert !texts(fx, "p").contains("[Subagent a completed]")
     }
+        }
+    }
 }
 
 test "audit D a task's text must not be streamed as its parent's" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "p")
@@ -239,10 +369,21 @@ test "audit D a task's text must not be streamed as its parent's" {
         let seen = std.text.join(["${e.event}:${e.data}" for e in on_parent], "|")
         assert !seen.contains("PARTIAL-ANSWER") && frames(fx, "a").contains("PARTIAL-ANSWER")
     }
+        }
+    }
 }
 
 test "audit E a nested task's files must reach the caller of a merge_back patch task" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-audit-e")?
         defer { td.close() ?? () }
         let repo = std.sys.Fs.resolve(td.path())?
@@ -254,10 +395,12 @@ test "audit E a nested task's files must reach the caller of a merge_back patch 
         let _ = drain_native(fx)
         assert std.sys.Fs.exists("${repo}/b.txt")?
     }
+        }
+    }
 }
 
 /// The fixtures of a turn that has nobody to talk to, for a model and tools of the test's own.
-priv fn run_with(fx: FalqRuntime, llm_deletes: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn run_with(fx: FalqRuntime, llm_deletes: bool) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let cell = fx.to_cell()
     defer FalqRuntime.close_cell(move cell)
     provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}) } {
@@ -266,13 +409,13 @@ priv fn run_with(fx: FalqRuntime, llm_deletes: bool) -> u64 needs { std.sys.Fs, 
 }
 
 /// Deletes or force-stops thread `t` while its turn waits for the model.
-priv layer IntrudingLlm(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, deletes: bool): agent.Llm needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
+priv layer IntrudingLlm(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, deletes: bool): agent.Llm needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
     fn complete(_model: str, _system_prompt: str, _messages: [agent.Message], on_delta: agent.LlmDelta -> bool) -> agent.LlmReply fails { agent.LlmError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let _ = on_delta(.Text { text: "half an ans" })
         if deletes {
-            let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.delete_thread("t")).is_ok() }
+            let _ = store.run_store< bool>(fx.db) { mut s => (try s.delete_thread("t")).is_ok() }
         } else {
             let _ = force_stop_thread(fx, "t")
         }
@@ -281,7 +424,16 @@ priv layer IntrudingLlm(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, dele
 }
 
 test "a thread deleted under its running turn stays deleted" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t")
@@ -289,10 +441,21 @@ test "a thread deleted under its running turn stays deleted" {
         assert run_with(fx, true) == 1u64
         assert texts(fx, "t") == "" && probe_items(fx, "t") == ""
     }
+        }
+    }
 }
 
 test "a forced stop is announced once and keeps what was said" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t")
@@ -301,10 +464,21 @@ test "a forced stop is announced once and keeps what was said" {
         assert frames(fx, "t").split("event: turn_settled\n").len() == 2u64
         assert phase_of(fx, "t-op") == "cancelled" && probe_items(fx, "t").contains("half an ans")
     }
+        }
+    }
 }
 
 test "an external agent gets no task whose limits it would not keep" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "p")
@@ -315,10 +489,21 @@ test "an external agent gets no task whose limits it would not keep" {
         }
         assert orch(fx, caller_job(), "delegate_task", "{\"task\":\"x\",\"task_id\":\"c\",\"max_steps\":3}").contains("running")
     }
+        }
+    }
 }
 
 test "a resumed task takes no other model, harness or isolation" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "p")
@@ -329,10 +514,21 @@ test "a resumed task takes no other model, harness or isolation" {
         }
         assert orch(fx, caller_job(), "delegate_task", "{\"task\":\"y\",\"resume_task_id\":\"a\"}", "c3").contains("running")
     }
+        }
+    }
 }
 
 test "a task sees its own family and nothing else" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "p")
@@ -346,6 +542,8 @@ test "a task sees its own family and nothing else" {
         assert !orch(fx, child, "read_thread", "{\"thread_id\":\"p\"}").starts_with("error: ")
         assert orch(fx, caller_job(), "list_threads", "{}").contains("private")
     }
+        }
+    }
 }
 
 /// The id of a new wait, or 0 when it is refused.
@@ -354,7 +552,16 @@ priv fn begin_test_wait(fx: FalqRuntime, owner: str, over_mcp: bool = true) -> u
 }
 
 test "calls over MCP that wait leave a worker for the others, and end only their own wait" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let begun = [begin_test_wait(fx, "o${i}") for i in 1u64..AGENT_CALL_WORKERS]
@@ -366,10 +573,12 @@ test "calls over MCP that wait leave a worker for the others, and end only their
         let late = begin_test_wait(fx, "late")
         assert late != 0u64 && begin_test_wait(fx, "later") == 0u64
     }
+        }
+    }
 }
 
 /// Claims the turn `turn:p` with `options` and answers the claims of a token for it.
-priv fn claimed_caller(fx: FalqRuntime, options: agent.TurnOptions) -> OrchestratorClaims needs { std.sys.Fs, std.sys.Clock } fails { std.NotFound } {
+priv fn claimed_caller(fx: FalqRuntime, options: agent.TurnOptions) -> OrchestratorClaims needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { std.NotFound } {
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.listen_port) { p => p.store(4242u64, std.sync.Ordering.Release) }
     let _ = submit_turn(fx, caller_job(options))
     let _ = fx.turns.claim_turn("turn:p")
@@ -378,7 +587,16 @@ priv fn claimed_caller(fx: FalqRuntime, options: agent.TurnOptions) -> Orchestra
 }
 
 test "a call over MCP that changes something waits for the person its turn asks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -399,18 +617,20 @@ test "a call over MCP that changes something waits for the person its turn asks"
                 assert load_subagent(fx, id).is_some() == approved
             }
         }
-        let shown = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(fx.db) { mut s => s.list_turn_items("p", 0i64, 50i64) ?? [] }
+        let shown = store.run_store< Vec<store.TurnItemRow>>(fx.db) { mut s => s.list_turn_items("p", 0i64, 50i64) ?? [] }
         let cards = [i.clone() for i in shown if i.kind == "approval"]
         assert cards.len() == 2u64 && cards[0].name == "delegate_task" && cards[0].meta_json.contains("decline") && cards[1].meta_json.contains("accept")
+    }
+        }
     }
 }
 
 /// Answers the first card of thread `p` that shows up within five seconds.
-priv fn answer_next_card(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, approved: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv fn answer_next_card(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, approved: bool) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     for _ in 0u64..500u64 {
-        let cards = std.sync.Shared.with_mutex<store.Store, Vec<PendingCard>>(fx.db) { mut s => pending_cards(mut s) }
+        let cards = store.run_store< Vec<PendingCard>>(fx.db) { mut s => pending_cards(mut s) }
         if !cards.is_empty() {
             let _ = confirm_thread(fx, "p", ConfirmRequest { approved: approved, call_id: cards[0].call_id.clone() })
             return
@@ -420,7 +640,16 @@ priv fn answer_next_card(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, app
 }
 
 test "a token of a planning turn changes nothing over MCP" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -434,10 +663,21 @@ test "a token of a planning turn changes nothing over MCP" {
             assert over_mcp.is_error && native == "error: ${over_mcp.text}"
         }
     }
+        }
+    }
 }
 
 test "the card a person answered is in the timeline" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -453,15 +693,26 @@ test "the card a person answered is in the timeline" {
             std.tasks.Task.join_ok(move pool)
             done
         }
-        let items = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(fx.db) { mut s => s.list_turn_items("t", 0i64, 50i64) ?? [] }
+        let items = store.run_store< Vec<store.TurnItemRow>>(fx.db) { mut s => s.list_turn_items("t", 0i64, 50i64) ?? [] }
         let cards = [i.clone() for i in items if i.kind == "approval"]
         assert done && cards.len() == 1u64 && cards[0].call_id == "c1" && cards[0].name == "probe"
         assert cards[0].content == "" && cards[0].meta_json.contains("\"decision\":\"accept\"")
     }
+        }
+    }
 }
 
 test "the worktree of a task is set up before the task works in it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-audit-s")?
         defer { td.close() ?? () }
         let repo = std.sys.Fs.resolve(td.path())?
@@ -469,7 +720,7 @@ test "the worktree of a task is set up before the task works in it" {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "p", repo)
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        store.run_store< ()>(fx.db) { mut s =>
             let _ = (try s.upsert_project(store.ProjectRow { id: "pr", name: "P", cwd: repo.clone(), setup_script: "echo ready >> setup.txt", machine_id: "local", created_at: 1i64, updated_at: 1i64 })).is_ok()
         }
         let _ = start_subagent(fx, isolated_input("s", "call bash {\"command\":\"cp setup.txt seen.txt\"}"), agent.TurnOptions {}, "", false)?
@@ -479,6 +730,8 @@ test "the worktree of a task is set up before the task works in it" {
         // Once, for the first turn only.
         assert std.sys.Fs.read_text("${repo}/.falq/worktrees/sub-s/seen.txt")? == "ready\n" && std.sys.Fs.read_text("${repo}/.falq/worktrees/sub-s/setup.txt")? == "ready\n"
         assert frames(fx, agent.APP_EVENTS_TOPIC).contains("worktree_setup")
+    }
+        }
     }
 }
 
@@ -490,7 +743,16 @@ priv layer ParrotLlm: agent.Llm {
 }
 
 test "the web client's requests for forks, titles, summaries, files and merges are understood" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-audit-api")?
         defer { td.close() ?? () }
         let dir = std.sys.Fs.resolve(td.path())?
@@ -554,6 +816,8 @@ test "the web client's requests for forks, titles, summaries, files and merges a
             let merge = http.TestReq.post("/api/v1/threads/early/merge-back").json(MergeBackRequest { summary: "s" }).bearer(EDGE_KEY)
             assert srv.call(merge).status == 409u16
             assert stop_subagent(fx, "below") && srv.call(merge).json<MergeBackReply>()?.ok
+        }
+    }
         }
     }
 }

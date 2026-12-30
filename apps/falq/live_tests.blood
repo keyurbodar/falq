@@ -2,7 +2,7 @@
 namespace falq
 
 priv struct LiveFixture {
-    pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
+    pub db: store.Store
     pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
     pub terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>
     pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
@@ -12,15 +12,14 @@ priv struct LiveFixture {
     pub sessions: SessionVerifier
 }
 
-priv fn LiveFixture.open() -> LiveFixture needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+priv fn LiveFixture.open() -> LiveFixture needs { store.FalqDb, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
     let limiter = ClientLimiter.new(1000u64, 1000u64)?
     errdefer { ClientLimiter.close(move limiter) }
     let hub_raw = agent.EventHubState.new("epoch-live")?
     let terms_raw = agent.TerminalHubState.new()?
     let subagents_raw = agent.SubagentHubState.new(2u64)?
     let db_raw = try { store.Store.open_memory()? } catch { _ => fail std.sys.IoError { kind: .Invalid, path: "store" } }
-    let db = std.sync.Shared.new_mutex<store.Store>(move db_raw)
-    errdefer { std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() }) }
+    let db = move db_raw
     let hub = std.sync.Shared.new_mutex<agent.EventHubState>(move hub_raw)
     errdefer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
     let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(move terms_raw)
@@ -47,7 +46,6 @@ priv fn LiveFixture.close(move f: LiveFixture) needs { std.sys.Fs, std.sys.Proce
     let LiveFixture { db, hub, terms, subagents, limiter, cell, m, sessions } = move f
     SessionVerifier.close(move sessions)
     FalqRuntime.close_cell(move cell)
-    std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
     std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
@@ -91,7 +89,16 @@ priv fn stream_req(target: str) -> http.TestReq {
 }
 
 test "FalqExchange streams live turns over SSE, resumes from Last-Event-ID, resets stale epochs, and unsubscribes on close" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = LiveFixture.open()?
         defer { f.close() }
         provide {
@@ -152,6 +159,8 @@ test "FalqExchange streams live turns over SSE, resumes from Last-Event-ID, rese
             }
         }
     }
+        }
+    }
 }
 
 priv fn ws_req(token: str) -> http.TestReq {
@@ -164,7 +173,16 @@ priv fn ws_req(token: str) -> http.TestReq {
 }
 
 test "/ws answers the RFC 6455 handshake, and refuses bad tokens, plain requests and cross-origin pages" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = LiveFixture.open()?
         defer { f.close() }
         provide {
@@ -198,6 +216,8 @@ test "/ws answers the RFC 6455 handshake, and refuses bad tokens, plain requests
                 assert srv.call(ws_req("").host("127.0.0.1:4243").header("Origin", "https://evil.example")).status == 403u16
                 assert srv.call(ws_req("").host("127.0.0.1:4243").header("Origin", "http://127.0.0.1:4243")).status == 101u16
             }
+        }
+    }
         }
     }
 }
@@ -383,7 +403,16 @@ priv fn ws_script(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.C
 }
 
 test "/ws serves JSON-RPC, live turns, abort and offset recovery over a loopback socket" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = LiveFixture.open()?
         defer { f.close() }
         let port = WsPort.new()
@@ -437,6 +466,8 @@ test "/ws serves JSON-RPC, live turns, abort and offset recovery over a loopback
             assert problem == ""
         }
     }
+        }
+    }
 }
 
 /// Has one idle session for every thread it is asked about.
@@ -475,7 +506,16 @@ priv fn abort_while_busy(port: u16) -> str needs { std.sys.Clock, std.tasks.Task
 }
 
 test "an abort gets through while turns hold every shared worker, and the reactor holds no handlers" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = LiveFixture.open()?
         defer { f.close() }
         let work = http.WorkerPool.new(http.WorkerConfig { workers: 1u64 })?
@@ -525,6 +565,8 @@ test "an abort gets through while turns hold every shared worker, and the reacto
             assert problem == ""
             let held = FalqApi.get_thread_session("w").acp_sessions
             assert held.len() == 1u64 && held[0].session_id == "acp-w"
+        }
+    }
         }
     }
 }

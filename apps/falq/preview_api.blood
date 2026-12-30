@@ -676,12 +676,8 @@ priv const BLOB_EDGE_MIN: u64 = 32u64
 priv const BLOB_EDGE_MAX: u64 = 4096u64
 
 /// The attached file `id`.
-priv fn read_blob(fx: FalqRuntime, id: str) -> store.BlobRow needs { std.sys.Fs } fails { http.Answered } {
-    let read: Result<Option<store.BlobRow>, bsqlite.Error> = if fx.readers is .Some(rp) && (try rp.get_blob(id)) is .Ok(row) {
-        .Ok(row)
-    } else {
-        std.sync.Shared.with_mutex<store.Store, Result<Option<store.BlobRow>, bsqlite.Error>>(fx.db) { mut s => try s.get_blob(id) }
-    }
+priv fn read_blob(fx: FalqRuntime, id: str) -> store.BlobRow needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
+    let read: Result<Option<store.BlobRow>, sql.Error> = store.run_store< Result<Option<store.BlobRow>, sql.Error>>(fx.db) { mut s => try s.get_blob(id) }
     match read {
         .Ok(.Some(blob)) => blob.clone()
         .Ok(.None) => fail answered(404u16, "unknown_blob", "no blob '${id}'")
@@ -714,7 +710,7 @@ priv fn bytes_reply(req: http.Request, etag: str, mime: str, data: [u8], cache: 
 priv const BLOB_CACHE: str = "private, max-age=31536000, immutable"
 
 /// The attached file `id`, as a smaller picture when that is asked for and helps.
-priv fn serve_blob(fx: FalqRuntime, id: str, max_edge: Option<u64>, req: http.Request) -> http.Response needs { std.sys.Fs } fails { http.Answered } {
+priv fn serve_blob(fx: FalqRuntime, id: str, max_edge: Option<u64>, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } fails { http.Answered } {
     let edge: u64 = if max_edge is .Some(n) { std.num.clamp(n, BLOB_EDGE_MIN, BLOB_EDGE_MAX) } else { 0u64 }
     let key = "blob|${id}|${edge}"
     let known: Option<Thumbnail> = if edge == 0u64 { .None } else {

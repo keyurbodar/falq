@@ -15,12 +15,21 @@ priv fn queue_clone(fx: FalqRuntime, id: str, url: str, path: str, is_cancelled:
     std.sync.Shared.with_mutex<Vec<CloneJob>, ()>(fx.clones) { mut all => all.push(CloneJob { id: id.clone(), url: url.clone(), path: path.clone(), name: id.clone(), is_cancelled: is_cancelled }) }
 }
 
-priv fn stored_project(db: std.sync.Shared<std.sync.Mutex<store.Store>>, id: str) -> Option<store.ProjectRow> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Option<store.ProjectRow>>(db) { mut s => s.get_project(id) ?? .None }
+priv fn stored_project(db: store.Store, id: str) -> Option<store.ProjectRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<store.ProjectRow>>(db) { mut s => s.get_project(id) ?? .None }
 }
 
 test "bootstrap says where each thread comes from, and where projects and scratch threads go" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave11")?
@@ -46,7 +55,7 @@ test "bootstrap says where each thread comes from, and where projects and scratc
         } {
             let srv = http.TestServer.new()?
             for id in ["t", "fork", "sub", "side"] { save_thread(f.db, id, "/repo")? }
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s =>
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
                 try {
                     s.set_thread_lineage(store.ThreadLineage { thread_id: "fork", parent_thread_id: "t", root_thread_id: "t", relationship: "fork", forked_from_turn_id: "u1", worktree_path: "/repo/wt", worktree_branch: "b" })?
                     s.set_thread_lineage(store.ThreadLineage { thread_id: "sub", parent_thread_id: "fork", root_thread_id: "t", relationship: "subagent" })?
@@ -71,10 +80,21 @@ test "bootstrap says where each thread comes from, and where projects and scratc
             assert first.child_threads.any({ t => t.thread.id == "side" && t.lineage.is_side_chat })
         }
     }
+        }
+    }
 }
 
 test "a snapshot has the end of a thread and all around it, and pages back without a gap" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave11")?
@@ -99,7 +119,7 @@ test "a snapshot has the end of a thread and all around it, and pages back witho
         } {
             let srv = http.TestServer.new()?
             for id in ["t", "other"] { save_thread(f.db, id, root)? }
-            let blobs = std.sync.Shared.with_mutex<store.Store, Result<Vec<str>, bsqlite.Error>>(f.db) { mut s =>
+            let blobs = store.run_store< Result<Vec<str>, sql.Error>>(f.db) { mut s =>
                 try {
                     let a = s.put_blob("image/png", "a.png", std.bytes.of_str("AAAA").view_of(), 1i64)?.id
                     let b = s.put_blob("text/plain", "b.txt", std.bytes.of_str("BB").view_of(), 1i64)?.id
@@ -169,10 +189,21 @@ test "a snapshot has the end of a thread and all around it, and pages back witho
             assert none.status == 200u16 && none.json<ThreadSnapshotReply>()?.thread is .None
         }
     }
+        }
+    }
 }
 
 test "a snapshot counts the lines of a turn from its worktree checkpoints, and stops at 4 MiB of text" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave11")?
@@ -204,7 +235,7 @@ test "a snapshot counts the lines of a turn from its worktree checkpoints, and s
             std.sys.write_text("${repo}/new file.txt", "x\n")?
             let after = store.capture_vcs_checkpoint(repo, "t", 2u64)?.ref_name
             let big = "b".repeat(3_000_000u64)
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s =>
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
                 try {
                     for (id, at) in [("u", 1i64), ("open", 2i64)] { s.upsert_durable_turn(store.DurableTurnRow { id: id.clone(), thread_id: "t", op_id: id.clone(), phase: "completed", prompt: "p", created_at: at })? }
                     s.insert_vcs_checkpoint(store.VcsCheckpointRow { thread_id: "t", turn_id: "u", ordinal: 1i64, scope_id: "t", baseline_ref: before.clone(), post_ref: after.clone(), cwd: repo.clone(), created_at_ms: 1i64 })?
@@ -225,10 +256,21 @@ test "a snapshot counts the lines of a turn from its worktree checkpoints, and s
             }
         }
     }
+        }
+    }
 }
 
 test "create-new makes a repository in a new directory only, and the scratch project is made once" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave11")?
@@ -278,10 +320,12 @@ test "create-new makes a repository in a new directory only, and the scratch pro
             let told = app_events(f.hub, 0u64).len()
             assert srv.call(ask_post(scratch, "{}")).json<ScratchReply>()?.project == first.project && app_events(f.hub, 0u64).len() == told
             // Its settings outlive a move of the directory.
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s => try s.upsert_project(store.ProjectRow { default_model: "m", ..first.project.clone() }) }?
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s => try s.upsert_project(store.ProjectRow { default_model: "m", ..first.project.clone() }) }?
             std.sync.Shared.with_mutex<store.Config, ()>(fx.config_shared) { mut c => c.workspace.scratch_dir = "${root}/elsewhere" }
             let moved = srv.call(ask_post(scratch, "{}")).json<ScratchReply>()?.project
             assert moved.cwd == "${root}/elsewhere" && moved.default_model == "m" && stored_project(f.db, "scratch") == .Some(moved)
+        }
+    }
         }
     }
 }
@@ -304,7 +348,16 @@ test "only the URLs of other machines are cloned, and none names an option, a he
 }
 
 test "a clone goes on in the background, becomes a project, and leaves nothing when it fails or is cancelled" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave11")?
@@ -361,7 +414,7 @@ test "a clone goes on in the background, becomes a project, and leaves nothing w
             let bad = clone_events(f.hub, "bad")
             assert std.text.join([e.status.clone() for e in bad], " ") == "cloning failed" && !bad[1].error.is_empty() && !std.sys.Fs.exists("${root}/bad")?
             assert std.text.join([e.status.clone() for e in clone_events(f.hub, "late")], " ") == "cloning cancelled" && !std.sys.Fs.exists("${root}/late")?
-            assert std.sync.Shared.with_mutex<store.Store, u64>(f.db, { mut s => (s.list_projects() ?? []).len() }) == 1u64
+            assert store.run_store< u64>(f.db, { mut s => (s.list_projects() ?? []).len() }) == 1u64
 
             // As the server runs it: on its own until `stop` is set, and then what still waits is given up.
             scope {
@@ -376,6 +429,8 @@ test "a clone goes on in the background, becomes a project, and leaves nothing w
             queue_clone(fx, "waits", "${root}/repo", "${root}/waits")
             clone_task(cell, stop)
             assert std.text.join([e.status.clone() for e in clone_events(f.hub, "waits")], " ") == "cancelled" && !std.sys.Fs.exists("${root}/waits")?
+        }
+    }
         }
     }
 }
@@ -402,7 +457,16 @@ test "cancelling a clone ends its git at once" {
 }
 
 test "a file opens at its line in an editor of the list, which gets it as one argument" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave11")?
@@ -455,10 +519,21 @@ test "a file opens at its line in an editor of the list, which gets it as one ar
             assert editor_args("zed", "/a", 3u64) == ["/a:3"] && editor_args("code", "/a", 0u64) == ["/a"]
         }
     }
+        }
+    }
 }
 
 test "ignored files and metadata are those of the project alone, and nothing outside it is told" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-wave11")?
@@ -518,6 +593,8 @@ test "ignored files and metadata are those of the project alone, and nothing out
             }
             assert srv.call(http.TestReq.get("${meta}?path=a.txt&cwd=${root}").bearer(EDGE_KEY)).status == 403u16
             assert srv.call(http.TestReq.get("/api/v1/projects/nope/workspace/metadata?path=a").bearer(EDGE_KEY)).status == 404u16
+        }
+    }
         }
     }
 }

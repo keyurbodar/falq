@@ -51,11 +51,19 @@ test "mcp.json parses stdio and http servers, and placeholders without a value a
         assert res is .Err(b) && b.message.contains("not valid JSON")
     }
 
-    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } { provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("REGION", "eu")
         let key = store.derive_master_key_32("mcp-test")
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let shared = store.Store.open_memory()?
         assert seed_store(shared, key.view_of(), "T")
         provide { VaultSecrets(shared, key) } {
             assert expand_mcp_value("$${REGION}:$${vault:T}:$${ZONE:-1a}")? == "eu:s3cret:1a"
@@ -65,11 +73,13 @@ test "mcp.json parses stdio and http servers, and placeholders without a value a
             assert (try expand_mcp_value("$${ZONE")).is_err()
         }
     } }
+        }
+    }
 }
 
 /// Stores `s3cret` under `name`, along with a tool its server no longer offers.
-priv fn seed_store(shared: std.sync.Shared<std.sync.Mutex<store.Store>>, key: [u8], name: str) -> bool needs { std.sys.Fs, std.sys.Random } {
-    std.sync.Shared.with_mutex<store.Store, bool>(shared, { mut s =>
+priv fn seed_store(shared: store.Store, key: [u8], name: str) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Random } {
+    store.run_store< bool>(shared, { mut s =>
         try {
             s.vault_set_secure(key, name, "s3cret", 1i64)?
             s.upsert_mcp_tool(store.McpToolRow { id: "mock/gone", server: "mock", name: "gone", description: "", input_schema_json: "{}" })?
@@ -83,8 +93,8 @@ priv fn seed_store(shared: std.sync.Shared<std.sync.Mutex<store.Store>>, key: [u
     })
 }
 
-priv fn stored_tools(shared: std.sync.Shared<std.sync.Mutex<store.Store>>) -> Vec<McpToolSpec> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Vec<McpToolSpec>>(shared, { mut s =>
+priv fn stored_tools(shared: store.Store) -> Vec<McpToolSpec> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Vec<McpToolSpec>>(shared, { mut s =>
         let out: Vec<McpToolSpec> = []
         for r in s.list_mcp_tools() ?? [] {
             out.push(McpToolSpec { server: r.server.clone(), name: r.name.clone(), description: r.description.clone(), input_schema_json: r.input_schema_json.clone() })
@@ -113,12 +123,20 @@ priv fn mock_config(script: str) -> str {
 }
 
 test "a stdio MCP server is discovered into the lazy view and called with its vault secret" {
-    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } { provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
         std.sys.Env.Test.set("FALQ_TEST_LEAK", "must-not-reach-servers")
         let key = store.derive_master_key_32("mcp-test")
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let shared = store.Store.open_memory()?
         assert seed_store(shared, key.view_of(), "API")
         let td = std.r#test.TempDir.with_prefix("falq-mcp")?
         defer { td.close() ?? () }
@@ -152,6 +170,8 @@ test "a stdio MCP server is discovered into the lazy view and called with its va
             assert (try McpTools.call("nope", "echo_env", "{}")).is_err()
         }
     } }
+        }
+    }
 }
 
 /// A Streamable HTTP server: JSON for `initialize`, SSE for the rest. Changing `epoch` makes it
@@ -237,10 +257,18 @@ priv layer MockMcpClient(epoch: std.sync.Shared<std.sync.Atomic<u64>>): http.Cli
 test "an HTTP MCP server is called over SSE replies and reinitialized after its session expires" {
     let epoch = std.sync.Shared.new_atomic<u64>(1u64)
     defer std.sync.Shared.release_atomic<u64>(move epoch)
-    provide { std.sys.Host, MockMcpHttp(epoch) } {
+    provide { std.sys.Host, MockMcpHttp(epoch) , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let key = store.derive_master_key_32("mcp-test")
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let shared = store.Store.open_memory()?
         assert seed_store(shared, key.view_of(), "T")
         let specs = parse_mcp_config("{\"mcpServers\":{\"web\":{\"url\":\"https://mcp.test/mcp\",\"headers\":{\"Authorization\":\"Bearer $${vault:T}\"}}}}")?
         let state = std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(specs))
@@ -253,6 +281,8 @@ test "an HTTP MCP server is called over SSE replies and reinitialized after its 
             let expired: Result<str, ToolError> = try McpTools.call("web", "add", "{}")
             assert expired is .Err(e) && e.message.contains("404")
             assert McpTools.call("web", "add", "{}")? == "v=2025-03-26 s2"
+        }
+    }
         }
     }
 }
@@ -286,7 +316,16 @@ done
 "##
 
 test "MCP resources, prompts, notifications, ACP serialization, and reload_specs work end-to-end" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-mcp-rich")?
         defer { td.close() ?? () }
         let script = "${td.path()}/rich_mcp.sh"
@@ -294,8 +333,7 @@ test "MCP resources, prompts, notifications, ACP serialization, and reload_specs
         let _ = run_bash("chmod +x '${script}'", "", 5000u64)?
 
         let key = store.derive_master_key_32("mcp-rich")
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let shared = store.Store.open_memory()?
         assert seed_store(shared, key.view_of(), "TOK")
 
         let specs: Vec<(str, McpServerSpec)> = [
@@ -328,6 +366,8 @@ test "MCP resources, prompts, notifications, ACP serialization, and reload_specs
                 st.reload_specs(next_specs)
             })
             assert to_sync == ["second"] && all_names == ["rich", "second"]
+        }
+    }
         }
     }
 }

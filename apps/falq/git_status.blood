@@ -19,32 +19,29 @@ pub struct GitPrWire {
 priv fn branch_kind(branch: str) -> str { "branch:${branch}" }
 
 /// The cached pull request of `branch` in the repository `id`; its payload is `null` for a branch without one.
-priv fn cached_branch_pr(db: std.sync.Shared<std.sync.Mutex<store.Store>>, readers: Option<store.ReaderPool>, id: store.GitRepoIdentity, branch: str) -> Option<store.PrCacheEntry> needs { std.sys.Fs } {
+priv fn cached_branch_pr(db: store.Store, id: store.GitRepoIdentity, branch: str) -> Option<store.PrCacheEntry> needs { store.FalqDb, std.sys.Fs } {
     let host = id.host.lower()
     let repository = "${id.owner}/${id.name}"
-    if readers is .Some(rp) && (try rp.get_pr_cache(host, repository, 0i64, branch_kind(branch))) is .Ok(row) {
-        return row
-    }
-    std.sync.Shared.with_mutex<store.Store, Option<store.PrCacheEntry>>(db) { mut s => s.get_pr_cache(host, repository, 0i64, branch_kind(branch)) ?? .None }
+    store.run_store< Option<store.PrCacheEntry>>(db) { mut s => s.get_pr_cache(host, repository, 0i64, branch_kind(branch)) ?? .None }
 }
 
 /// The pull request of the branch checked out in `dir`, as last heard of.
-priv fn known_branch_pr(db: std.sync.Shared<std.sync.Mutex<store.Store>>, readers: Option<store.ReaderPool>, dir: str, status: store.GitRichStatus) -> Option<GitPrWire> needs { std.sys.Fs } {
+priv fn known_branch_pr(db: store.Store, dir: str, status: store.GitRichStatus) -> Option<GitPrWire> needs { store.FalqDb, std.sys.Fs } {
     if status.branch.is_empty() || status.is_default_ref || status.provider_kind != "github" { return .None }
     let id = store.git_repo_identity(dir) ?? return .None
-    let entry = cached_branch_pr(db, readers, id, status.branch) ?? return .None
+    let entry = cached_branch_pr(db, id, status.branch) ?? return .None
     let pr: Option<GitPrWire> = try std.json.decode<GitPrWire>(entry.payload_json)
     pr
 }
 
 /// What `/git/status` answers.
-priv fn describe_git_status(fx: FalqRuntime, dir: str) -> GitStatusReply needs { std.sys.Fs } {
+priv fn describe_git_status(fx: FalqRuntime, dir: str) -> GitStatusReply needs { store.FalqDb, std.sys.Fs } {
     let reply = read_git_status(fx, dir)
     reply.rev = wire_rev(std.json.encode(reply))
     reply
 }
 
-priv fn read_git_status(fx: FalqRuntime, dir: str) -> GitStatusReply needs { std.sys.Fs } {
+priv fn read_git_status(fx: FalqRuntime, dir: str) -> GitStatusReply needs { store.FalqDb, std.sys.Fs } {
     let status = fx.git_status.rich_status(dir)
     if !status.is_repo {
         let why = try { let _ = store.git_summary_safe(dir)?; "" } catch { store.ScmError { message, .. } => message.clone() }
@@ -53,7 +50,7 @@ priv fn read_git_status(fx: FalqRuntime, dir: str) -> GitStatusReply needs { std
     GitStatusReply {
         ok: true,
         summary: .Some(store.GitSummary { repo_root: status.repo_root.clone(), branch: status.branch.clone(), head_oid: status.head_oid.clone(), changed_files: status.changed_files }),
-        pr: known_branch_pr(fx.db, fx.readers, dir, status),
+        pr: known_branch_pr(fx.db, dir, status),
         status: status,
     }
 }

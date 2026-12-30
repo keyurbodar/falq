@@ -22,7 +22,7 @@ pub fn control_plane_tool_specs() -> Vec<ToolSpec> {
     [
         ToolSpec {
             name: "falq_set_theme",
-            description: "Activate a Falq UI theme across Web and Android in 1 call (e.g. 'gruvbox', 'rose-pine', 'blood', 'default', 'material-you', or any ~/.falq/extensions/<id> theme). Persists to config.toml + settings and broadcasts live with zero reload.",
+            description: "Activate a Falq UI theme across Web and Android in 1 call (gruvbox, rose-pine, blood, default, material-you, or extension id) with live broadcast.",
             params_json: "{\"type\":\"object\",\"properties\":{\"theme\":{\"type\":\"string\",\"description\":\"Theme id (e.g. gruvbox, rose-pine, blood, default, material-you, or installed extension id).\"},\"appearance\":{\"type\":\"string\",\"enum\":[\"dark\",\"light\",\"system\"],\"description\":\"Optional appearance mode override.\"}},\"required\":[\"theme\"]}",
         },
         ToolSpec {
@@ -552,16 +552,17 @@ priv fn deferred_tool_specs(filter: ToolSpecFilter) -> Vec<ToolSpec> {
 }
 
 /// The deferred tools by purpose, in the order the index shows them.
-priv const DEFERRED_TOOL_GROUPS: [(str, [str; 6]); 10] = [
+priv const DEFERRED_TOOL_GROUPS: [(str, [str; 6]); 11] = [
     ("code", ["ast", "syntax_search", "fuzzy_find", "", "", ""]),
     ("precise edits", ["hashline_read", "hashline_edit", "apply_patch", "", "", ""]),
     ("undo", ["checkpoint", "rewind", "", "", "", ""]),
     ("memory", ["memory_search", "memory_save", "core_memory_set", "", "", ""]),
     ("planning", ["todo_write", "todo_read", "manage_skill", "send_to_thread", "", ""]),
     ("delegated tasks", ["delegate_batch", "task_status", "task_cancel", "orchestrator_capabilities", "", ""]),
-    ("other threads", ["list_threads", "read_thread", "thread_interrupt", "", "", ""]),
+    ("other threads", ["list_threads", "read_thread", "t3_thread_read", "thread_interrupt", "", ""]),
     ("documents", ["doc_write", "doc_read", "doc_list", "render_mermaid", "", ""]),
     ("extensions", ["ext_list", "ext_new", "ext_check", "ext_apply", "ext_verify", "ext_errors"]),
+    ("app control", ["falq_set_theme", "falq_settings_patch", "falq_open_mode", "falq_app_state", "", ""]),
     ("batch and archives", ["codemode_dag", "archive", "", "", "", ""]),
 ]
 

@@ -5,7 +5,7 @@ namespace falq
 
 priv layer WorktreeOpsTestApp(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_worktree_ops_routes(mut b, http.RoutePolicy { body_plan: .Buffer })?
     }
@@ -68,7 +68,16 @@ test "worktree_ops: parse_proc_net_tcp_listening extracts IPv4 and IPv6 LISTEN (
 }
 
 test "worktree_ops: checkpoints CRUD, live broadcast, and config loader" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wt-cp")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -78,8 +87,7 @@ test "worktree_ops: checkpoints CRUD, live broadcast, and config loader" {
         std.sys.write_text("${repo}/falq.yaml", "setupScript: echo hi\nsetupAgentStartupPolicy: wait-for-setup\n")?
         std.sys.write_text("${repo}/.worktreeinclude", ".env\n")?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-wt-cp")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -124,10 +132,21 @@ test "worktree_ops: checkpoints CRUD, live broadcast, and config loader" {
         }
         assert frames.any({ f => f.event == WT_CHECKPOINT_EVENT })
     }
+        }
+    }
 }
 
 test "worktree_ops: cleanup preview/run preserves unmerged branches and resolve force-deletes or keeps" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wt-clean")?
         defer { td.close() ?? () }
         let root = std.sys.Fs.resolve(td.path())?
@@ -147,8 +166,7 @@ test "worktree_ops: cleanup preview/run preserves unmerged branches and resolve 
         test_git_ok(repo, ["worktree", "add", "-b", "feat/dirty", wt_dirty.clone()])
         std.sys.write_text("${wt_dirty}/dirty.txt", "uncommitted\n")?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-wt-clean")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -203,10 +221,21 @@ test "worktree_ops: cleanup preview/run preserves unmerged branches and resolve 
             assert after_list.branches.is_empty()
         }
     }
+        }
+    }
 }
 
 test "worktree_ops: multi-repo scan discovers nested git repos and task-folder creates aligned worktrees + symlinks" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wt-multi")?
         defer { td.close() ?? () }
         let root = std.sys.Fs.resolve(td.path())?
@@ -223,8 +252,7 @@ test "worktree_ops: multi-repo scan discovers nested git repos and task-folder c
         // Create a symlinked dir to ensure scan skips symlinks cleanly.
         std.sys.Fs.symlink(repo_a, "${ws}/symlink-a")?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-wt-multi")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -259,6 +287,8 @@ test "worktree_ops: multi-repo scan discovers nested git repos and task-folder c
             assert std.sys.Fs.exists("${task_dir}/service-b/README.md") ?? false
             let agents_st = std.sys.Fs.lstat("${task_dir}/AGENTS.md")?
             assert agents_st.kind == .Symlink
+        }
+    }
         }
     }
 }

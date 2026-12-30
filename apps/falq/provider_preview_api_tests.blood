@@ -3,7 +3,7 @@ namespace falq
 
 priv layer Wave3TestApp(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let policy = http.RoutePolicy { body_plan: .Buffer }
         add_wave3_routes(mut b, policy)?
@@ -20,18 +20,26 @@ priv layer Wave3TestApp(
 }
 
 test "wave3: ACP registry providers CRUD, url-auth consent, logout, and harness_updated events" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave3-acp")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w3-acp")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
 
         let sample_registry = "{\"agents\":[{\"id\":\"custom-acp\",\"name\":\"Custom ACP\",\"version\":\"1.2.3\",\"description\":\"Custom ACP agent\",\"distribution\":{\"npx\":{\"package\":\"custom-acp@1.2.3\",\"args\":[\"--acp\"]}}}]}"
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+        store.run_store< Result<(), sql.Error>>(shared) { mut s =>
             try s.set_meta(W3_META_ACP_CACHE, sample_registry)
         }?
 
@@ -94,14 +102,24 @@ test "wave3: ACP registry providers CRUD, url-auth consent, logout, and harness_
             assert seen_harness
         }
     }
+        }
+    }
 }
 
 test "wave3: provider auth lifecycle with vault storage and install cancel/delete" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave3-auth")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w3-auth")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -165,6 +183,8 @@ test "wave3: provider auth lifecycle with vault storage and install cancel/delet
             assert idel_rep.ok && idel_rep.removed
         }
     }
+        }
+    }
 }
 
 test "wave3: pure GitHub source control auth endpoints and parser" {
@@ -173,11 +193,19 @@ test "wave3: pure GitHub source control auth endpoints and parser" {
     assert parsed.ok && parsed.authenticated && parsed.host == "github.com" && parsed.account == "octocat"
     assert parsed.scopes.len() == 3u64 && parsed.scopes[2u64] == "repo"
 
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave3-gh")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w3-gh")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -214,14 +242,24 @@ test "wave3: pure GitHub source control auth endpoints and parser" {
             assert wt_rep.ok && wt_rep.status == "cancelled" && !wt_rep.authenticated
         }
     }
+        }
+    }
 }
 
 test "wave3: preview browser sessions CRUD, URL validation, profiles, and preview_event broadcast" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave3-preview")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w3-prev")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -282,23 +320,33 @@ test "wave3: preview browser sessions CRUD, URL validation, profiles, and previe
             assert preview_events >= 4u64
         }
     }
+        }
+    }
 }
 
 test "wave3: server probe, client-error telemetry isolation, process signaling security, otlp check, tier, modes, and wrapped history" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave3-srv")?
         defer { td.close() ?? () }
         let data_dir = "${td.path()}/data"
         std.sys.Fs.make_dir_all(data_dir)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w3-srv")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
 
         // Seed threads, projects, messages, and usage for wrapped-history
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+        store.run_store< Result<(), sql.Error>>(shared) { mut s =>
             try {
                 s.upsert_project(store.ProjectRow {
                     id: "proj-w3",
@@ -352,12 +400,12 @@ test "wave3: server probe, client-error telemetry isolation, process signaling s
             let probe = std.json.decode<Wave3ServerProbeReply>(pr.body_text()?)?
             assert probe.ok && probe.status == "ok" && probe.server == "falq" && probe.timestamp_ms > 0i64
 
-            // 2. POST /api/v1/server/client-error writes ONLY to telemetry.db
+            // 2. POST /api/v1/server/client-error writes ONLY to telemetry.kv
             let ce = srv.call(http.TestReq.post("/api/v1/server/client-error").body_text("{\"source\":\"web\",\"message\":\"TypeError: boom\",\"stack\":\"at app.ts:10\",\"url\":\"/threads/1\",\"client\":\"falq-web\"}"))
             assert ce.status == 200u16
-            let ts = store.TelemetryStore.open("${data_dir}/telemetry.db")?
-            defer store.TelemetryStore.close(move ts)
-            let errs = ts.list_ext_errors("web", 10i64)?
+            let errs = std.sync.Shared.with_mutex<Option<store.TelemetryStore>, Vec<store.ExtErrorEventRow>>(fx.telemetry_db) { mut slot =>
+                if slot is .Some(ts) { ts.list_ext_errors("web", 10i64) ?? [] } else { [] }
+            }
             assert errs.len() == 1u64 && errs[0u64].message == "TypeError: boom"
 
             // 3. GET /api/v1/server/processes/history
@@ -383,7 +431,7 @@ test "wave3: server probe, client-error telemetry isolation, process signaling s
             assert tier_bad.status == 400u16
             let tier_ok = srv.call(http.TestReq.post("/api/v1/server/telemetry-tier").body_text("{\"tier\":\"verbose\"}"))
             assert tier_ok.status == 200u16
-            let stored_tier = std.sync.Shared.with_mutex<store.Store, Option<str>>(shared) { mut s =>
+            let stored_tier = store.run_store< Option<str>>(shared) { mut s =>
                 (try s.get_meta(W3_META_TELEMETRY_TIER)).ok() ?? .None
             }
             assert stored_tier == .Some("verbose")
@@ -401,6 +449,8 @@ test "wave3: server probe, client-error telemetry isolation, process signaling s
             assert wrapped.ok && wrapped.total_threads == 1i64 && wrapped.total_projects == 1i64
             assert wrapped.total_input_tokens == 1500i64 && wrapped.total_output_tokens == 450i64
             assert wrapped.providers.len() == 1u64 && wrapped.providers[0u64].provider == "claude"
+        }
+    }
         }
     }
 }

@@ -146,7 +146,16 @@ test "a workspace is scanned for the state of its own git directory, not for loc
 }
 
 test "the workspaces followed are the projects, their worktrees and the folders of threads" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-vcs-dirs")?
         defer { td.close() ?? () }
         let top = td.path()
@@ -160,12 +169,14 @@ test "the workspaces followed are the projects, their worktrees and the folders 
         save_project(fx.db, "repo", repo)?
         for (id, dir, archived) in [("a", repo.clone(), false), ("b", "${repo}/src", false), ("c", "${top}/wt", false), ("d", "${top}/own", false), ("e", "${top}/gone", false), ("f", top.clone(), true)] {
             let row = store.ThreadRow { id: id.clone(), title: id.clone(), model: "m", harness: "", machine_id: "local", interaction_mode: "build", runtime_mode: "", status: "idle", brief: "", provider_session_ids_json: "{}", created_at: 1i64, updated_at: 1i64, cwd: dir.clone(), archived: archived }
-            let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try s.upsert_thread(row) }
+            let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(fx.db) { mut s => try s.upsert_thread(row) }
             saved?
         }
         let (dirs, projects) = vcs_workspaces(fx, "")
         assert projects == 1u64 && dirs[0] == (repo.clone(), "repo") && dirs.len() == 3u64
         assert dirs.any({ d => d.0 == "${top}/wt" && d.1 == "repo" }) && dirs.any({ d => d.0 == "${top}/own" && d.1 == "" })
+    }
+        }
     }
 }
 
@@ -188,7 +199,16 @@ priv fn await_vcs(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, top
 }
 
 test "run_vcs_watch pushes vcs_status_changed for outside git commands and edits, in a repository, a worktree and a new repository" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-vcs-live")?
         defer { td.close() ?? () }
         let repo = "${td.path()}/repo"
@@ -263,6 +283,8 @@ test "run_vcs_watch pushes vcs_status_changed for outside git commands and edits
         assert app.frames.any { f => f.event == "workspace_changed" }
         assert !app.frames.any { f => f.event == "workspace_changed" && f.data.contains("/.git") }
     }
+        }
+    }
 }
 
 /// Waits up to 5 seconds until the git watcher is to look at `dir`.
@@ -274,20 +296,29 @@ priv fn waits_for_edit(fx: FalqRuntime, dir: str) -> bool needs { std.sys.Clock 
     false
 }
 
-priv fn watch_files_of(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, cache: std.sync.Shared<PromptDiscoveryCache>, move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
+priv fn watch_files_of(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, cache: std.sync.Shared<PromptDiscoveryCache>, move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     run_multi_project_watch_cached(fx.db, "", fx.hub, stop, cache, move ready, .Some(fx.scm.share()))
 }
 
-priv fn watch_vcs_of(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
+priv fn watch_vcs_of(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>, move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     run_vcs_watch(fx, "", stop, move ready)
 }
 
 test "a project whose files are watched only from now on is looked at once more, for what was edited before" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-late")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -307,6 +338,8 @@ test "a project whose files are watched only from now on is looked at once more,
             saw
         }
         assert told
+    }
+        }
     }
 }
 

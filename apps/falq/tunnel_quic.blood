@@ -154,9 +154,9 @@ priv fn cleanup_quic_peer(
     peer: QuicPeerSession,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Stdio, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let detached = std.sync.Shared.with_mutex<TunnelRegistry, Option<Vec<OrphanedPty>>>(registry, { mut r =>
         r.detach(peer.machine_id, peer.generation)
     })
@@ -180,10 +180,10 @@ pub fn serve_quic_tunnels(
     cfg: QuicTunnelServerConfig,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } fails { std.sys.IoError } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } fails { std.sys.IoError } {
     let family = match cfg.bind_addr {
         .V4 { .. } => std.sys.IpFamily.V4
         .V6 { .. } => std.sys.IpFamily.V6

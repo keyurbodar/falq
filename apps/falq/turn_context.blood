@@ -10,9 +10,9 @@ priv struct ThreadPast {
     pub core_blocks: Vec<store.CoreMemoryBlock>
 }
 
-priv fn load_thread_past(fx: FalqRuntime, id: str) -> ThreadPast needs { std.sys.Fs } {
+priv fn load_thread_past(fx: FalqRuntime, id: str) -> ThreadPast needs { store.FalqDb, std.sys.Fs } {
     // The two reads the reader pool has no query for share one short visit to the writer.
-    let (compaction, core_blocks) = std.sync.Shared.with_mutex<store.Store, (Option<store.ThreadCompaction>, Vec<store.CoreMemoryBlock>)>(fx.db) { mut s =>
+    let (compaction, core_blocks) = store.run_store< (Option<store.ThreadCompaction>, Vec<store.CoreMemoryBlock>)>(fx.db) { mut s =>
         (s.latest_compaction(id) ?? .None, s.list_core_memory() ?? [])
     }
     let events = load_events(fx, id, if compaction is .Some(c) { c.through_seq } else { 0i64 })
@@ -53,7 +53,7 @@ priv struct NativePrompt {
     pub tools: agent.ToolSpecFilter
 }
 
-priv fn native_prompt(fx: FalqRuntime, at: PromptScope, active: ActivePlugins, core_blocks: Vec<store.CoreMemoryBlock>) -> NativePrompt needs { std.sys.Fs, std.sys.Clock, agent.McpTools } {
+priv fn native_prompt(fx: FalqRuntime, at: PromptScope, active: ActivePlugins, core_blocks: Vec<store.CoreMemoryBlock>) -> NativePrompt needs { store.FalqDb, std.sys.Fs, std.sys.Clock, agent.McpTools } {
     let discovered = discover_prompt(fx.discovery_cache, at.cwd, fx.home_dir)
     let place_block = if at.cwd.is_empty() || at.cwd == "." { "" } else { "\n\nWorking directory: ${at.cwd}" }
     let worktree_block = if at.work_root.is_empty() { "" } else { "\n\nYou work in ${at.work_root}, a git worktree on a branch of its own. Relative paths resolve there." }
@@ -91,7 +91,7 @@ priv struct ThreadView {
     pub messages: Vec<agent.Message>
 }
 
-priv fn view_thread(fx: FalqRuntime, t: store.ThreadRow) -> ThreadView needs { std.sys.Fs, std.sys.Clock, agent.McpTools } {
+priv fn view_thread(fx: FalqRuntime, t: store.ThreadRow) -> ThreadView needs { store.FalqDb, std.sys.Fs, std.sys.Clock, agent.McpTools } {
     let is_remote = !t.machine_id.is_empty() && t.machine_id != "local"
     // A turn would create a missing worktree; only one that is there can be read.
     let work_root = if is_remote { "" } else { existing_worktree(t.cwd) }
@@ -151,10 +151,10 @@ priv fn fit_to_window(history: Vec<agent.Message>, window: u64) -> Vec<agent.Mes
 }
 
 /// Where the context window of `t` goes, as the built-in agent would fill it.
-priv fn inspect_thread(fx: FalqRuntime, t: store.ThreadRow) -> agent.ContextBreakdown needs { std.sys.Fs, std.sys.Clock, agent.McpTools } {
+priv fn inspect_thread(fx: FalqRuntime, t: store.ThreadRow) -> agent.ContextBreakdown needs { store.FalqDb, std.sys.Fs, std.sys.Clock, agent.McpTools } {
     let view = view_thread(fx, t)
     let model = if t.model.is_empty() { fx.current_config().agent.default_model } else { t.model.clone() }
-    let used = std.sync.Shared.with_mutex<store.Store, store.UsageSummary>(fx.db) { mut s => s.usage_summary(t.id) ?? no_usage() }
+    let used = store.run_store< store.UsageSummary>(fx.db) { mut s => s.usage_summary(t.id) ?? no_usage() }
     agent.inspect_context(agent.ContextInspectInput {
         context_window: context_window_of(fx, model),
         model: model,

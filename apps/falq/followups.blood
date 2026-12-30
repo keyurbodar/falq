@@ -10,14 +10,14 @@ pub struct QueueUpdatedEvent {
 
 /// Tells the clients how the queue looks now. Call it before the store is free again, so events come in the order of the
 /// changes.
-priv fn publish_queue(fx: FalqRuntime, mut s: store.Store, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn publish_queue(fx: FalqRuntime, mut s: store.Store, thread_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let items = s.list_queued_messages(thread_id) ?? return
     publish_thread_event(fx, thread_id, "queue_updated", std.json.encode(QueueUpdatedEvent { thread_id: thread_id.clone(), items: items }))
 }
 
 /// Adds `row` to the queue of its thread; one that has a place already goes back there.
-priv fn enqueue_followup(fx: FalqRuntime, row: store.QueuedMessageRow) -> store.QueuedMessageRow needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { bsqlite.Error } {
-    std.sync.Shared.with_mutex<store.Store, Result<store.QueuedMessageRow, bsqlite.Error>>(fx.db) { mut s =>
+priv fn enqueue_followup(fx: FalqRuntime, row: store.QueuedMessageRow) -> store.QueuedMessageRow needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { sql.Error } {
+    store.run_store< Result<store.QueuedMessageRow, sql.Error>>(fx.db) { mut s =>
         let done = try s.enqueue_message(row)
         if done.is_ok() { publish_queue(fx, mut s, row.thread_id) }
         done
@@ -31,7 +31,7 @@ priv fn attachment_ids_of(raw: str) -> Option<Vec<str>> {
 
 /// Sends `item`, already off the queue, to its thread: into the running turn, or as a new one. Turns take their runtime
 /// mode from the thread, so a new one leaves the thread in the mode of `item`.
-priv fn deliver_followup(fx: FalqRuntime, item: store.QueuedMessageRow, parent: Option<otel.TraceContext> = .None) -> SteerReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn deliver_followup(fx: FalqRuntime, item: store.QueuedMessageRow, parent: Option<otel.TraceContext> = .None) -> SteerReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let id = item.thread_id.clone()
     let attachments = attachment_ids_of(item.attachments_json) ?? []
     let busy = fx.turns.active_turn(id) is .Some(_)
@@ -40,7 +40,7 @@ priv fn deliver_followup(fx: FalqRuntime, item: store.QueuedMessageRow, parent: 
         return SteerReply { ok: false, error: "a running turn takes text only; this follow-up has attachments and waits for the turn to end" }
     }
     if !busy && !item.runtime_mode.is_empty() {
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        store.run_store< ()>(fx.db) { mut s =>
             if (s.get_thread(id) ?? .None) is .Some(t) && t.runtime_mode == item.runtime_mode {
                 return
             }
@@ -69,26 +69,26 @@ pub struct QueueHeldEvent {
     pub held: bool
 }
 
-priv fn set_followups_held(fx: FalqRuntime, thread_id: str, held: bool) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn set_followups_held(fx: FalqRuntime, thread_id: str, held: bool) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let now_ms = wall_ms()
-    let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.set_queue_held(thread_id, held, now_ms)).is_ok() }
+    let saved = store.run_store< bool>(fx.db) { mut s => (try s.set_queue_held(thread_id, held, now_ms)).is_ok() }
     if saved { publish_thread_event(fx, thread_id, "queue_held", std.json.encode(QueueHeldEvent { thread_id: thread_id.clone(), held: held })) }
 }
 
 /// Keeps the follow-ups of a thread waiting, whatever turns end on it, until [[resume_followups]].
-priv fn hold_followups(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn hold_followups(fx: FalqRuntime, thread_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     set_followups_held(fx, thread_id, true)
 }
 
 /// Lets the follow-ups of a thread start again, the first at once when the thread is idle.
-priv fn resume_followups(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn resume_followups(fx: FalqRuntime, thread_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     set_followups_held(fx, thread_id, false)
     if fx.turns.active_turn(thread_id) is .None { start_next_queued(fx, thread_id) }
 }
 
 /// Starts the follow-up that is next on an idle thread, unless they are held. One that cannot start stays first.
-priv fn start_next_queued(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let next = std.sync.Shared.with_mutex<store.Store, Option<store.QueuedMessageRow>>(fx.db) { mut s =>
+priv fn start_next_queued(fx: FalqRuntime, thread_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let next = store.run_store< Option<store.QueuedMessageRow>>(fx.db) { mut s =>
         if s.is_queue_held(thread_id) ?? false { return .None }
         let popped = s.pop_next_queued_message(thread_id) ?? .None
         if popped is .Some(_) { publish_queue(fx, mut s, thread_id) }

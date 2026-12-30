@@ -25,26 +25,26 @@ pub struct DailyLogRow {
     pub created_at: i64 = 0i64
 }
 
-pub fn Store.set_core_memory(mut s: Store, block: CoreMemoryBlock) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+pub fn Store.set_core_memory(mut s: Store, block: CoreMemoryBlock) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         sql_text(block.key),
         sql_text(block.content),
         .Int(block.updated_at),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT OR REPLACE INTO core_memory (key, content, updated_at) VALUES (?, ?, ?)",
         params.view_of(),
     )?
     s.record_memory_revision("core_memory", block.key, block.content, block.updated_at)?
 }
 
-pub fn Store.list_core_memory(mut s: Store) -> Vec<CoreMemoryBlock> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rs = s.db.query_params(
+pub fn Store.list_core_memory(mut s: Store) -> Vec<CoreMemoryBlock> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let rs = db_query(
         "SELECT key, content, updated_at FROM core_memory ORDER BY key ASC",
         [],
     )?
-    let out: Vec<CoreMemoryBlock> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
+    let out: Vec<CoreMemoryBlock> = Vec.with_capacity(rs.items.len())
+    for r in rs.items {
         let vals = r.vals.view_of()
         out.push(CoreMemoryBlock {
             key: val_text(vals[0]),
@@ -198,23 +198,23 @@ pub fn fuse_rrf_hits(lex_rows: [ArchivalMemoryRow], vec_hits: [ScoredVector], li
 
 /// Stores or updates a memory and indexes its plain text. An upsert, because `INSERT OR REPLACE` deletes the old row
 /// without firing the trigger that drops its entry from `archival_memory_fts`.
-pub fn Store.archive_memory(mut s: Store, row: ArchivalMemoryRow) needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.archive_memory(mut s: Store, row: ArchivalMemoryRow) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let emb_json = if row.embedding.is_empty() { "" } else { std.json.encode(row.embedding) }
-    let params: Vec<bsqlite.OwnedVal> = [
+    let params: Vec<sql.Val> = [
         sql_text(row.id),
         sql_text(row.tags),
         sql_text(row.content),
         .Int(row.created_at),
         sql_text(emb_json),
     ]
-    db_atomically(mut s.db) { mut db =>
-        let _ = db.exec_params(
+    db_tx { _ =>
+        let _ = db_exec(
             "INSERT INTO archival_memory (id, tags, content, created_at, embedding_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET tags = excluded.tags, content = excluded.content, created_at = excluded.created_at, embedding_json = excluded.embedding_json",
             params.view_of(),
         )?
-        let key: Vec<bsqlite.OwnedVal> = [sql_text(row.id)]
-        for r in db.query_params("SELECT rowid FROM archival_memory WHERE id = ?", key.view_of())?.rows {
-            db_index_memory(mut db, val_int(r.vals[0]))?
+        let key: Vec<sql.Val> = [sql_text(row.id)]
+        for r in db_query("SELECT rowid FROM archival_memory WHERE id = ?", key.view_of())?.items {
+            db_index_memory(val_int(r.vals[0]))?
         }
     }?
 }
@@ -357,7 +357,7 @@ priv fn lexical_score(terms: [str], row: ArchivalMemoryRow) -> f64 {
     score
 }
 
-priv fn decode_archival_row(vals: [bsqlite.OwnedVal]) -> ArchivalMemoryRow {
+priv fn decode_archival_row(vals: [sql.Val]) -> ArchivalMemoryRow {
     ArchivalMemoryRow {
         id: val_text(vals[0]),
         tags: val_text(vals[1]),
@@ -369,16 +369,16 @@ priv fn decode_archival_row(vals: [bsqlite.OwnedVal]) -> ArchivalMemoryRow {
 /// Lexical archival recall: rows matching any term of `query`, best first and newest first among equals.
 /// An empty query lists the newest rows. The FTS5 index covers the whole table; when it finds nothing, the
 /// newest rows are scanned for substrings, which catches what tokens cannot (`++`, infixes, unspaced CJK).
-priv fn db_search_archival_lexical(mut db: bsqlite.Database, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_search_archival_lexical(query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim: u64 = if limit <= 0i64 { 20u64 } else { limit.to_u64() }
     let terms = query_terms(query)
     // An FTS5 index this connection cannot use also means the scan.
-    let rows = db_fts_candidates(mut db, terms.view_of(), lim) ?? []
+    let rows = db_fts_candidates(terms.view_of(), lim) ?? []
     let from_index = !rows.is_empty()
     if !from_index {
-        let params: Vec<bsqlite.OwnedVal> = [.Int(SCAN_ROWS)]
-        let rs = db.query_params("SELECT id, tags, content, created_at FROM archival_memory INDEXED BY idx_archival_created ORDER BY created_at DESC LIMIT ?", params.view_of())?
-        for r in rs.rows {
+        let params: Vec<sql.Val> = [.Int(SCAN_ROWS)]
+        let rs = db_query("SELECT id, tags, content, created_at FROM archival_memory INDEXED BY idx_archival_created ORDER BY created_at DESC LIMIT ?", params.view_of())?
+        for r in rs.items {
             rows.push(decode_archival_row(r.vals.view_of()))
         }
     }
@@ -411,20 +411,20 @@ priv fn db_search_archival_lexical(mut db: bsqlite.Database, query: str, limit: 
 
 /// Rows the FTS5 index matches for the most terms, enough of them to rank the best `lim`.
 /// `bsqlite` FTS5 has no `OR`, so each term is its own `MATCH` and the rowids are tallied here.
-priv fn db_fts_candidates(mut db: bsqlite.Database, terms: [str], lim: u64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_fts_candidates(terms: [str], lim: u64) -> Vec<ArchivalMemoryRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let keep = std.num.max(lim.saturating_mul(3u64), 32u64)
     let tally: Map<i64, f64> = Map.new()
     for t in terms {
         let .Some(phrase) = fts_phrase(t) else { continue }
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(phrase), .Int(FTS_TERM_ROWS)]
-        let hits = db.query_params("SELECT rowid FROM archival_memory_fts WHERE archival_memory_fts MATCH ? ORDER BY rowid DESC LIMIT ?", params.view_of())?
-        for r in hits.rows {
+        let params: Vec<sql.Val> = [sql_text(phrase), .Int(FTS_TERM_ROWS)]
+        let hits = db_query("SELECT rowid FROM archival_memory_fts WHERE archival_memory_fts MATCH ? ORDER BY rowid DESC LIMIT ?", params.view_of())?
+        for r in hits.items {
             add_score(mut tally, val_int(r.vals[0]), 1.0)
         }
-        if hits.rows.len() > keep {
+        if hits.items.len() > keep {
             // Too many hits to rank them all: count tag hits by the weight `lexical_score` gives them.
-            let tagged = db.query_params("SELECT rowid FROM archival_memory_fts WHERE tags MATCH ? ORDER BY rowid DESC LIMIT ?", params.view_of())?
-            for r in tagged.rows {
+            let tagged = db_query("SELECT rowid FROM archival_memory_fts WHERE tags MATCH ? ORDER BY rowid DESC LIMIT ?", params.view_of())?
+            for r in tagged.items {
                 add_score(mut tally, val_int(r.vals[0]), 2.5)
             }
         }
@@ -441,9 +441,9 @@ priv fn db_fts_candidates(mut db: bsqlite.Database, terms: [str], lim: u64) -> V
         if out.len() >= keep {
             break
         }
-        let params: Vec<bsqlite.OwnedVal> = [.Int(rowids[o.idx])]
-        let rs = db.query_params("SELECT id, tags, content, created_at FROM archival_memory WHERE rowid = ?", params.view_of())?
-        for r in rs.rows {
+        let params: Vec<sql.Val> = [.Int(rowids[o.idx])]
+        let rs = db_query("SELECT id, tags, content, created_at FROM archival_memory WHERE rowid = ?", params.view_of())?
+        for r in rs.items {
             out.push(decode_archival_row(r.vals.view_of()))
         }
     }
@@ -460,18 +460,18 @@ pub fn Store.search_archival_hybrid(
     query: str,
     query_vec: [f32],
     limit: i64,
-) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Vec<ArchivalMemoryRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     if query_vec.is_empty() {
-        return db_search_archival_lexical(mut s.db, query, limit)?
+        return db_search_archival_lexical(query, limit)?
     }
     let lim: u64 = if limit <= 0i64 { 20u64 } else { limit.to_u64() }
-    let lex = db_search_archival_lexical(mut s.db, query, lim.saturating_mul(3u64).to_i64())?
-    let rs = s.db.query_params(
+    let lex = db_search_archival_lexical(query, lim.saturating_mul(3u64).to_i64())?
+    let rs = db_query(
         "SELECT id, tags, content, created_at, embedding_json FROM archival_memory INDEXED BY idx_archival_created WHERE embedding_json != '' ORDER BY created_at DESC LIMIT 2000",
         [],
     )?
     let sem: Vec<ScoredVector> = []
-    for r in rs.rows {
+    for r in rs.items {
         let vals = r.vals.view_of()
         let emb = (try std.json.decode<Vec<f32>>(val_text(vals[4]))).ok() ?? []
         let score = cosine_similarity_f32(query_vec, emb.view_of())
@@ -506,31 +506,31 @@ pub fn Store.search_archival_hybrid(
     out
 }
 
-pub fn Store.search_archival_memory(mut s: Store, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_search_archival_lexical(mut s.db, query, limit)?
+pub fn Store.search_archival_memory(mut s: Store, query: str, limit: i64) -> Vec<ArchivalMemoryRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_search_archival_lexical(query, limit)?
 }
 
-pub fn Store.append_daily_log(mut s: Store, row: DailyLogRow) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+pub fn Store.append_daily_log(mut s: Store, row: DailyLogRow) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         sql_text(row.id),
         sql_text(row.day),
         sql_text(row.entry),
         .Int(row.created_at),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT OR REPLACE INTO daily_logs (id, day, entry, created_at) VALUES (?, ?, ?, ?)",
         params.view_of(),
     )?
 }
 
-pub fn Store.list_daily_logs(mut s: Store, day: str) -> Vec<DailyLogRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(day)]
-    let rs = s.db.query_params(
+pub fn Store.list_daily_logs(mut s: Store, day: str) -> Vec<DailyLogRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(day)]
+    let rs = db_query(
         "SELECT id, day, entry, created_at FROM daily_logs WHERE day = ? ORDER BY created_at ASC",
         params.view_of(),
     )?
-    let out: Vec<DailyLogRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
+    let out: Vec<DailyLogRow> = Vec.with_capacity(rs.items.len())
+    for r in rs.items {
         let vals = r.vals.view_of()
         out.push(DailyLogRow {
             id: val_text(vals[0]),
@@ -548,14 +548,14 @@ pub fn Store.record_memory_revision(
     doc_key: str,
     content: str,
     created_at: i64,
-) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         sql_text(doc_kind),
         sql_text(doc_key),
         sql_text(content),
         .Int(created_at),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT INTO memory_revisions (doc_kind, doc_key, content, created_at) VALUES (?, ?, ?, ?)",
         params.view_of(),
     )?
@@ -566,15 +566,15 @@ pub fn Store.list_memory_revisions(
     doc_kind: str,
     doc_key: str,
     limit: i64,
-) -> Vec<MemoryRevision> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Vec<MemoryRevision> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim = if limit <= 0i64 || limit > 100i64 { 20i64 } else { limit }
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(doc_kind), sql_text(doc_key), .Int(lim)]
-    let rs = s.db.query_params(
+    let params: Vec<sql.Val> = [sql_text(doc_kind), sql_text(doc_key), .Int(lim)]
+    let rs = db_query(
         "SELECT id, doc_kind, doc_key, content, created_at FROM memory_revisions WHERE doc_kind = ? AND doc_key = ? ORDER BY id DESC LIMIT ?",
         params.view_of(),
     )?
-    let out: Vec<MemoryRevision> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
+    let out: Vec<MemoryRevision> = Vec.with_capacity(rs.items.len())
+    for r in rs.items {
         let vals = r.vals.view_of()
         out.push(MemoryRevision {
             id: val_int(vals[0]),

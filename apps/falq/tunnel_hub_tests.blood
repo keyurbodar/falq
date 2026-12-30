@@ -13,8 +13,8 @@ priv fn run_server(
     move server: http.BoundServer,
     lane: std.sync.Channel<UpgradedConn>,
     ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    db_ref: store.Store,
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let limiter = match move (try ClientLimiter.new(1000u64, 1000u64)) {
         .Ok(made) => move made
         .Err(_) => {
@@ -25,7 +25,7 @@ priv fn run_server(
     defer ClientLimiter.close(move limiter)
     let m = FalqMetrics.new(false)
     defer FalqMetrics.close(move m)
-    let sessions = SessionVerifier.new(db_ref, .None)
+    let sessions = SessionVerifier.new(db_ref)
     defer SessionVerifier.close(move sessions)
     provide { NoRoutesApp, http.Exchange.FromApp } {
         provide { FalqGateway(TEST_ACCESS_KEY, TEST_JWT_SECRET, limiter, m, db_ref, sessions, ledger, lane), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
@@ -125,10 +125,10 @@ priv fn wait_attached(registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     false
 }
 
-priv fn wait_status(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, machine_id: str, want: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn wait_status(db_ref: store.Store, machine_id: str, want: str) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     for _ in 0u64..400u64 {
-        let hit = std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
-            let rows: Result<Vec<store.MachineRow>, bsqlite.Error> = try s.list_machines()
+        let hit = store.run_store< bool>(db_ref, { mut s =>
+            let rows: Result<Vec<store.MachineRow>, sql.Error> = try s.list_machines()
             (rows.ok() ?? []).view_of().any({ m => m.id == machine_id && m.status == want })
         })
         if hit { return true }
@@ -183,10 +183,10 @@ priv fn drive_tunnel(
     node_token: str,
     user_token: str,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     server: http.ServerHandle,
-) -> TunnelReport needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, agent.NodeTunnel } {
+) -> TunnelReport needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, agent.NodeTunnel } {
     defer server.shutdown()
     let report = TunnelReport {}
     report.refused_unauthenticated = is_refused(port, "/api/v1/tunnel/ws", "")
@@ -202,9 +202,17 @@ priv fn drive_tunnel(
 }
 
 test "node tunnel: scoped JWT upgrade, multiplexed tool RPC, remote terminal stream, and disconnect cleanup" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None } {
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let shared = store.Store.open_memory()?
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
@@ -246,6 +254,8 @@ test "node tunnel: scoped JWT upgrade, multiplexed tool RPC, remote terminal str
         assert report.went_offline
         assert report.offline_tool.contains("offline")
         assert report.text_frame_end.contains("Closed") && report.text_frame_end.contains("1003")
+    }
+        }
     }
 }
 
@@ -309,9 +319,17 @@ priv fn drive_strays(
 }
 
 test "an upgrade whose flight the ledger does not know is closed, and only flight 0 reaches the inner exchange" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let shared = store.Store.open_memory()?
         let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
         defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
         let lane = std.sync.Channel.new<UpgradedConn>(8u64)
@@ -320,7 +338,7 @@ test "an upgrade whose flight the ledger does not know is closed, and only fligh
         defer ClientLimiter.close(move limiter)
         let m = FalqMetrics.new(false)
         defer FalqMetrics.close(move m)
-        let sessions = SessionVerifier.new(shared, .None)
+        let sessions = SessionVerifier.new(shared)
         defer SessionVerifier.close(move sessions)
         let taken = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic<u64>(move taken)
@@ -340,6 +358,8 @@ test "an upgrade whose flight the ledger does not know is closed, and only fligh
         assert dropped
         // None after `/stray`, one after `/ws`.
         assert takes == 1u64
+    }
+        }
     }
 }
 
@@ -376,9 +396,17 @@ priv fn terminal_upgrade(target: str) -> http.TestReq {
 }
 
 test "a terminal socket takes its token as a subprotocol, never from the URL, and the tunnel refuses the primary's own ids" {
-    provide { std.sys.Host } {
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let shared = store.Store.open_memory()?
         let ledger = std.sync.Shared.new_mutex<UpgradeLedger>(UpgradeLedger.new()?)
         defer std.sync.Shared.release_mutex<UpgradeLedger>(move ledger)
         let lane = std.sync.Channel.new<UpgradedConn>(8u64)
@@ -387,7 +415,7 @@ test "a terminal socket takes its token as a subprotocol, never from the URL, an
         defer ClientLimiter.close(move limiter)
         let m = FalqMetrics.new(false)
         defer FalqMetrics.close(move m)
-        let sessions = SessionVerifier.new(shared, .None)
+        let sessions = SessionVerifier.new(shared)
         defer SessionVerifier.close(move sessions)
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         let user = store.mint_falq_jwt(TEST_JWT_SECRET, "me", "user", now_sec, 300i64)?
@@ -413,6 +441,8 @@ test "a terminal socket takes its token as a subprotocol, never from the URL, an
             }
             // The node tunnel authenticates by header only.
             assert srv.call(terminal_upgrade("/api/v1/tunnel/ws").header("Sec-WebSocket-Protocol", "falq.bearer.${node}")).status == 401u16
+        }
+    }
         }
     }
 }
@@ -480,9 +510,17 @@ priv fn local_client(port: u16, sends: [str], want: str) -> str needs { std.sys.
 }
 
 test "local terminal socket: input, resize, signal, and an immediate screen for a reconnecting client" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, agent.NodeTunnel.None, http.SseHub.None, agent.LiveFanout.None } {
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, agent.NodeTunnel.None, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let shared = store.Store.open_memory()?
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
@@ -511,6 +549,8 @@ test "local terminal socket: input, resize, signal, and an immediate screen for 
         assert report.second.contains("mark-42")
         assert report.interrupted.contains("unsupported signal: SIGSTOP")
         assert report.interrupted.contains("trapped-2") && report.interrupted.contains("after-4")
+    }
+        }
     }
 }
 

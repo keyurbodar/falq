@@ -60,20 +60,29 @@ priv fn asked_gh(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoEr
 priv const NAMED: str = "\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":7"
 
 /// What the operation `op` answers for the pull request of the fake `gh`, or `reason: detail`.
-priv fn pr_op(fx: FalqRuntime, op: str, more: str = "") -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv fn pr_op(fx: FalqRuntime, op: str, more: str = "") -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     try { run_pr_op(fx, op, sent_body("{${NAMED}${if more.is_empty() { "" } else { "," }}${more}}")?)? } catch { GhError { reason, detail } => "${reason}: ${detail}" }
 }
 
-priv fn thread_op(fx: FalqRuntime, id: str, op: str, more: str = "") -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn thread_op(fx: FalqRuntime, id: str, op: str, more: str = "") -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     try { run_thread_pr_op(fx, id, op, sent_body("{${NAMED}${if more.is_empty() { "" } else { "," }}${more}}")?)? } catch { GhError { reason, detail } => "${reason}: ${detail}" }
 }
 
-priv fn links_of(fx: FalqRuntime, id: str) -> Vec<store.ThreadPrLink> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadPrLink>>(fx.db) { mut s => s.list_thread_prs(id) ?? [] }
+priv fn links_of(fx: FalqRuntime, id: str) -> Vec<store.ThreadPrLink> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Vec<store.ThreadPrLink>>(fx.db) { mut s => s.list_thread_prs(id) ?? [] }
 }
 
 test "one request to GitHub answers every view of a pull request, and later ones come from what was kept" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -99,7 +108,7 @@ test "one request to GitHub answers every view of a pull request, and later ones
         assert asked_gh(td.path())?.len() == 1u64 && !refresh_next_pr(fx)
 
         // Old answers are given at once, and read again behind them, once for all who ask.
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.db.exec("UPDATE pr_cache SET updated_at_ms = 1")).is_ok() }
+        store.run_store< ()>(fx.db) { mut _s => let _ = (try store.db_exec("UPDATE pr_cache SET updated_at_ms = 1")).is_ok() }
         let renamed = FAKE_PR.replace("Fix the thing", "Fix it all")
         std.sys.write_text("${td.path()}/pr.json", renamed)?
         assert pr_op(fx, "summary").contains("Fix the thing") && pr_op(fx, "activity").contains("indented") && asked_gh(td.path())?.is_empty()
@@ -112,10 +121,21 @@ test "one request to GitHub answers every view of a pull request, and later ones
         assert [e.offset for e in app_events(fx.hub, 0u64) if e.event == "pull_request_refreshed"].len() == heard + 1u64
         assert pr_op(fx, "summary").contains("Fix it all") && asked_gh(td.path())?.len() == 1u64
     }
+        }
+    }
 }
 
 test "a pull request is changed only as asked, only when the change is meant for it, and is read again after" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -154,6 +174,8 @@ test "a pull request is changed only as asked, only when the change is meant for
         assert asked_gh(dir)?.any({ l => l.contains("addReaction(input: { subjectId: $$id, content: THUMBS_UP })") && l.contains("-f id=PR_1") })
         assert !is_pr_op("nope") && !is_pr_op("comment reply") && is_pr_op("set-files-viewed") && is_pr_op("summary")
     }
+        }
+    }
 }
 
 test "a review names each line once, on the side it is on" {
@@ -164,7 +186,16 @@ test "a review names each line once, on the side it is on" {
 }
 
 test "a diff is GitHub's patch, one file of it, or pages when GitHub finds it too large" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -194,10 +225,21 @@ test "a diff is GitHub's patch, one file of it, or pages when GitHub finds it to
         assert asked_gh(td.path())?.any({ l => l.contains("m0: markFileAsViewed(input: { pullRequestId: \"PR_1\", path: \"README.md\" })") && l.contains("m1: unmarkFileAsViewed(") })
         assert pr_op(fx, "files-viewed").contains("{\"path\":\"README.md\",\"revision\":\"r1\"")
     }
+        }
+    }
 }
 
 test "threads link, watch and dismiss pull requests, and a turn links those it names but none that was dismissed" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -228,10 +270,21 @@ test "threads link, watch and dismiss pull requests, and a turn links those it n
         assert thread_op(fx, "t", "link").contains("\"source\":\"manual\"") && thread_op(fx, "t", "unlink").ends_with("\"links\":[]}")
         assert thread_op(fx, "t", "watch", "\"watching\":true").starts_with("not-found:") && thread_op(fx, "nope", "link").starts_with("not-found:")
     }
+        }
+    }
 }
 
 test "a pull request is opened, found and checked out from the folder of its repository" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh")?
         defer { let _ = try td.close() }
         let root = std.path.resolve(td.path())?
@@ -289,6 +342,8 @@ test "a pull request is opened, found and checked out from the folder of its rep
         let here = prepare_pr_thread(fx, f.terms, sent_body("{\"cwd\":\"${repo}\",\"reference\":\"7\",\"mode\":\"local\"}")?)?
         assert here.contains("\"branch\":\"pr-7/fix\",\"worktree_path\":\"\"") && git_in(repo, ["branch", "--show-current"])? == "pr-7/fix"
     }
+        }
+    }
 }
 
 test "what is wrong with gh is told apart, and its tokens are told to nobody" {
@@ -297,7 +352,16 @@ test "what is wrong with gh is told apart, and its tokens are told to nobody" {
     assert gh_failure("{\"message\":\"API rate limit exceeded\"}", "gh: API rate limit exceeded (HTTP 403)").reason == "rate-limited"
     assert gh_failure("{\"errors\":[{\"message\":\"Could not resolve to a PullRequest\"}]}", "") == GhError { reason: "not-found", detail: "Could not resolve to a PullRequest" }
     assert gh_failure("", "gh: Must have admin rights (HTTP 403)").reason == "forbidden" && gh_failure("", "error connecting to api.github.com").reason == "unreachable"
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -313,5 +377,7 @@ test "what is wrong with gh is told apart, and its tokens are told to nobody" {
         assert bad is .Err(_)
         let option: Result<PrTarget, GhError> = try pr_target(fx, std.json.Value.parse("{\"host\":\"-x\",\"repository\":\"a/b\",\"number\":1}")?)
         assert option is .Err(_)
+    }
+        }
     }
 }

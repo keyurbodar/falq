@@ -481,11 +481,11 @@ priv fn write_call_ids(mut w: std.json.Writer, thread_id: str, turn_id: str, cal
 /// `TurnControl` for a turn running on `rt`. Approvals go through `workflow_mail`, so a decision outlives a crash.
 pub layer RuntimeTurnControl(
     rt: TurnRuntime,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     thread_id: str,
     turn_id: str,
-): TurnControl needs { EventSink, std.sys.Fs, std.sys.Clock, http.SseHub, LiveFanout } {
+): TurnControl needs { store.FalqDb, EventSink, std.sys.Fs, std.sys.Clock, http.SseHub, LiveFanout } {
     fn is_cancelled() -> bool {
         rt.is_cancelled(thread_id)
     }
@@ -583,26 +583,26 @@ pub fn handoff_topic(call_id: str) -> str {
 /// Parks a built-in turn on `call` until mail arrives on `topic`, announcing `event` with `wire` once.
 pub fn await_parked_card(
     rt: TurnRuntime,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     call: ParkedCall,
     topic: str,
     event: str,
     wire: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, LiveFanout } {
+) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, LiveFanout } {
     await_human_mail(rt, db_ref, hub, call, HumanAsk { topic: topic.clone(), event: event.clone(), wire: wire.clone() })
 }
 
 /// Delivers `payload` to a parked card on `topic` and wakes the turn.
 pub fn deliver_parked_card(
     turns: TurnRuntime,
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     call: ParkedCall,
     topic: str,
     payload: str,
     now_ms: i64,
-) -> bool needs { std.sys.Fs } {
-    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+) -> bool needs { store.FalqDb, std.sys.Fs } {
+    let posted = store.run_store< bool>(db) { mut s =>
         post_human_mail(mut s, call, topic, payload, now_ms)
     }
     if posted { turns.wake(call.thread_id) }
@@ -639,11 +639,11 @@ priv enum MailWait {
 /// say before a crash, is replayed without parking or announcing again. `.None` once the turn is cancelled.
 priv fn await_human_mail(
     rt: TurnRuntime,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     call: ParkedCall,
     ask: HumanAsk,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, LiveFanout } {
+) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, LiveFanout } {
     let parked = false
     while move rt.arm_wake(call.thread_id) is .Some(flag) {
         // Clients may answer as soon as they see the event, so the row must be waiting by then.
@@ -673,12 +673,12 @@ priv fn now_wall_ms() -> i64 needs { std.sys.Clock } {
 
 /// Replays the mail for `topic`, or marks the turn as waiting on `call_id`, under one lock.
 priv fn take_mail_or_park(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     call: ParkedCall,
     topic: str,
-) -> MailWait needs { std.sys.Fs, std.sys.Clock } {
+) -> MailWait needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = now_wall_ms()
-    std.sync.Shared.with_mutex<store.Store, MailWait>(db_ref) { mut s =>
+    store.run_store< MailWait>(db_ref) { mut s =>
         let mail: Option<str> = s.replay_workflow_mail(call.turn_id, topic, 0i64) ?? .None
         if mail is .Some(payload) {
             MailWait.Arrived { payload: payload }
@@ -691,19 +691,19 @@ priv fn take_mail_or_park(
 }
 
 /// The turn's row while it is parked on the call.
-priv fn waiting_row(mut s: store.Store, call: ParkedCall) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
+priv fn waiting_row(mut s: store.Store, call: ParkedCall) -> Option<store.DurableTurnRow> needs { store.FalqDb, std.sys.Fs } {
     let .Some(row) = s.get_durable_turn(call.turn_id) ?? .None else { return .None }
     let parked = row.thread_id == call.thread_id && row.phase == "waiting_confirm" && row.pending_call_id == call.call_id
     if parked { .Some(row) } else { .None }
 }
 
-priv fn mark_row_running(mut s: store.Store, row: store.DurableTurnRow, now_ms: i64) -> bool needs { std.sys.Fs } {
+priv fn mark_row_running(mut s: store.Store, row: store.DurableTurnRow, now_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
     (try s.upsert_durable_turn(store.DurableTurnRow { phase: "running", pending_call_id: "", updated_at: now_ms, ..row.clone() })).is_ok()
 }
 
-priv fn resume_waiting_turn(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, call: ParkedCall) needs { std.sys.Fs, std.sys.Clock } {
+priv fn resume_waiting_turn(db_ref: store.Store, call: ParkedCall) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = now_wall_ms()
-    std.sync.Shared.with_mutex<store.Store, ()>(db_ref) { mut s =>
+    store.run_store< ()>(db_ref) { mut s =>
         if waiting_row(mut s, call) is .Some(row) {
             let _ = mark_row_running(mut s, row, now_ms)
         }
@@ -712,7 +712,7 @@ priv fn resume_waiting_turn(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>
 
 /// Writes `payload` to `topic` and resumes the row, if the turn is still parked on the call. The mail goes
 /// first, so a crash in between leaves the answer for the recovered turn to replay.
-priv fn post_human_mail(mut s: store.Store, call: ParkedCall, topic: str, payload: str, now_ms: i64) -> bool needs { std.sys.Fs } {
+priv fn post_human_mail(mut s: store.Store, call: ParkedCall, topic: str, payload: str, now_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
     let .Some(row) = waiting_row(mut s, call) else { return false }
     if (try s.send_workflow_mail(call.turn_id, topic, payload, now_ms)).is_err() {
         return false
@@ -725,12 +725,12 @@ priv fn post_human_mail(mut s: store.Store, call: ParkedCall, topic: str, payloa
 /// for example because it was already answered.
 pub fn deliver_question_answer(
     turns: TurnRuntime,
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     call: ParkedCall,
     answer: str,
     now_ms: i64,
-) -> bool needs { std.sys.Fs } {
-    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+) -> bool needs { store.FalqDb, std.sys.Fs } {
+    let posted = store.run_store< bool>(db) { mut s =>
         post_human_mail(mut s, call, question_topic(call.call_id), answer, now_ms)
     }
     if posted { turns.wake(call.thread_id) }
@@ -742,14 +742,14 @@ pub fn deliver_question_answer(
 /// on that call or the vault refused the value; nothing is recorded then.
 pub fn deliver_secret_value(
     turns: TurnRuntime,
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     vault_key: [u8],
     call: ParkedCall,
     key: str,
     value: str,
     now_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Random } {
-    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Random } {
+    let posted = store.run_store< bool>(db) { mut s =>
         if waiting_row(mut s, call) is .None {
             false
         } else if !sealed_in_vault(mut s, vault_key, key, value, now_ms) {
@@ -762,7 +762,7 @@ pub fn deliver_secret_value(
     posted
 }
 
-priv fn sealed_in_vault(mut s: store.Store, vault_key: [u8], key: str, value: str, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Random } {
+priv fn sealed_in_vault(mut s: store.Store, vault_key: [u8], key: str, value: str, now_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Random } {
     let sealed: Option<()> = try s.vault_set_secure(vault_key, key, value, now_ms)
     sealed.is_some()
 }
@@ -771,13 +771,13 @@ priv fn sealed_in_vault(mut s: store.Store, vault_key: [u8], key: str, value: st
 /// [[SECRET_SAVED]]. Plaintext values never reach `workflow_mail`, the event hub, or the model.
 pub fn deliver_secret_values(
     turns: TurnRuntime,
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     vault_key: [u8],
     call: ParkedCall,
     entries: [(str, str)],
     now_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Random } {
-    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Random } {
+    let posted = store.run_store< bool>(db) { mut s =>
         if waiting_row(mut s, call) is .None {
             false
         } else {
@@ -794,8 +794,8 @@ pub fn deliver_secret_values(
 }
 
 /// Tells the parked turn the human declined to give the secret.
-pub fn decline_secret(turns: TurnRuntime, db: std.sync.Shared<std.sync.Mutex<store.Store>>, call: ParkedCall, now_ms: i64) -> bool needs { std.sys.Fs } {
-    let posted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+pub fn decline_secret(turns: TurnRuntime, db: store.Store, call: ParkedCall, now_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
+    let posted = store.run_store< bool>(db) { mut s =>
         post_human_mail(mut s, call, secret_topic(call.call_id), SECRET_DENIED, now_ms)
     }
     if posted { turns.wake(call.thread_id) }
@@ -805,8 +805,8 @@ pub fn decline_secret(turns: TurnRuntime, db: std.sync.Shared<std.sync.Mutex<sto
 /// Channel for events about any thread.
 pub const APP_EVENTS_CHANNEL: str = "app:events"
 
-priv fn consume_steer_mail(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id: str, count: u64) needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, ()>(db_ref) { mut s =>
+priv fn consume_steer_mail(db_ref: store.Store, turn_id: str, count: u64) needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< ()>(db_ref) { mut s =>
         for _i in 0u64..count {
             let _ = (try s.recv_workflow_mail(turn_id, "steer")).is_ok()
         }
@@ -824,13 +824,13 @@ priv enum ConfirmState {
 /// Takes the recorded decision, or marks the turn as waiting for one. One lock covers both, so an answer that
 /// lands in between cannot leave an answered turn marked as waiting.
 priv fn decide_or_park(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     turn_id: str,
     call_id: str,
     ordinal: i64,
-) -> ConfirmState needs { std.sys.Fs, std.sys.Clock } {
+) -> ConfirmState needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = std.sys.Clock.wall().ns / 1000000i64
-    std.sync.Shared.with_mutex<store.Store, ConfirmState>(db_ref) { mut s =>
+    store.run_store< ConfirmState>(db_ref) { mut s =>
         let mail: Option<str> = s.replay_workflow_mail(turn_id, store.confirm_topic(call_id), ordinal) ?? .None
         if mail is .Some(payload) {
             ConfirmState.Decided { approved: payload == "true" }

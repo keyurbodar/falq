@@ -39,11 +39,11 @@ pub shareable service SecretSource {
 }
 
 pub layer VaultSecrets(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     vault_key: Vec<u8>,
-): SecretSource needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+): SecretSource needs { store.FalqDb, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn secret(key: str) -> Option<str> {
-        std.sync.Shared.with_mutex<store.Store, Option<str>>(db_ref, { mut s =>
+        store.run_store< Option<str>>(db_ref, { mut s =>
             try {
                 s.vault_get(vault_key.view_of(), key)?
             } catch {
@@ -58,7 +58,7 @@ pub layer VaultSecrets(
 
     fn set(key: str, value: str) -> bool {
         let now_ms = mcp_wall_ms()
-        std.sync.Shared.with_mutex<store.Store, bool>(db_ref, { mut s =>
+        store.run_store< bool>(db_ref, { mut s =>
             try {
                 s.vault_set_secure(vault_key.view_of(), key, value, now_ms)?
                 true
@@ -1155,9 +1155,9 @@ pub fn McpClientState.all_synced_tools(st: McpClientState) -> Vec<McpToolSpec> {
 /// how many tools it offers.
 pub fn sync_mcp_server(
     state: std.sync.Shared<std.sync.Mutex<McpClientState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     name: str,
-) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Call, http.Client, SecretSource } fails { McpError } {
+) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, http.Call, http.Client, SecretSource } fails { McpError } {
     let rows = provide { McpInteraction.Silent } {
         with_mcp_link<Vec<store.McpToolRow>>(state, name, { mut link, spec, mut notifs =>
             if link == .Closed {
@@ -1176,7 +1176,7 @@ pub fn sync_mcp_server(
         })
     }
     std.sync.Shared.with_mutex<McpClientState, ()>(state, { mut st => st.set_server_tools(name, specs.view_of()) })
-    let failed = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+    let failed = store.run_store< str>(db_ref, { mut s =>
         try {
             s.replace_mcp_tools(name, rows.view_of())?
             ""

@@ -52,7 +52,16 @@ test "classify_turn_error_code and extract_reset_at_iso detect usage limits and 
 }
 
 test "goal lifecycle persists in SQLite, broadcasts goal_updated, updates after turn, and handles ACP goal_update" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "g1")
@@ -60,13 +69,13 @@ test "goal lifecycle persists in SQLite, broadcasts goal_updated, updates after 
         // 1. /goal <objective> persists active goal and lets turn proceed (.None).
         let set_res = handle_goal_send(fx, "g1", "turn:g1:m1", "antigravity", SendRequest { prompt: "/goal Ship full parity", op_id: "m1" })
         assert set_res is .None
-        let row1 = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("g1") ?? .None }
+        let row1 = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("g1") ?? .None }
         assert row1 is .Some(r) && r.goal_json.contains("Ship full parity") && r.goal_json.contains("\"status\":\"active\"")
         assert frames_of(fx.hub, "g1", "goal_updated").len() == 1u64
 
         // 2. Turn completion updates counters and recognizes <!-- GOAL_COMPLETE -->.
         update_goal_after_turn(fx, "g1", GoalTurnOutcome { phase: "done", text: "All done! <!-- GOAL_COMPLETE -->" }, agent.TokenUsage { input_tokens: 1000i64, output_tokens: 500i64 }, 5_000_000_000u64)
-        let row2 = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("g1") ?? .None }
+        let row2 = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("g1") ?? .None }
         assert row2 is .Some(r)
             && decode_thread_goal(r.goal_json) is .Some(g)
             && g.status == "complete"
@@ -77,7 +86,7 @@ test "goal lifecycle persists in SQLite, broadcasts goal_updated, updates after 
         // 3. /goal clear settles instantly without launching a turn and clears goal_json.
         let clear_res = handle_goal_send(fx, "g1", "turn:g1:m2", "antigravity", SendRequest { prompt: "/goal clear", op_id: "m2" })
         assert clear_res is .Some(r) && r.ok && r.phase == "done"
-        let row3 = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("g1") ?? .None }
+        let row3 = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("g1") ?? .None }
         assert row3 is .Some(r) && r.goal_json.is_empty()
         assert frames_of(fx.hub, "g1", "turn_settled").len() == 1u64
 
@@ -92,16 +101,27 @@ test "goal lifecycle persists in SQLite, broadcasts goal_updated, updates after 
                 })
             }
         }
-        let row4 = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("g1") ?? .None }
+        let row4 = store.run_store< Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread("g1") ?? .None }
         assert row4 is .Some(r)
             && decode_thread_goal(r.goal_json) is .Some(g)
             && g.objective == "ACP native goal"
             && g.tokens_used == 250i64
     }
+        }
+    }
 }
 
 test "auto-title fires on Turn 1 for web-seeded threads with empty sidebar_title and never overwrites user titles" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let prompt = "Fix the broken OAuth refresh token rotation bug in auth middleware"
@@ -120,14 +140,16 @@ test "auto-title fires on Turn 1 for web-seeded threads with empty sidebar_title
             created_at: 10i64,
             updated_at: 10i64,
         }
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.upsert_thread(seeded)).is_ok() }
+        store.run_store< ()>(fx.db) { mut s => let _ = (try s.upsert_thread(seeded)).is_ok() }
         maybe_auto_title_thread(fx, "t-seeded", prompt, [])
-        let titled = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadTitleMeta>>(fx.db) { mut s => s.get_thread_title_meta("t-seeded") ?? .None }
+        let titled = store.run_store< Option<store.ThreadTitleMeta>>(fx.db) { mut s => s.get_thread_title_meta("t-seeded") ?? .None }
         assert titled is .Some(m) && !m.sidebar_title.trim().is_empty() && m.title != "Fix the broken OAuth refresh token"
         // User rename must lock title_source = "user" and block future auto-titles.
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.set_thread_user_title("t-seeded", "My Custom Name", 20i64)).is_ok() }
+        store.run_store< ()>(fx.db) { mut s => let _ = (try s.set_thread_user_title("t-seeded", "My Custom Name", 20i64)).is_ok() }
         maybe_auto_title_thread(fx, "t-seeded", "Completely different gardening topic about tomatoes and soil", [])
-        let kept = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadTitleMeta>>(fx.db) { mut s => s.get_thread_title_meta("t-seeded") ?? .None }
+        let kept = store.run_store< Option<store.ThreadTitleMeta>>(fx.db) { mut s => s.get_thread_title_meta("t-seeded") ?? .None }
         assert kept is .Some(m) && m.title == "My Custom Name" && m.title_source == "user"
+    }
+        }
     }
 }

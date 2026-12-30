@@ -48,7 +48,7 @@ priv struct HtmlRenderReply {
 }
 
 /// Stores the page of `call` and answers where it is. A secret in it is masked, as in any other output.
-priv fn run_html_render(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_html_render(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let html = agent.arg_req_str(a, "html")?
     if html.len() > HTML_RENDER_MAX_BYTES { fail tool_error(call.name, "html may hold ${HTML_RENDER_MAX_BYTES} bytes and has ${html.len()}") }
@@ -57,7 +57,7 @@ priv fn run_html_render(fx: FalqRuntime, call: agent.ToolCall) -> str needs { st
     if title.is_empty() { title = "HTML" }
     let height = std.num.clamp(agent.arg_u64(a, "height", HTML_RENDER_HEIGHT)?, HTML_RENDER_MIN_HEIGHT, HTML_RENDER_MAX_HEIGHT)
     let page = inject_html_render_bootstrap(redact(fx, html))
-    let saved = std.sync.Shared.with_mutex<store.Store, Result<str, bsqlite.Error>>(fx.db) { mut s => try keep_render(mut s, title, page) }
+    let saved = store.run_store< Result<str, sql.Error>>(fx.db) { mut s => try keep_render(mut s, title, page) }
     match saved {
         .Ok(id) => std.json.encode(HtmlRenderReply { html_render: HtmlRenderRef { attachment_id: id.clone(), title: title, height: height } })
         .Err(e) => fail tool_error(call.name, "cannot store the page: ${std.text.show(e)}")
@@ -65,12 +65,12 @@ priv fn run_html_render(fx: FalqRuntime, call: agent.ToolCall) -> str needs { st
 }
 
 /// Stores `page` and returns the id of its blob.
-priv fn keep_render(mut s: store.Store, title: str, page: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+priv fn keep_render(mut s: store.Store, title: str, page: str) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let meta = s.put_blob(HTML_RENDER_MIME, "${title}.html", std.bytes.of_str(page).view_of(), wall_ms())?
     if meta.mime_type != HTML_RENDER_MIME {
         // The very same bytes were uploaded before, and a blob keeps its first type.
-        let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(HTML_RENDER_MIME)), .Text(std.bytes.of_str(meta.id))]
-        let _ = s.db.exec_params("UPDATE blobs SET mime_type = ? WHERE id = ?", params.view_of())?
+        let params: Vec<sql.Val> = [.Text(HTML_RENDER_MIME), .Text(meta.id.clone())]
+        let _ = store.db_exec("UPDATE blobs SET mime_type = ? WHERE id = ?", params.view_of())?
     }
     meta.id
 }

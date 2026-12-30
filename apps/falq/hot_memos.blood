@@ -79,15 +79,8 @@ priv const MAX_MEMOS: u64 = 1024u64
 /// What nobody announces, such as a program installed by hand, may be noticed this much later.
 priv const MEMO_MAX_AGE_NS: u64 = 30_000_000_000u64
 
-/// Opens the database at `path` once more, for reads that must see several tables as of one moment.
-priv fn open_snapshot_db(path: str) -> store.Store needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
-    db.set_busy_timeout(std.time.millis(5000i64))
-    store.Store { db: move db }
-}
-
 /// [[look_for_harnesses]], from memory when the configuration is the same and the last look was not long ago.
-priv fn installed_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> needs { std.sys.Fs, std.sys.Clock } {
+priv fn installed_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let configured = harness_setup(fx)
     let now = std.sys.Clock.now()
     let known = std.sync.Shared.with_mutex<HotMemos, Option<Vec<agent.HarnessProbeResult>>>(fx.memos) { mut m =>
@@ -98,10 +91,10 @@ priv fn installed_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> ne
 }
 
 /// What decides which harnesses are found.
-priv fn harness_setup(fx: FalqRuntime) -> str needs { std.sys.Fs } {
+priv fn harness_setup(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } {
     let out = ""
     for (id, h) in fx.current_config().effective_harnesses() { out.push("${id}\n${h.driver}\n${h.command}\n") }
-    let custom_raw = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+    let custom_raw = store.run_store< str>(fx.db) { mut s =>
         (s.get_meta("custom_harnesses_json") ?? .None) ?? ""
     }
     if !custom_raw.is_empty() {
@@ -112,7 +105,7 @@ priv fn harness_setup(fx: FalqRuntime) -> str needs { std.sys.Fs } {
 
 /// The built-in agent, then every configured harness. Looks for their programs in the `PATH` they are started with, and
 /// runs none of them.
-priv fn look_for_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> needs { std.sys.Fs, std.sys.Clock } {
+priv fn look_for_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let out: Vec<agent.HarnessProbeResult> = [
         agent.HarnessProbeResult { id: "adk", driver: "adk-blood", binary: "falq", installed: true, path: "builtin" },
     ]
@@ -126,7 +119,7 @@ priv fn look_for_harnesses(fx: FalqRuntime) -> Vec<agent.HarnessProbeResult> nee
             let _ = seen.insert(id.clone())
             out.push(agent.probe_harness_on_path(id, if h.driver == "acp" { "acp-jsonrpc" } else { h.driver.clone() }, h.command))
         }
-        let (custom_raw, acp_state_raw) = std.sync.Shared.with_mutex<store.Store, (str, str)>(fx.db) { mut s =>
+        let (custom_raw, acp_state_raw) = store.run_store< (str, str)>(fx.db) { mut s =>
             ((s.get_meta("custom_harnesses_json") ?? .None) ?? "", (s.get_meta("acp_registry_state_json") ?? .None) ?? "")
         }
         for meta_raw in [custom_raw, acp_state_raw] {
@@ -219,13 +212,8 @@ priv fn worktree_git_dir(root: str, real: str) -> Option<str> needs { std.sys.Fs
 
 /// How many tokens of its context window `t` fills, counted again only when the thread or what its prompt is made from
 /// changed.
-priv fn context_tokens_of(fx: FalqRuntime, t: store.ThreadRow) -> i64 needs { std.sys.Fs, std.sys.Clock, agent.McpTools } {
-    let last_seq = if fx.readers is .Some(rp) && (try rp.list_thread_events(t.id, 0i64, 1i64)) is .Ok((_, seq)) {
-        seq
-    } else {
-        let (_, seq) = std.sync.Shared.with_mutex<store.Store, (Vec<store.EventRow>, i64)>(fx.db) { mut s => s.list_events_after_seq(t.id, 0i64, 1i64) ?? ([], 0i64) }
-        seq
-    }
+priv fn context_tokens_of(fx: FalqRuntime, t: store.ThreadRow) -> i64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, agent.McpTools } {
+    let (_, last_seq) = store.run_store< (Vec<store.EventRow>, i64)>(fx.db) { mut s => s.list_events_after_seq(t.id, 0i64, 1i64) ?? ([], 0i64) }
     let model = if t.model.is_empty() { fx.current_config().agent.default_model } else { t.model.clone() }
     let found = std.sync.Shared.with<PromptDiscoveryCache, u64>(fx.discovery_cache) { c => c.generation.load(std.sync.Ordering.Acquire) }
     let stamp = "${last_seq}|${t.updated_at}|${model}|${t.harness}|${t.cwd}|${found}"

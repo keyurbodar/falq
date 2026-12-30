@@ -2,7 +2,16 @@
 namespace falq
 
 test "the web app's settings are kept, announced and in the bootstrap, and only a JSON object is taken" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -38,10 +47,21 @@ test "the web app's settings are kept, announced and in the bootstrap, and only 
             assert frames_of(f.hub, "", "settings_updated").len() == 1u64
         }
     }
+        }
+    }
 }
 
 test "PATCH projects keeps ui_meta_json, leaves it alone when it is not given, and refuses what is no object" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -81,10 +101,21 @@ test "PATCH projects keeps ui_meta_json, leaves it alone when it is not given, a
             }
         }
     }
+        }
+    }
 }
 
 test "a search names the event it found with the text around it, best first, and one thread can be searched alone" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -100,7 +131,7 @@ test "a search names the event it found with the text around it, best first, and
             let srv = http.TestServer.new()?
             save_thread(f.db, "a", "/repo")?
             save_thread(f.db, "b", "/repo")?
-            std.sync.Shared.with_mutex<store.Store, ()>(f.db) { mut s =>
+            store.run_store< ()>(f.db) { mut s =>
                 s.append_event(store.EventRow { id: "a1", thread_id: "a", author: "user", text: "Where does the walrus sleep?", created_at: 1i64 })?
                 s.append_event(store.EventRow { id: "a2", thread_id: "a", author: "assistant", text: "On the ice.", created_at: 2i64 })?
                 s.append_event(store.EventRow { id: "b1", thread_id: "b", author: "user", text: "${std.text.repeat("filler words come first ", 40u64)} walrus ${std.text.repeat("and more after ", 40u64)}", created_at: 3i64 })?
@@ -114,6 +145,8 @@ test "a search names the event it found with the text around it, best first, and
             let within = srv.call(http.TestReq.post("/api/v1/threads/a/search").json(ThreadEventSearchRequest { query: "ice" }).bearer(EDGE_KEY)).json<ThreadEventSearchReply>()?
             assert within.matches.len() == 1u64 && within.matches[0].event_id == "a2" && within.matches[0].role == "assistant" && within.matches[0].snippet.contains("ice")
             assert srv.call(http.TestReq.post("/api/v1/threads/a/search").json(ThreadEventSearchRequest { query: "filler" }).bearer(EDGE_KEY)).json<ThreadEventSearchReply>()?.matches.is_empty()
+        }
+    }
         }
     }
 }

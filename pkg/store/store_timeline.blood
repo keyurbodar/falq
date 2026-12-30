@@ -2,15 +2,15 @@
 namespace store
 
 /// Adds the timeline, pending card and checkpoint schema to a database an older release made. Safe to repeat.
-pub fn converge_timeline_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    ensure_int_column(mut db, "file_checkpoints", "was_missing", 0i64)?
-    ensure_text_column(mut db, "session_events", "attachment_ids_json", "[]")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS turn_items (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL, call_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}', attachment_ids_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turn_items_thread_seq ON turn_items(thread_id, seq)")?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turn_items_turn ON turn_items(turn_id, seq)")?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_turn_items_thread_kind_seq ON turn_items(thread_id, kind, seq)")?
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS pending_requests (call_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL)")?
-    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_pending_requests_thread ON pending_requests(thread_id, created_at ASC)")?
+pub fn converge_timeline_schema() needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    ensure_int_column("file_checkpoints", "was_missing", 0i64)?
+    ensure_text_column("session_events", "attachment_ids_json", "[]")?
+    let _ = db_exec("CREATE TABLE IF NOT EXISTS turn_items (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL, call_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}', attachment_ids_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL)")?
+    let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_turn_items_thread_seq ON turn_items(thread_id, seq)")?
+    let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_turn_items_turn ON turn_items(turn_id, seq)")?
+    let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_turn_items_thread_kind_seq ON turn_items(thread_id, kind, seq)")?
+    let _ = db_exec("CREATE TABLE IF NOT EXISTS pending_requests (call_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+    let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_pending_requests_thread ON pending_requests(thread_id, created_at ASC)")?
 }
 
 /// One thing that happened in a turn, as the transcript shows it.
@@ -75,8 +75,8 @@ priv const TURN_ITEM_COLUMNS: str = "seq, id, thread_id, turn_id, kind, call_id,
 
 /// Stores an item and answers the `seq` it got; the one in `item` is not used. Answers 0, with nothing written, when
 /// an item with this `id` is there already.
-pub fn Store.append_turn_item(mut s: Store, item: TurnItemRow) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+pub fn Store.append_turn_item(mut s: Store, item: TurnItemRow) -> i64 needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         sql_text(item.id),
         sql_text(item.thread_id),
         sql_text(item.turn_id),
@@ -88,11 +88,13 @@ pub fn Store.append_turn_item(mut s: Store, item: TurnItemRow) -> i64 needs { st
         sql_text(item.attachment_ids_json),
         .Int(item.created_at),
     ]
-    let n = s.db.exec_params(
-        "INSERT OR IGNORE INTO turn_items (id, thread_id, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params.view_of(),
-    )?
-    if n > 0i64 { s.db.last_insert_rowid() } else { 0i64 }
+    db_tx { _ =>
+        let n = db_exec(
+            "INSERT OR IGNORE INTO turn_items (id, thread_id, turn_id, kind, call_id, name, content, meta_json, attachment_ids_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+        if n > 0i64 { db_last_insert_rowid()? } else { 0i64 }
+    }?
 }
 
 /// One page of a thread's timeline fetched from the tail (newest first, returned oldest first).
@@ -110,10 +112,10 @@ pub fn Store.list_turn_items(
     thread_id: str,
     after_seq: i64 = 0i64,
     limit: i64 = 500i64,
-) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Vec<TurnItemRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim: i64 = if limit <= 0i64 { 500i64 } else { limit }
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(after_seq), .Int(lim)]
-    decode_turn_items(s.db.query_params(
+    let params: Vec<sql.Val> = [sql_text(thread_id), .Int(after_seq), .Int(lim)]
+    decode_turn_items(db_query(
         "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
         params.view_of(),
     )?)
@@ -126,34 +128,34 @@ pub fn Store.list_turn_items_tail(
     thread_id: str,
     limit: i64 = 80i64,
     before_seq: i64 = 0i64,
-) -> TurnItemsPage needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> TurnItemsPage needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let lim: i64 = if limit <= 0i64 { 80i64 } else { limit }
     let probe: i64 = lim + 1i64
     let rs = if before_seq > 0i64 {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(before_seq), .Int(probe)]
-        s.db.query_params(
+        let params: Vec<sql.Val> = [sql_text(thread_id), .Int(before_seq), .Int(probe)]
+        db_query(
             "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
             params.view_of(),
         )?
     } else {
-        let params: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(probe)]
-        s.db.query_params(
+        let params: Vec<sql.Val> = [sql_text(thread_id), .Int(probe)]
+        db_query(
             "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE thread_id = ? ORDER BY seq DESC LIMIT ?",
             params.view_of(),
         )?
     }
-    let has_more = rs.rows.len().to_i64() > lim
-    let take_n: u64 = if has_more { lim.to_u64() } else { rs.rows.len() }
+    let has_more = rs.items.len().to_i64() > lim
+    let take_n: u64 = if has_more { lim.to_u64() } else { rs.items.len() }
     let items: Vec<TurnItemRow> = Vec.with_capacity(take_n)
     for i in 0u64..take_n {
-        items.push(decode_turn_item(rs.rows[i].vals.view_of()))
+        items.push(decode_turn_item(rs.items[i].vals.view_of()))
     }
     items.reverse()
     let oldest_seq = if items.is_empty() { 0i64 } else { items[0].seq }
     TurnItemsPage { items: items, has_more: has_more, oldest_seq: oldest_seq }
 }
 
-priv fn decode_turn_item(vals: [bsqlite.OwnedVal]) -> TurnItemRow {
+priv fn decode_turn_item(vals: [sql.Val]) -> TurnItemRow {
     TurnItemRow {
         seq: val_int(vals[0]),
         id: val_text(vals[1]),
@@ -169,9 +171,9 @@ priv fn decode_turn_item(vals: [bsqlite.OwnedVal]) -> TurnItemRow {
     }
 }
 
-priv fn decode_turn_items(rs: bsqlite.RowSet) -> Vec<TurnItemRow> {
-    let out: Vec<TurnItemRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
+priv fn decode_turn_items(rs: sql.Rows) -> Vec<TurnItemRow> {
+    let out: Vec<TurnItemRow> = Vec.with_capacity(rs.items.len())
+    for r in rs.items {
         out.push(decode_turn_item(r.vals.view_of()))
     }
     out
@@ -273,18 +275,18 @@ pub fn Store.list_turn_items_by_turns(
     max_turns: i64 = DEFAULT_WINDOW_TURNS,
     before_seq: i64 = 0i64,
     defer_older_work: bool = true,
-) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_list_turn_items_by_turns(mut s.db, thread_id, max_turns, before_seq, defer_older_work)?
+) -> TurnWindowPage needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_list_turn_items_by_turns(thread_id, max_turns, before_seq, defer_older_work)?
 }
 
 /// The tool and thinking rows of a turn, oldest first and word for word: what a page deferred.
-pub fn Store.list_turn_work_items(mut s: Store, thread_id: str, turn_id: str) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_list_turn_work_items(mut s.db, thread_id, turn_id)?
+pub fn Store.list_turn_work_items(mut s: Store, thread_id: str, turn_id: str) -> Vec<TurnItemRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_list_turn_work_items(thread_id, turn_id)?
 }
 
 /// Where an item is in its thread, for [[Store.list_turn_items_around_seq]]; `.None` when the thread has no such item.
-pub fn Store.find_turn_item_seq(mut s: Store, thread_id: str, item_id: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_find_turn_item_seq(mut s.db, thread_id, item_id)?
+pub fn Store.find_turn_item_seq(mut s: Store, thread_id: str, item_id: str) -> Option<i64> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_find_turn_item_seq(thread_id, item_id)?
 }
 
 /// The whole turn that holds `anchor_seq`, with up to `turns_before` and `turns_after` turns around it, each kept within 0
@@ -299,49 +301,42 @@ pub fn Store.list_turn_items_around_seq(
     turns_before: i64 = 10i64,
     turns_after: i64 = 10i64,
     defer_older_work: bool = true,
-) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_list_turn_items_around_seq(mut s.db, thread_id, anchor_seq, turns_before, turns_after, defer_older_work)?
+) -> TurnWindowPage needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_list_turn_items_around_seq(thread_id, anchor_seq, turns_before, turns_after, defer_older_work)?
 }
 
-priv fn db_list_turn_items_by_turns(
-    mut db: bsqlite.Database,
-    thread_id: str,
+priv fn db_list_turn_items_by_turns(thread_id: str,
     max_turns: i64,
     before_seq: i64,
     defer_older_work: bool,
-) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
-    // All reads must be of one moment.
-    if !db.is_in_transaction() {
-        return db.transaction { mut tx => db_list_turn_items_by_turns(mut tx, thread_id, max_turns, before_seq, defer_older_work)? }?
-    }
-    let is_latest = before_seq <= 0i64
-    let bound = if is_latest { std.i64.MAX } else { before_seq }
-    let run = db_turns_before(mut db, thread_id, bound, std.num.clamp(max_turns, 1i64, MAX_WINDOW_TURNS).to_u64())?
-    let whole: Vec<i64> = []
-    if is_latest && newest_turn(run.heads) is .Some(first) { whole.push(first) }
-    db_window_page(mut db, thread_id, run, whole.view_of(), defer_older_work)?
+) -> TurnWindowPage needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_tx_ro { _ =>
+        let is_latest = before_seq <= 0i64
+        let bound = if is_latest { std.i64.MAX } else { before_seq }
+        let run = db_turns_before(thread_id, bound, std.num.clamp(max_turns, 1i64, MAX_WINDOW_TURNS).to_u64())?
+        let whole: Vec<i64> = []
+        if is_latest && newest_turn(run.heads) is .Some(first) { whole.push(first) }
+        db_window_page(thread_id, run, whole.view_of(), defer_older_work)?
+    }?
 }
 
-priv fn db_list_turn_items_around_seq(
-    mut db: bsqlite.Database,
-    thread_id: str,
+priv fn db_list_turn_items_around_seq(thread_id: str,
     anchor_seq: i64,
     turns_before: i64,
     turns_after: i64,
     defer_older_work: bool,
-) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !db.is_in_transaction() {
-        return db.transaction { mut tx => db_list_turn_items_around_seq(mut tx, thread_id, anchor_seq, turns_before, turns_after, defer_older_work)? }?
-    }
-    let .Some(anchor) = db_turn_at(mut db, thread_id, anchor_seq)? else { return TurnWindowPage {} }
-    let middle = anchor.first_seq
-    let run = db_turns_before(mut db, thread_id, middle, std.num.clamp(turns_before, 0i64, MAX_WINDOW_TURNS).to_u64())?
-    let later = db_turns_after(mut db, thread_id, middle, std.num.clamp(turns_after, 0i64, MAX_WINDOW_TURNS).to_u64())?
-    run.heads.push(anchor)
-    run.heads.append_move(later.heads)
-    let whole: Vec<i64> = [middle]
-    if !later.has_more && newest_turn(run.heads) is .Some(first) { whole.push(first) }
-    db_window_page(mut db, thread_id, run, whole.view_of(), defer_older_work)?
+) -> TurnWindowPage needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_tx_ro { _ =>
+        let .Some(anchor) = db_turn_at(thread_id, anchor_seq)? else { return TurnWindowPage {} }
+        let middle = anchor.first_seq
+        let run = db_turns_before(thread_id, middle, std.num.clamp(turns_before, 0i64, MAX_WINDOW_TURNS).to_u64())?
+        let later = db_turns_after(thread_id, middle, std.num.clamp(turns_after, 0i64, MAX_WINDOW_TURNS).to_u64())?
+        run.heads.push(anchor)
+        run.heads.append_move(later.heads)
+        let whole: Vec<i64> = [middle]
+        if !later.has_more && newest_turn(run.heads) is .Some(first) { whole.push(first) }
+        db_window_page(thread_id, run, whole.view_of(), defer_older_work)?
+    }?
 }
 
 /// The first `seq` of the last head that is a real turn.
@@ -354,20 +349,20 @@ priv fn newest_turn(heads: [TurnHead]) -> Option<i64> {
 }
 
 /// The turn an item belongs to. The unary `+` keeps `bsqlite` on the index of the turn: it would rather read the whole thread.
-priv fn db_turn_head(mut db: bsqlite.Database, thread_id: str, turn_id: str, seq: i64) -> TurnHead needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_turn_head(thread_id: str, turn_id: str, seq: i64) -> TurnHead needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     if turn_id.is_empty() { return TurnHead { turn_id: "", first_seq: seq } }
-    let key: Vec<bsqlite.OwnedVal> = [sql_text(turn_id), sql_text(thread_id)]
-    let rs = db.query_params("SELECT seq FROM turn_items WHERE turn_id = ? AND +thread_id = ? ORDER BY seq ASC LIMIT 1", key.view_of())?
-    TurnHead { turn_id: turn_id.clone(), first_seq: if rs.rows.is_empty() { seq } else { val_int(rs.rows[0].vals[0]) } }
+    let key: Vec<sql.Val> = [sql_text(turn_id), sql_text(thread_id)]
+    let rs = db_query("SELECT seq FROM turn_items WHERE turn_id = ? AND +thread_id = ? ORDER BY seq ASC LIMIT 1", key.view_of())?
+    TurnHead { turn_id: turn_id.clone(), first_seq: if rs.items.is_empty() { seq } else { val_int(rs.items[0].vals[0]) } }
 }
 
 /// The turn that holds the item at `seq`, or the one nearest to it: see [[Store.list_turn_items_around_seq]].
-priv fn db_turn_at(mut db: bsqlite.Database, thread_id: str, seq: i64) -> Option<TurnHead> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let key: Vec<bsqlite.OwnedVal> = [.Int(seq), sql_text(thread_id)]
-    let rs = db.query_params("SELECT turn_id FROM turn_items WHERE seq = ? AND +thread_id = ?", key.view_of())?
-    if !rs.rows.is_empty() { return .Some(db_turn_head(mut db, thread_id, val_text(rs.rows[0].vals[0]), seq)?) }
-    let earlier = db_turns_before(mut db, thread_id, seq, 1u64)?
-    let near = if earlier.heads.is_empty() { db_turns_after(mut db, thread_id, seq, 1u64)? } else { earlier }
+priv fn db_turn_at(thread_id: str, seq: i64) -> Option<TurnHead> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let key: Vec<sql.Val> = [.Int(seq), sql_text(thread_id)]
+    let rs = db_query("SELECT turn_id FROM turn_items WHERE seq = ? AND +thread_id = ?", key.view_of())?
+    if !rs.items.is_empty() { return .Some(db_turn_head(thread_id, val_text(rs.items[0].vals[0]), seq)?) }
+    let earlier = db_turns_before(thread_id, seq, 1u64)?
+    let near = if earlier.heads.is_empty() { db_turns_after(thread_id, seq, 1u64)? } else { earlier }
     if near.heads.is_empty() { .None } else { .Some(near.heads[0].clone()) }
 }
 
@@ -375,15 +370,15 @@ priv fn db_turn_at(mut db: bsqlite.Database, thread_id: str, seq: i64) -> Option
 ///
 /// Turns may overlap, as when a result arrives after the next prompt, so the walk goes on until it is past the first item of
 /// the last turn it keeps: whatever it has not met by then began earlier still.
-priv fn db_turns_before(mut db: bsqlite.Database, thread_id: str, bound: i64, wanted: u64) -> TurnRun needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_turns_before(thread_id: str, bound: i64, wanted: u64) -> TurnRun needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let newest_first: Vec<TurnHead> = []
     let met: Set<str> = Set.new()
     let below = bound
     let has_more = false
     while !has_more {
-        let from: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(below), .Int(TURN_WALK_ROWS)]
-        let rs = db.query_params("SELECT seq, turn_id FROM turn_items WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?", from.view_of())?
-        for r in rs.rows {
+        let from: Vec<sql.Val> = [sql_text(thread_id), .Int(below), .Int(TURN_WALK_ROWS)]
+        let rs = db_query("SELECT seq, turn_id FROM turn_items WHERE thread_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?", from.view_of())?
+        for r in rs.items {
             let seq = val_int(r.vals[0])
             let start = if wanted == 0u64 { bound } else if newest_first.len() < wanted { 0i64 } else { newest_first[wanted - 1u64].first_seq }
             if seq < start {
@@ -393,10 +388,10 @@ priv fn db_turns_before(mut db: bsqlite.Database, thread_id: str, bound: i64, wa
             below = seq
             let turn_id = val_text(r.vals[1])
             if !turn_id.is_empty() && !met.insert(turn_id.clone()) { continue }
-            newest_first.push(db_turn_head(mut db, thread_id, turn_id, seq)?)
+            newest_first.push(db_turn_head(thread_id, turn_id, seq)?)
             newest_first.sort_by({ (a: TurnHead, b: TurnHead) -> Ordering => b.first_seq.cmp(a.first_seq) })
         }
-        if rs.rows.len().to_i64() < TURN_WALK_ROWS { break }
+        if rs.items.len().to_i64() < TURN_WALK_ROWS { break }
     }
     newest_first.truncate(wanted)
     newest_first.reverse()
@@ -404,18 +399,18 @@ priv fn db_turns_before(mut db: bsqlite.Database, thread_id: str, bound: i64, wa
 }
 
 /// The first `wanted` turns that began after `bound`.
-priv fn db_turns_after(mut db: bsqlite.Database, thread_id: str, bound: i64, wanted: u64) -> TurnRun needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_turns_after(thread_id: str, bound: i64, wanted: u64) -> TurnRun needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let out = TurnRun {}
     let met: Set<str> = Set.new()
     let above = bound
     while true {
-        let from: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(above), .Int(TURN_WALK_ROWS)]
-        let rs = db.query_params("SELECT seq, turn_id FROM turn_items WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?", from.view_of())?
-        for r in rs.rows {
+        let from: Vec<sql.Val> = [sql_text(thread_id), .Int(above), .Int(TURN_WALK_ROWS)]
+        let rs = db_query("SELECT seq, turn_id FROM turn_items WHERE thread_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?", from.view_of())?
+        for r in rs.items {
             above = val_int(r.vals[0])
             let turn_id = val_text(r.vals[1])
             if !turn_id.is_empty() && !met.insert(turn_id.clone()) { continue }
-            let head = db_turn_head(mut db, thread_id, turn_id, above)?
+            let head = db_turn_head(thread_id, turn_id, above)?
             // The rest of a turn that began before `bound`.
             if head.first_seq < above { continue }
             if out.heads.len() == wanted {
@@ -424,20 +419,20 @@ priv fn db_turns_after(mut db: bsqlite.Database, thread_id: str, bound: i64, wan
             }
             out.heads.push(head)
         }
-        if rs.rows.len().to_i64() < TURN_WALK_ROWS { break }
+        if rs.items.len().to_i64() < TURN_WALK_ROWS { break }
     }
     out
 }
 
 /// Reads the turns of `run`. The turns that begin at one of `whole` keep their work whatever `defer_work` says.
-priv fn db_window_page(mut db: bsqlite.Database, thread_id: str, run: TurnRun, whole: [i64], defer_work: bool) -> TurnWindowPage needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_window_page(thread_id: str, run: TurnRun, whole: [i64], defer_work: bool) -> TurnWindowPage needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let page = TurnWindowPage { has_more: run.has_more }
     if run.heads.is_empty() { return page }
     page.oldest_seq = run.heads[0].first_seq
     for h in run.heads {
         let filter = ""
         if defer_work && !h.turn_id.is_empty() && !whole.any({ first => first == h.first_seq }) {
-            let (work_opt, inline_seqs) = db_deferred_work(mut db, thread_id, h.turn_id)?
+            let (work_opt, inline_seqs) = db_deferred_work(thread_id, h.turn_id)?
             if work_opt is .Some(work) {
                 page.newest_seq = std.num.max(page.newest_seq, work.last_seq)
                 page.deferred_turns.push(work)
@@ -449,7 +444,7 @@ priv fn db_window_page(mut db: bsqlite.Database, thread_id: str, run: TurnRun, w
                 }
             }
         }
-        page.items.append_move(db_turn_rows(mut db, thread_id, h, filter)?)
+        page.items.append_move(db_turn_rows(thread_id, h, filter)?)
     }
     page.items.sort_by({ (a: TurnItemRow, b: TurnItemRow) -> Ordering => a.seq.cmp(b.seq) })
     if !page.items.is_empty() {
@@ -459,32 +454,32 @@ priv fn db_window_page(mut db: bsqlite.Database, thread_id: str, run: TurnRun, w
 }
 
 /// The rows of a turn that pass `filter`, oldest first.
-priv fn db_turn_rows(mut db: bsqlite.Database, thread_id: str, head: TurnHead, filter: str) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let (column, key): (str, bsqlite.OwnedVal) = if head.turn_id.is_empty() { ("seq", .Int(head.first_seq)) } else { ("turn_id", sql_text(head.turn_id)) }
-    let params: Vec<bsqlite.OwnedVal> = [key, sql_text(thread_id)]
-    decode_turn_items(db.query_params(
+priv fn db_turn_rows(thread_id: str, head: TurnHead, filter: str) -> Vec<TurnItemRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let (column, key): (str, sql.Val) = if head.turn_id.is_empty() { ("seq", .Int(head.first_seq)) } else { ("turn_id", sql_text(head.turn_id)) }
+    let params: Vec<sql.Val> = [key, sql_text(thread_id)]
+    decode_turn_items(db_query(
         "SELECT ${TURN_ITEM_COLUMNS} FROM turn_items WHERE ${column} = ? AND +thread_id = ? ${filter} ORDER BY seq ASC",
         params.view_of(),
     )?)
 }
 
-priv fn db_list_turn_work_items(mut db: bsqlite.Database, thread_id: str, turn_id: str) -> Vec<TurnItemRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_list_turn_work_items(thread_id: str, turn_id: str) -> Vec<TurnItemRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     if turn_id.is_empty() { return [] }
-    let rows = db_turn_rows(mut db, thread_id, TurnHead { turn_id: turn_id.clone(), first_seq: 0i64 }, "AND +kind IN ${WORK_KINDS_SQL}")?
+    let rows = db_turn_rows(thread_id, TurnHead { turn_id: turn_id.clone(), first_seq: 0i64 }, "AND +kind IN ${WORK_KINDS_SQL}")?
     [r.clone() for r in rows if is_deferrable_work_item(r.kind, r.name)]
 }
 
 /// Summarizes deferrable tool/thinking rows of `turn_id` and also returns the `seq`s of any always-inline card tools
 /// (`html_render`, interactive prompts) that must stay in the visible timeline.
-priv fn db_deferred_work(mut db: bsqlite.Database, thread_id: str, turn_id: str) -> (Option<DeferredTurnWork>, Vec<i64>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let key: Vec<bsqlite.OwnedVal> = [sql_text(turn_id), sql_text(thread_id)]
-    let rs = db.query_params(
+priv fn db_deferred_work(thread_id: str, turn_id: str) -> (Option<DeferredTurnWork>, Vec<i64>) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let key: Vec<sql.Val> = [sql_text(turn_id), sql_text(thread_id)]
+    let rs = db_query(
         "SELECT seq, kind, name, created_at FROM turn_items WHERE turn_id = ? AND +thread_id = ? AND +kind IN ${WORK_KINDS_SQL} ORDER BY seq ASC",
         key.view_of(),
     )?
     let out: Option<DeferredTurnWork> = .None
     let inline_seqs: Vec<i64> = []
-    for r in rs.rows {
+    for r in rs.items {
         let vals = r.vals.view_of()
         let seq = val_int(vals[0])
         let kind = val_text(vals[1])
@@ -521,17 +516,17 @@ priv fn db_deferred_work(mut db: bsqlite.Database, thread_id: str, turn_id: str)
     (out, inline_seqs)
 }
 
-priv fn db_find_turn_item_seq(mut db: bsqlite.Database, thread_id: str, item_id: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let key: Vec<bsqlite.OwnedVal> = [sql_text(item_id), sql_text(thread_id)]
-    let rs = db.query_params("SELECT seq FROM turn_items WHERE id = ? AND +thread_id = ?", key.view_of())?
-    if rs.rows.is_empty() { .None } else { .Some(val_int(rs.rows[0].vals[0])) }
+priv fn db_find_turn_item_seq(thread_id: str, item_id: str) -> Option<i64> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let key: Vec<sql.Val> = [sql_text(item_id), sql_text(thread_id)]
+    let rs = db_query("SELECT seq FROM turn_items WHERE id = ? AND +thread_id = ?", key.view_of())?
+    if rs.items.is_empty() { .None } else { .Some(val_int(rs.items[0].vals[0])) }
 }
 
 // ---- pending approval, question and secret cards ----
 
 /// Stores a card, in place of the one with the same `call_id`.
-pub fn Store.upsert_pending_request(mut s: Store, row: PendingRequestRow) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+pub fn Store.upsert_pending_request(mut s: Store, row: PendingRequestRow) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         sql_text(row.call_id),
         sql_text(row.thread_id),
         sql_text(row.turn_id),
@@ -539,38 +534,38 @@ pub fn Store.upsert_pending_request(mut s: Store, row: PendingRequestRow) needs 
         sql_text(row.payload_json),
         .Int(row.created_at),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT INTO pending_requests (call_id, thread_id, turn_id, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(call_id) DO UPDATE SET thread_id = excluded.thread_id, turn_id = excluded.turn_id, kind = excluded.kind, payload_json = excluded.payload_json, created_at = excluded.created_at",
         params.view_of(),
     )?
 }
 
 /// Drops an answered card; false when it was not pending, as when another client answered it first.
-pub fn Store.resolve_pending_request(mut s: Store, call_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(call_id)]
-    s.db.exec_params("DELETE FROM pending_requests WHERE call_id = ?", params.view_of())? > 0i64
+pub fn Store.resolve_pending_request(mut s: Store, call_id: str) -> bool needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(call_id)]
+    db_exec("DELETE FROM pending_requests WHERE call_id = ?", params.view_of())? > 0i64
 }
 
 /// Drops the cards of a turn that ended without them being answered.
-pub fn Store.clear_pending_requests_for_turn(mut s: Store, turn_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
-    let _ = s.db.exec_params("DELETE FROM pending_requests WHERE turn_id = ?", params.view_of())?
+pub fn Store.clear_pending_requests_for_turn(mut s: Store, turn_id: str) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(turn_id)]
+    let _ = db_exec("DELETE FROM pending_requests WHERE turn_id = ?", params.view_of())?
 }
 
 /// The cards waiting in a thread, or in every thread when `thread_id` is empty, oldest first.
-pub fn Store.list_pending_requests(mut s: Store, thread_id: str = "") -> Vec<PendingRequestRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    db_list_pending_requests(mut s.db, thread_id)?
+pub fn Store.list_pending_requests(mut s: Store, thread_id: str = "") -> Vec<PendingRequestRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_list_pending_requests(thread_id)?
 }
 
-priv fn db_list_pending_requests(mut db: bsqlite.Database, thread_id: str) -> Vec<PendingRequestRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = if thread_id.is_empty() { [] } else { [sql_text(thread_id)] }
+priv fn db_list_pending_requests(thread_id: str) -> Vec<PendingRequestRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = if thread_id.is_empty() { [] } else { [sql_text(thread_id)] }
     let filter = if thread_id.is_empty() { "" } else { "WHERE thread_id = ? " }
-    let rs = db.query_params(
+    let rs = db_query(
         "SELECT call_id, thread_id, turn_id, kind, payload_json, created_at FROM pending_requests ${filter}ORDER BY created_at ASC, rowid ASC",
         params.view_of(),
     )?
-    let out: Vec<PendingRequestRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
+    let out: Vec<PendingRequestRow> = Vec.with_capacity(rs.items.len())
+    for r in rs.items {
         let vals = r.vals.view_of()
         out.push(PendingRequestRow {
             call_id: val_text(vals[0]),
@@ -587,8 +582,8 @@ priv fn db_list_pending_requests(mut db: bsqlite.Database, thread_id: str) -> Ve
 // ---- new-file-aware checkpoints ----
 
 /// [[Store.save_checkpoint]] for a file that may not have existed.
-pub fn Store.record_checkpoint_full(mut s: Store, cp: NewFileCheckpointInput) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [
+pub fn Store.record_checkpoint_full(mut s: Store, cp: NewFileCheckpointInput) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [
         sql_text(cp.id),
         sql_text(cp.thread_id),
         sql_text(cp.turn_id),
@@ -597,21 +592,21 @@ pub fn Store.record_checkpoint_full(mut s: Store, cp: NewFileCheckpointInput) ne
         sql_bool(cp.was_missing),
         .Int(cp.created_at),
     ]
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT OR REPLACE INTO file_checkpoints (id, thread_id, turn_id, path, before_content, was_missing, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         params.view_of(),
     )?
 }
 
 /// The files `turn_id` changed or created, each as it was before, oldest first.
-pub fn Store.list_turn_checkpoints_full(mut s: Store, turn_id: str) -> Vec<FullCheckpointRow> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(turn_id)]
-    let rs = s.db.query_params(
+pub fn Store.list_turn_checkpoints_full(mut s: Store, turn_id: str) -> Vec<FullCheckpointRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let params: Vec<sql.Val> = [sql_text(turn_id)]
+    let rs = db_query(
         "SELECT id, thread_id, turn_id, path, before_content, was_missing, created_at FROM file_checkpoints WHERE turn_id = ? ORDER BY created_at ASC, rowid ASC",
         params.view_of(),
     )?
-    let out: Vec<FullCheckpointRow> = Vec.with_capacity(rs.rows.len())
-    for r in rs.rows {
+    let out: Vec<FullCheckpointRow> = Vec.with_capacity(rs.items.len())
+    for r in rs.items {
         let vals = r.vals.view_of()
         out.push(FullCheckpointRow {
             id: val_text(vals[0]),
@@ -629,26 +624,26 @@ pub fn Store.list_turn_checkpoints_full(mut s: Store, turn_id: str) -> Vec<FullC
 // ---- blob references ----
 
 /// How many timeline items and session events have the blob attached. While it is not 0 the blob must stay.
-pub fn Store.blob_reference_count(mut s: Store, blob_id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.blob_reference_count(mut s: Store, blob_id: str) -> i64 needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     if blob_id.is_empty() {
         return 0i64
     }
     // `instr` with the quotes around the id matches whole ids only, and unlike `LIKE` has no wildcards.
     let quoted = std.json.encode(blob_id)
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(quoted), sql_text(quoted), sql_text(quoted)]
-    let rs = s.db.query_params(
+    let params: Vec<sql.Val> = [sql_text(quoted), sql_text(quoted), sql_text(quoted)]
+    let rs = db_query(
         "SELECT (SELECT COUNT(*) FROM turn_items WHERE instr(attachment_ids_json, ?) > 0) + (SELECT COUNT(*) FROM session_events WHERE instr(attachment_ids_json, ?) > 0) + (SELECT COUNT(*) FROM queued_messages WHERE instr(attachments_json, ?) > 0)",
         params.view_of(),
     )?
-    val_int(rs.rows[0].vals[0])
+    val_int(rs.items[0].vals[0])
 }
 
 /// The ids of every blob that [[Store.blob_reference_count]] would count, from one pass over the three tables.
-priv fn db_referenced_blob_ids(mut db: bsqlite.Database) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn db_referenced_blob_ids() -> Set<str> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let out: Set<str> = Set.new()
     for (table, column) in [("turn_items", "attachment_ids_json"), ("session_events", "attachment_ids_json"), ("queued_messages", "attachments_json")] {
-        let rs = db.query("SELECT DISTINCT ${column} FROM ${table} WHERE ${column} != '[]' AND ${column} != ''")?
-        for r in rs.rows {
+        let rs = db_query("SELECT DISTINCT ${column} FROM ${table} WHERE ${column} != '[]' AND ${column} != ''")?
+        for r in rs.items {
             // Everything between two quotes may be an id. Taking too much only keeps a blob, also when the JSON is damaged.
             for part in val_text(r.vals[0]).split("\"") {
                 let _ = out.insert(part.clone())
@@ -659,7 +654,7 @@ priv fn db_referenced_blob_ids(mut db: bsqlite.Database) -> Set<str> needs { std
 }
 
 /// Bulk metadata lookup for blobs without reading the `data` column.
-pub fn Store.list_blob_metas(mut s: Store, ids: [str]) -> Vec<BlobMeta> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.list_blob_metas(mut s: Store, ids: [str]) -> Vec<BlobMeta> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     if ids.is_empty() {
         return []
     }
@@ -669,7 +664,7 @@ pub fn Store.list_blob_metas(mut s: Store, ids: [str]) -> Vec<BlobMeta> needs { 
     let offset: u64 = 0u64
     while offset < ids.len() {
         let end = std.num.min(offset + chunk_size, ids.len())
-        let params: Vec<bsqlite.OwnedVal> = Vec.with_capacity(end - offset)
+        let params: Vec<sql.Val> = Vec.with_capacity(end - offset)
         let placeholders: Vec<str> = Vec.with_capacity(end - offset)
         for i in offset..end {
             if !ids[i].is_empty() && seen.insert(ids[i].clone()) {
@@ -679,11 +674,11 @@ pub fn Store.list_blob_metas(mut s: Store, ids: [str]) -> Vec<BlobMeta> needs { 
         }
         if !params.is_empty() {
             let ph = std.text.join(placeholders, ", ")
-            let rs = s.db.query_params(
+            let rs = db_query(
                 "SELECT id, mime_type, filename, size_bytes, created_at FROM blobs WHERE id IN (${ph})",
                 params.view_of(),
             )?
-            for r in rs.rows {
+            for r in rs.items {
                 let vals = r.vals.view_of()
                 out.push(BlobMeta {
                     id: val_text(vals[0]),
@@ -718,41 +713,41 @@ pub fn Store.rewind_thread_after_turn(
     mut s: Store,
     thread_id: str,
     keep_through_turn_id: str,
-) -> RewindOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
-    s.db.transaction_immediate { mut db =>
+) -> RewindOutcome needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    db_tx { _ =>
         // Guard inside the write transaction so a concurrently queued or running turn cannot be deleted.
-        let busy_p: Vec<bsqlite.OwnedVal> = [sql_text(thread_id)]
-        let busy_rs = db.query_params(
+        let busy_p: Vec<sql.Val> = [sql_text(thread_id)]
+        let busy_rs = db_query(
             "SELECT COUNT(*) FROM durable_turns WHERE thread_id = ? AND phase IN ('queued', 'running', 'waiting_confirm')",
             busy_p.view_of(),
         )?
-        if !busy_rs.rows.is_empty() && val_int(busy_rs.rows[0].vals[0]) > 0i64 {
+        if !busy_rs.items.is_empty() && val_int(busy_rs.items[0].vals[0]) > 0i64 {
             return RewindOutcome.Busy
         }
 
-        let key: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id)]
-        let ti_rs = db.query_params(
+        let key: Vec<sql.Val> = [sql_text(thread_id), sql_text(keep_through_turn_id)]
+        let ti_rs = db_query(
             "SELECT COALESCE(MAX(seq), 0), COALESCE(MAX(created_at), 0) FROM turn_items WHERE thread_id = ? AND turn_id = ?",
             key.view_of(),
         )?
-        let max_seq = if ti_rs.rows.is_empty() { 0i64 } else { val_int(ti_rs.rows[0].vals[0]) }
-        let max_item_at = if ti_rs.rows.is_empty() { 0i64 } else { val_int(ti_rs.rows[0].vals[1]) }
+        let max_seq = if ti_rs.items.is_empty() { 0i64 } else { val_int(ti_rs.items[0].vals[0]) }
+        let max_item_at = if ti_rs.items.is_empty() { 0i64 } else { val_int(ti_rs.items[0].vals[1]) }
 
-        let dt_rs = db.query_params(
+        let dt_rs = db_query(
             "SELECT COALESCE(MAX(created_at), 0), COALESCE(MAX(rowid), 0) FROM durable_turns WHERE thread_id = ? AND id = ?",
             key.view_of(),
         )?
-        let turn_created_at = if dt_rs.rows.is_empty() { 0i64 } else { val_int(dt_rs.rows[0].vals[0]) }
-        let turn_rowid = if dt_rs.rows.is_empty() { 0i64 } else { val_int(dt_rs.rows[0].vals[1]) }
+        let turn_created_at = if dt_rs.items.is_empty() { 0i64 } else { val_int(dt_rs.items[0].vals[0]) }
+        let turn_rowid = if dt_rs.items.is_empty() { 0i64 } else { val_int(dt_rs.items[0].vals[1]) }
 
         // Locate the kept turn's last `session_events.seq` by its `${turn_id}:` id prefix (exact even for queued turns).
         let ev_prefix = "${keep_through_turn_id}:"
-        let ev_prefix_p: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id), sql_text(ev_prefix), sql_text(ev_prefix)]
-        let ev_seq_rs = db.query_params(
+        let ev_prefix_p: Vec<sql.Val> = [sql_text(thread_id), sql_text(keep_through_turn_id), sql_text(ev_prefix), sql_text(ev_prefix)]
+        let ev_seq_rs = db_query(
             "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE thread_id = ? AND (id = ? OR substr(id, 1, length(?)) = ?)",
             ev_prefix_p.view_of(),
         )?
-        let kept_event_seq = if ev_seq_rs.rows.is_empty() { 0i64 } else { val_int(ev_seq_rs.rows[0].vals[0]) }
+        let kept_event_seq = if ev_seq_rs.items.is_empty() { 0i64 } else { val_int(ev_seq_rs.items[0].vals[0]) }
 
         if max_seq <= 0i64 && turn_rowid <= 0i64 && kept_event_seq <= 0i64 {
             return RewindOutcome.NotFound
@@ -763,25 +758,25 @@ pub fn Store.rewind_thread_after_turn(
         let effective_event_seq = if kept_event_seq > 0i64 {
             kept_event_seq
         } else if cutoff_at > 0i64 {
-            let fallback_p: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(cutoff_at)]
-            let fb_rs = db.query_params(
+            let fallback_p: Vec<sql.Val> = [sql_text(thread_id), .Int(cutoff_at)]
+            let fb_rs = db_query(
                 "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE thread_id = ? AND created_at <= ?",
                 fallback_p.view_of(),
             )?
-            if fb_rs.rows.is_empty() { 0i64 } else { val_int(fb_rs.rows[0].vals[0]) }
+            if fb_rs.items.is_empty() { 0i64 } else { val_int(fb_rs.items[0].vals[0]) }
         } else {
             0i64
         }
 
         if max_seq > 0i64 {
-            let pr_ti: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id), sql_text(thread_id), .Int(max_seq)]
-            let _ = db.exec_params(
+            let pr_ti: Vec<sql.Val> = [sql_text(thread_id), sql_text(keep_through_turn_id), sql_text(thread_id), .Int(max_seq)]
+            let _ = db_exec(
                 "DELETE FROM pending_requests WHERE thread_id = ? AND turn_id != ? AND turn_id IN (SELECT turn_id FROM turn_items WHERE thread_id = ? AND seq > ?)",
                 pr_ti.view_of(),
             )?
         }
         if turn_rowid > 0i64 {
-            let pr_dt: Vec<bsqlite.OwnedVal> = [
+            let pr_dt: Vec<sql.Val> = [
                 sql_text(thread_id),
                 sql_text(keep_through_turn_id),
                 sql_text(thread_id),
@@ -790,39 +785,39 @@ pub fn Store.rewind_thread_after_turn(
                 .Int(turn_created_at),
                 .Int(turn_rowid),
             ]
-            let _ = db.exec_params(
+            let _ = db_exec(
                 "DELETE FROM pending_requests WHERE thread_id = ? AND turn_id != ? AND turn_id IN (SELECT id FROM durable_turns WHERE thread_id = ? AND id != ? AND (created_at > ? OR (created_at = ? AND rowid > ?)))",
                 pr_dt.view_of(),
             )?
         }
         if cutoff_at > 0i64 {
-            let pr_at: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), sql_text(keep_through_turn_id), .Int(cutoff_at)]
-            let _ = db.exec_params(
+            let pr_at: Vec<sql.Val> = [sql_text(thread_id), sql_text(keep_through_turn_id), .Int(cutoff_at)]
+            let _ = db_exec(
                 "DELETE FROM pending_requests WHERE thread_id = ? AND turn_id != ? AND created_at > ?",
                 pr_at.view_of(),
             )?
         }
 
         if effective_event_seq > 0i64 {
-            let ev_del: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(effective_event_seq)]
-            db_delete_events(mut db, "thread_id = ? AND seq > ?", ev_del.view_of())?
-            let comp_del: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(effective_event_seq)]
-            let _ = db.exec_params(
+            let ev_del: Vec<sql.Val> = [sql_text(thread_id), .Int(effective_event_seq)]
+            db_delete_events("thread_id = ? AND seq > ?", ev_del.view_of())?
+            let comp_del: Vec<sql.Val> = [sql_text(thread_id), .Int(effective_event_seq)]
+            let _ = db_exec(
                 "DELETE FROM thread_compactions WHERE thread_id = ? AND through_seq > ?",
                 comp_del.view_of(),
             )?
         } else if cutoff_at > 0i64 {
-            let ev_at: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(cutoff_at)]
-            db_delete_events(mut db, "thread_id = ? AND created_at > ?", ev_at.view_of())?
-            let comp_at: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(cutoff_at)]
-            let _ = db.exec_params(
+            let ev_at: Vec<sql.Val> = [sql_text(thread_id), .Int(cutoff_at)]
+            db_delete_events("thread_id = ? AND created_at > ?", ev_at.view_of())?
+            let comp_at: Vec<sql.Val> = [sql_text(thread_id), .Int(cutoff_at)]
+            let _ = db_exec(
                 "DELETE FROM thread_compactions WHERE thread_id = ? AND created_at > ?",
                 comp_at.view_of(),
             )?
         }
 
         // The turns after the kept one.
-        let (later, dt_del): (str, Vec<bsqlite.OwnedVal>) = if turn_rowid > 0i64 {
+        let (later, dt_del): (str, Vec<sql.Val>) = if turn_rowid > 0i64 {
             ("created_at > ? OR (created_at = ? AND rowid > ?)", [
                 sql_text(thread_id),
                 sql_text(keep_through_turn_id),
@@ -835,21 +830,21 @@ pub fn Store.rewind_thread_after_turn(
         }
         if turn_rowid > 0i64 || cutoff_at > 0i64 {
             let rewound = "SELECT id FROM durable_turns WHERE thread_id = ? AND id != ? AND (${later})"
-            db_delete_turn_journal(mut db, rewound, dt_del.view_of())?
-            let _ = db.exec_params("DELETE FROM vcs_checkpoints WHERE turn_id IN (${rewound})", dt_del.view_of())?
-            let _ = db.exec_params("DELETE FROM file_checkpoints WHERE turn_id IN (${rewound})", dt_del.view_of())?
-            let _ = db.exec_params("DELETE FROM durable_turns WHERE thread_id = ? AND id != ? AND (${later})", dt_del.view_of())?
+            db_delete_turn_journal(rewound, dt_del.view_of())?
+            let _ = db_exec("DELETE FROM vcs_checkpoints WHERE turn_id IN (${rewound})", dt_del.view_of())?
+            let _ = db_exec("DELETE FROM file_checkpoints WHERE turn_id IN (${rewound})", dt_del.view_of())?
+            let _ = db_exec("DELETE FROM durable_turns WHERE thread_id = ? AND id != ? AND (${later})", dt_del.view_of())?
         }
 
         let deleted_items: i64 = if max_seq > 0i64 {
-            let ti_del: Vec<bsqlite.OwnedVal> = [sql_text(thread_id), .Int(max_seq)]
-            db.exec_params("DELETE FROM turn_items WHERE thread_id = ? AND seq > ?", ti_del.view_of())?
+            let ti_del: Vec<sql.Val> = [sql_text(thread_id), .Int(max_seq)]
+            db_exec("DELETE FROM turn_items WHERE thread_id = ? AND seq > ?", ti_del.view_of())?
         } else {
             0i64
         }
         // Reset provider session IDs atomically inside the same transaction so the next turn hands off rewound history.
-        let reset_p: Vec<bsqlite.OwnedVal> = [sql_text("{}"), sql_text(thread_id)]
-        let _ = db.exec_params("UPDATE threads SET provider_session_ids_json = ? WHERE id = ?", reset_p.view_of())?
+        let reset_p: Vec<sql.Val> = [sql_text("{}"), sql_text(thread_id)]
+        let _ = db_exec("UPDATE threads SET provider_session_ids_json = ? WHERE id = ?", reset_p.view_of())?
         RewindOutcome.Ok { deleted_items: if deleted_items > 0i64 { deleted_items.to_u64() } else { 0u64 } }
     }?
 }

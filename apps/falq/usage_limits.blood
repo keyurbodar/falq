@@ -1328,24 +1328,26 @@ priv fn ul_extract_opencode_key_value(raw: str) -> str {
     trimmed
 }
 
-priv fn ul_read_opencode_db_key(db_path: str) -> str needs { std.sys.Fs } {
+priv fn ul_read_opencode_db_key(db_path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     if !(std.sys.Fs.exists(db_path) ?? false) { return "" }
-    let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open(db_path)
-    let .Ok(db) = move opened else { return "" }
-    defer bsqlite.Database.close(move db)
-    let queried: Result<bsqlite.RowSet, bsqlite.Error> = try db.query(
-        "SELECT value FROM credential WHERE integration_id IN ('opencode','opencode-go') LIMIT 1"
-    )
-    let .Ok(rs) = queried else { return "" }
-    if rs.rows.is_empty() || rs.rows[0].vals.is_empty() { return "" }
-    let raw = match rs.rows[0].vals[0] {
-        .Text(bs) => std.text.from_utf8_slice(bs.view_of()) ?? ""
-        _ => ""
+    let queried: Result<sql.BatchOut, sql.Error> = try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            sql.Db.run(
+                .Auto,
+                .Query,
+                "SELECT value FROM credential WHERE integration_id IN ('opencode','opencode-go') LIMIT 1",
+                [],
+                0u64,
+            )?
+        }
     }
+    let .Ok(.Rows { rows: rs }) = queried else { return "" }
+    if rs.items.is_empty() || rs.items[0].vals.is_empty() { return "" }
+    let raw = store.val_text(rs.items[0].vals[0])
     ul_extract_opencode_key_value(raw)
 }
 
-priv fn ul_resolve_opencode_key(home_dir: str, env: [str]) -> str needs { std.sys.Fs } {
+priv fn ul_resolve_opencode_key(home_dir: str, env: [str]) -> str needs { std.sys.Fs, std.sys.Clock } {
     let xdg = ul_resolve_xdg_data_home(home_dir, env)
     if !xdg.is_empty() {
         let db_key = ul_read_opencode_db_key(std.path.join(xdg, "opencode/opencode.db"))
@@ -1384,14 +1386,14 @@ priv fn ul_decode_opencode_http(res: Result<(u16, str), str>, checked_at: str, n
     }
 }
 
-priv fn ul_probe_opencode(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, http.Client } {
+priv fn ul_probe_opencode(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let key = ul_resolve_opencode_key(home_dir, env)
     if key.is_empty() { return ul_unavailable(checked_at, "unsupported") }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${key}"), ("User-Agent", "falq")]
     ul_decode_opencode_http(ul_http_get_client(UL_OPENCODE_USAGE_URL, headers.view_of()), checked_at, now_ms)
 }
 
-priv fn ul_probe_opencode_live(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn ul_probe_opencode_live(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let key = ul_resolve_opencode_key(home_dir, env)
     if key.is_empty() { return ul_unavailable(checked_at, "unsupported") }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${key}"), ("User-Agent", "falq")]
@@ -1581,8 +1583,8 @@ priv fn ul_probe_http_source_live(spec: UlHttpSourceSpec, checked_at: str) -> Us
 
 // ---- SQLite cache & broadcast ----
 
-priv fn ul_load_cached_snapshot(fx: FalqRuntime) -> Option<UsageLimitsSnapshotWire> needs { std.sys.Fs } {
-    let raw = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+priv fn ul_load_cached_snapshot(fx: FalqRuntime) -> Option<UsageLimitsSnapshotWire> needs { store.FalqDb, std.sys.Fs } {
+    let raw = store.run_store< Option<str>>(fx.db) { mut s =>
         s.get_meta(USAGE_LIMITS_META_KEY) ?? .None
     }
     let .Some(text) = raw else { return .None }
@@ -1593,9 +1595,9 @@ priv fn ul_load_cached_snapshot(fx: FalqRuntime) -> Option<UsageLimitsSnapshotWi
 priv fn ul_save_and_broadcast(
     fx: FalqRuntime,
     snap: UsageLimitsSnapshotWire,
-) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let encoded = encode_usage_limits_snapshot_json(snap)
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let _ = store.run_store< bool>(fx.db) { mut s =>
         (try s.set_meta(USAGE_LIMITS_META_KEY, encoded)).is_ok()
     }
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, USAGE_LIMITS_EVENT_NAME, encoded)
@@ -1614,7 +1616,7 @@ priv fn ul_is_known_provider(id: str) -> bool {
 priv fn ul_refresh_all(
     fx: FalqRuntime,
     provider_filter: str = "",
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
     let checked_at = ul_now_rfc3339()
     let now_ms = wall_ms()
     let prev_snap = ul_load_cached_snapshot(fx)
@@ -1712,7 +1714,7 @@ pub fn merge_live_usage_window(
     fx: FalqRuntime,
     provider_id: str,
     window_json: str,
-) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let pid = normalize_usage_provider_id(provider_id)
     if pid.is_empty() || window_json.trim().is_empty() {
         return false
@@ -1765,7 +1767,7 @@ pub fn record_turn_usage_telemetry(
     input_tokens: i64,
     output_tokens: i64,
     rate_limit_json: str,
-) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let pid = normalize_usage_provider_id(harness_id)
     if pid.is_empty() {
         return
@@ -1844,7 +1846,7 @@ pub fn add_usage_limits_routes(mut b: http.RouterBuilder, policy: http.RoutePoli
 priv fn ul_refresh_all_live(
     fx: FalqRuntime,
     provider_filter: str = "",
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let checked_at = ul_now_rfc3339()
     let now_ms = wall_ms()
     let prev_snap = ul_load_cached_snapshot(fx)
@@ -1905,7 +1907,7 @@ priv fn ul_refresh_all_live(
 priv fn ul_handle_get(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
     let refresh_param = std.text.ascii_lower_str(query_value(req, "refresh"))
     let force_refresh = refresh_param == "1" || refresh_param == "true"
     if !force_refresh {
@@ -1919,7 +1921,7 @@ priv fn ul_handle_get(
 priv fn ul_handle_get_live(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let refresh_param = std.text.ascii_lower_str(query_value(req, "refresh"))
     let force_refresh = refresh_param == "1" || refresh_param == "true"
     if !force_refresh {
@@ -1949,7 +1951,7 @@ priv fn ul_parse_refresh_provider(req: http.Request) -> Result<str, http.Respons
 priv fn ul_handle_refresh(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
     match ul_parse_refresh_provider(req) {
         .Ok(pf) => json_raw_response(200u16, ul_refresh_all(fx, pf))
         .Err(resp) => resp
@@ -1959,7 +1961,7 @@ priv fn ul_handle_refresh(
 priv fn ul_handle_refresh_live(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     match ul_parse_refresh_provider(req) {
         .Ok(pf) => json_raw_response(200u16, ul_refresh_all_live(fx, pf))
         .Err(resp) => resp
@@ -1969,7 +1971,7 @@ priv fn ul_handle_refresh_live(
 priv fn ul_handle_ingest(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let parsed = std.json.Value.parse_bytes(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "invalid_json", "request body must be valid JSON")
     }
@@ -1988,7 +1990,7 @@ priv fn dispatch_usage_limits_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_USAGE_LIMITS_GET => .Some(ul_handle_get(fx, req))
         ROUTE_USAGE_LIMITS_REFRESH => .Some(ul_handle_refresh(fx, req))
@@ -2002,7 +2004,7 @@ pub fn dispatch_usage_limits_route_live(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     match route_id {
         ROUTE_USAGE_LIMITS_GET => .Some(ul_handle_get_live(fx, req))
         ROUTE_USAGE_LIMITS_REFRESH => .Some(ul_handle_refresh_live(fx, req))

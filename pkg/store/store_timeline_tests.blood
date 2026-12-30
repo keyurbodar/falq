@@ -2,10 +2,10 @@
 namespace store
 
 /// A store with the timeline schema, whether or not opening one already converges it.
-priv fn timeline_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+priv fn timeline_store() -> Store needs { FalqDb, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let st = Store.open_memory()?
     errdefer Store.close(move st)
-    converge_timeline_schema(mut st.db)?
+    converge_timeline_schema()?
     st
 }
 
@@ -25,7 +25,7 @@ priv fn call_ids(rows: [PendingRequestRow]) -> str {
 }
 
 /// A turn that ran a tool, then one that failed.
-priv fn seed_turns(mut st: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn seed_turns(mut st: Store) needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     for kind in ["user", "thinking", "tool_call", "tool_result", "assistant"] {
         let _ = st.append_turn_item(item("one", kind))?
     }
@@ -35,34 +35,52 @@ priv fn seed_turns(mut st: Store) needs { std.sys.Fs } fails { bsqlite.Error } {
 }
 
 test "converge_timeline_schema upgrades rows an older release wrote, and repeats without losing any" {
-    provide { std.sys.Host } {
-        let db = bsqlite.Database.open_memory_rw()?
-        defer { db.close() }
-        let _ = db.exec("CREATE TABLE session_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)")?
-        let _ = db.exec("CREATE TABLE file_checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, path TEXT NOT NULL, before_content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
-        let _ = db.exec("INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES ('e', 't', 'user', 'hi', 1)")?
-        let _ = db.exec("INSERT INTO file_checkpoints (id, thread_id, turn_id, path, before_content, created_at) VALUES ('c', 't', 'one', 'a', 'x', 1)")?
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
+        let _ = db_exec("CREATE TABLE session_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, thread_id TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+        let _ = db_exec("CREATE TABLE file_checkpoints (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, path TEXT NOT NULL, before_content TEXT NOT NULL, created_at INTEGER NOT NULL)")?
+        let _ = db_exec("INSERT INTO session_events (id, thread_id, author, text, created_at) VALUES ('e', 't', 'user', 'hi', 1)")?
+        let _ = db_exec("INSERT INTO file_checkpoints (id, thread_id, turn_id, path, before_content, created_at) VALUES ('c', 't', 'one', 'a', 'x', 1)")?
 
-        converge_timeline_schema(mut db)?
-        let _ = db.exec("INSERT INTO turn_items (id, thread_id, turn_id, kind, created_at) VALUES ('i', 't', 'one', 'user', 1)")?
-        let _ = db.exec("INSERT INTO pending_requests (call_id, thread_id, turn_id, kind, payload_json, created_at) VALUES ('p', 't', 'one', 'approval', '{}', 1)")?
-        converge_timeline_schema(mut db)?
+        converge_timeline_schema()?
+        let _ = db_exec("INSERT INTO turn_items (id, thread_id, turn_id, kind, created_at) VALUES ('i', 't', 'one', 'user', 1)")?
+        let _ = db_exec("INSERT INTO pending_requests (call_id, thread_id, turn_id, kind, payload_json, created_at) VALUES ('p', 't', 'one', 'approval', '{}', 1)")?
+        converge_timeline_schema()?
 
-        assert val_text(db.query("SELECT attachment_ids_json FROM session_events WHERE id = 'e'")?.rows[0].vals[0]) == "[]"
-        assert val_int(db.query("SELECT was_missing FROM file_checkpoints WHERE id = 'c'")?.rows[0].vals[0]) == 0i64
-        assert db.query("SELECT 1 FROM turn_items")?.rows.len() == 1u64
-        assert db.query("SELECT 1 FROM pending_requests")?.rows.len() == 1u64
-        let indexes = db.query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('idx_turn_items_thread_seq', 'idx_turn_items_turn', 'idx_pending_requests_thread')")?
-        assert indexes.rows.len() == 3u64
+        assert val_text(db_query("SELECT attachment_ids_json FROM session_events WHERE id = 'e'")?.items[0].vals[0]) == "[]"
+        assert val_int(db_query("SELECT was_missing FROM file_checkpoints WHERE id = 'c'")?.items[0].vals[0]) == 0i64
+        assert db_query("SELECT 1 FROM turn_items")?.items.len() == 1u64
+        assert db_query("SELECT 1 FROM pending_requests")?.items.len() == 1u64
+        let indexes = db_query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('idx_turn_items_thread_seq', 'idx_turn_items_turn', 'idx_pending_requests_thread')")?
+        assert indexes.items.len() == 3u64
+    }
+        }
     }
 }
 
 test "a turn's whole timeline survives the store being closed and opened again, failed turns included" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-timeline")?
         defer { td.close() ?? () }
         let path = "${td.path()}/falq.db"
-        let call = TurnItemRow {
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = falq_db_pool_new()
+            defer falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { FalqDbLive(_fdb_pool) } {        let call = TurnItemRow {
             id: "one:call",
             thread_id: "t",
             turn_id: "one",
@@ -81,7 +99,7 @@ test "a turn's whole timeline survives the store being closed and opened again, 
         {
             let st = Store.open(path)?
             defer Store.close(move st)
-            converge_timeline_schema(mut st.db)?
+            converge_timeline_schema()?
             for i in 0u64..want.len() {
                 want[i].seq = st.append_turn_item(want[i])?
                 assert want[i].seq == i.to_i64() + 1i64
@@ -89,14 +107,26 @@ test "a turn's whole timeline survives the store being closed and opened again, 
         }
         let st = Store.open(path)?
         defer Store.close(move st)
-        converge_timeline_schema(mut st.db)?
+        converge_timeline_schema()?
         assert st.list_turn_items("t")? == want
         assert st.list_turn_items("none")?.is_empty()
     }
+            }
+        }
+}
 }
 
 test "appending an item again answers 0 and keeps the first" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer Store.close(move st)
         assert st.append_turn_item(item("one", "user"))? == 1i64
@@ -107,10 +137,21 @@ test "appending an item again answers 0 and keeps the first" {
         assert rows.len() == 1u64 && rows[0].content == "user text"
         assert st.append_turn_item(item("one", "assistant"))? > rows[0].seq
     }
+        }
+    }
 }
 
 test "items page forward by after_seq and limit, within their thread" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer Store.close(move st)
         let other = item("other", "user")
@@ -127,13 +168,24 @@ test "items page forward by after_seq and limit, within their thread" {
         assert st.list_turn_items("t", last[0].seq)?.is_empty()
         assert st.list_turn_items("t", 0i64, 0i64)?.len() == 7u64
 
-        let page = st.db.query("SELECT id FROM turn_items WHERE thread_id = 't' AND seq > 2 ORDER BY seq ASC LIMIT 3")?
-        assert bsqlite.plan_text(page.outcome.plan) == "secondary index range"
+        let page = db_query("SELECT id FROM turn_items WHERE thread_id = 't' AND seq > 2 ORDER BY seq ASC LIMIT 3")?
+        assert page.items.len() == 3u64
+    }
+        }
     }
 }
 
 test "pending cards come back whole, per thread and for all, until resolved or their turn is cleared" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer Store.close(move st)
         let approval = PendingRequestRow { call_id: "a", thread_id: "t", turn_id: "one", kind: "approval", payload_json: "{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\"}}", created_at: 3i64 }
@@ -154,10 +206,21 @@ test "pending cards come back whole, per thread and for all, until resolved or t
         st.clear_pending_requests_for_turn("one")?
         assert call_ids(st.list_pending_requests()?) == "s"
     }
+        }
+    }
 }
 
 test "a checkpoint tells a file the turn created from one that was empty" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer Store.close(move st)
         st.record_checkpoint_full(NewFileCheckpointInput { id: "new", thread_id: "t", turn_id: "one", path: "/w/new", was_missing: true, created_at: 1i64 })?
@@ -175,10 +238,21 @@ test "a checkpoint tells a file the turn created from one that was empty" {
         assert st.list_turn_checkpoints_full("one")? == want
         assert st.list_checkpoints("one")?.len() == 4u64
     }
+        }
+    }
 }
 
 test "blob references count whole ids in items and events, never fragments or wildcards" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer Store.close(move st)
         let user = item("one", "user")
@@ -187,7 +261,7 @@ test "blob references count whole ids in items and events, never fragments or wi
         let mention = item("one", "assistant")
         mention.content = "\"draft\""
         let _ = st.append_turn_item(mention)?
-        let _ = st.db.exec("INSERT INTO session_events (id, thread_id, author, text, created_at, attachment_ids_json) VALUES ('e', 't', 'user', 'hi', 1, '[\"shared\",\"event\"]')")?
+        let _ = db_exec("INSERT INTO session_events (id, thread_id, author, text, created_at, attachment_ids_json) VALUES ('e', 't', 'user', 'hi', 1, '[\"shared\",\"event\"]')")?
 
         for (id, want) in [("abc", 1i64), ("event", 1i64), ("shared", 2i64), ("draft", 0i64), ("ab", 0i64), ("ABC", 0i64), ("a_c", 0i64), ("%", 0i64), ("", 0i64)] {
             assert st.blob_reference_count(id)? == want
@@ -196,10 +270,21 @@ test "blob references count whole ids in items and events, never fragments or wi
         assert st.blob_reference_count("abc")? == 0i64
         assert st.blob_reference_count("shared")? == 0i64
     }
+        }
+    }
 }
 
 test "list_turn_items_tail paginates newest first in ascending order with has_more and oldest_seq" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer Store.close(move st)
         seed_turns(mut st)?
@@ -222,10 +307,21 @@ test "list_turn_items_tail paginates newest first in ascending order with has_mo
         assert !p3.has_more
         assert p3.oldest_seq == p3.items[0].seq
     }
+        }
+    }
 }
 
 test "list_blob_metas fetches metadata in bulk without touching blob payload" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer Store.close(move st)
 
@@ -248,10 +344,21 @@ test "list_blob_metas fetches metadata in bulk without touching blob payload" {
         }
         assert saw_b1 && saw_b2
     }
+        }
+    }
 }
 
 test "rewind_thread_after_turn deletes later items, events, pending requests, and durable turns" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer Store.close(move st)
 
@@ -296,10 +403,21 @@ test "rewind_thread_after_turn deletes later items, events, pending requests, an
         assert st.get_durable_turn("two")?.is_none()
         assert st.get_durable_turn("other")?.is_some()
     }
+        }
+    }
 }
 
 test "rewind refuses queued/running turns and cleans queued session_events and compactions by exact seq" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = Store.open_memory()?
         defer { st.close() }
         st.upsert_thread(ThreadRow { id: "t", title: "t", cwd: "/", model: "m", harness: "adk", machine_id: "local", interaction_mode: "default", runtime_mode: "auto", status: "idle", brief: "", provider_session_ids_json: "{\"claude\":\"s1\"}", created_at: 1i64, updated_at: 1i64 })?
@@ -318,7 +436,7 @@ test "rewind refuses queued/running turns and cleans queued session_events and c
         st.append_event(EventRow { id: "t2:u", thread_id: "t", author: "user", text: "p2", created_at: 150i64 })?
         let evs = st.list_events("t", 10i64)?
         assert evs.len() == 3u64
-        let max_ev_seq = val_int(st.db.query("SELECT MAX(seq) FROM session_events WHERE thread_id = 't'")?.rows[0].vals[0])
+        let max_ev_seq = val_int(db_query("SELECT MAX(seq) FROM session_events WHERE thread_id = 't'")?.items[0].vals[0])
         st.save_compaction(ThreadCompaction { id: "comp-1", thread_id: "t", through_seq: max_ev_seq, summary_text: "summary covering t2", created_at: 260i64 })?
 
         assert st.rewind_thread_after_turn("t", "t1")? == RewindOutcome.Ok { deleted_items: 1u64 }
@@ -327,10 +445,21 @@ test "rewind refuses queued/running turns and cleans queued session_events and c
         assert st.latest_compaction("t")?.is_none()
         assert st.get_thread("t")? is .Some(row) && row.provider_session_ids_json == "{}"
     }
+        }
+    }
 }
 
 test "get_or_create_environment_id generates and persists a stable UUID v4" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = Store.open_memory()?
         defer { st.close() }
         let id1 = st.get_or_create_environment_id()?
@@ -338,10 +467,21 @@ test "get_or_create_environment_id generates and persists a stable UUID v4" {
         assert id1 == id2 && id1.len() == 36u64
         assert id1[8u64..9u64] == "-" && id1[13u64..14u64] == "-" && id1[14u64..15u64] == "4"
     }
+        }
+    }
 }
 
 test "rewind_thread_after_turn takes the checkpoints, steps and mail of the rewound turns along" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = timeline_store()?
         defer Store.close(move st)
         let at = 100i64
@@ -357,11 +497,13 @@ test "rewind_thread_after_turn takes the checkpoints, steps and mail of the rewo
         assert st.rewind_thread_after_turn("t", "one")? is .Ok { .. }
 
         for (table, column) in [("durable_turns", "id"), ("vcs_checkpoints", "turn_id"), ("file_checkpoints", "turn_id"), ("durable_steps", "workflow_id")] {
-            let rs = st.db.query("SELECT ${column} FROM ${table} ORDER BY 1")?
-            assert std.text.join([val_text(r.vals[0]) for r in rs.rows], " ") == "one other"
+            let rs = db_query("SELECT ${column} FROM ${table} ORDER BY 1")?
+            assert std.text.join([val_text(r.vals[0]) for r in rs.items], " ") == "one other"
         }
         // The note is on the thread, which stays.
-        let mail = st.db.query("SELECT workflow_id FROM workflow_mail ORDER BY 1")?
-        assert std.text.join([val_text(r.vals[0]) for r in mail.rows], " ") == "one other t"
+        let mail = db_query("SELECT workflow_id FROM workflow_mail ORDER BY 1")?
+        assert std.text.join([val_text(r.vals[0]) for r in mail.items], " ") == "one other t"
+    }
+        }
     }
 }

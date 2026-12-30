@@ -1,30 +1,32 @@
-/// Unit tests for `TelemetryStore`: isolated WAL database, ring-buffer pruning, and p50/p95 latency summaries.
+/// Unit tests for `TelemetryStore`: isolated `pkg/kv` LSM store, ring-buffer pruning, and p50/p95 latency summaries.
 namespace store
 
-test "telemetry_db: isolated file WAL store configures WAL mode and separates from core.db" {
+test "telemetry_db: isolated disk pkg/kv LSM store persists across reopen and separates from core.db" {
     provide { std.sys.Host } {
-        let td = std.r#test.TempDir.with_prefix("falq-telemetry-wal")?
+        let td = std.r#test.TempDir.with_prefix("falq-telemetry-kv")?
         defer { td.close() ?? () }
         let path = "${td.path()}/telemetry.db"
 
-        let ts = TelemetryStore.open(path)?
-        defer TelemetryStore.close(move ts)
+        {
+            let ts = TelemetryStore.open(path)?
+            defer TelemetryStore.close(move ts)
+            assert ts.db_path == path
+            ts.record_hang(HangEventRow {
+                id: "hang-1",
+                component: "turn_runtime",
+                duration_ms: 4200i64,
+                tier: "warn",
+                stack_summary: "await_stream",
+                thread_id: "t-1",
+                timestamp_ms: 1000i64,
+            })?
+            ts.compact()?
+        }
 
-        assert ts.db_path == path
-        let mode_rs = ts.db.query("PRAGMA journal_mode")?
-        assert !mode_rs.rows.is_empty()
-        assert val_text(mode_rs.rows[0].vals[0]).lower() == "wal"
-
-        ts.record_hang(HangEventRow {
-            id: "hang-1",
-            component: "turn_runtime",
-            duration_ms: 4200i64,
-            tier: "warn",
-            stack_summary: "await_stream",
-            thread_id: "t-1",
-            timestamp_ms: 1000i64,
-        })?
-        let hangs = ts.list_hangs(10i64)?
+        // Reopen and verify persistence from pkg/kv LSM!
+        let ts2 = TelemetryStore.open(path)?
+        defer TelemetryStore.close(move ts2)
+        let hangs = ts2.list_hangs(10i64)?
         assert hangs.len() == 1u64 && hangs[0].id == "hang-1" && hangs[0].duration_ms == 4200i64
     }
 }
@@ -99,14 +101,10 @@ test "telemetry_db: latency_summary computes exact p50, p95, max, avg and prunes
         assert summary.max_ms == 100i64
         assert summary.avg_ms == 50i64
 
-        // Verify ring buffer cap at 2000 rows by inserting beyond the cap directly then recording one more.
-        ts.db.transaction_immediate { mut db =>
-            for i in 0i64..2010i64 {
-                let _ = db.exec("INSERT INTO latency_samples (route, status, duration_ms, timestamp_ms) VALUES ('/api/bulk', 200, 12, ${i})")?
-            }
-        }?
-        ts.record_latency("/api/bulk", 200i64, 15i64, 9999i64)?
-        let rs = ts.db.query("SELECT COUNT(*) FROM latency_samples")?
-        assert val_int(rs.rows[0].vals[0]) == TELEMETRY_MAX_LATENCY_SAMPLES
+        // Verify ring buffer cap at 2000 rows.
+        for i in 0i64..2010i64 {
+            ts.record_latency("/api/bulk", 200i64, 12i64, i)?
+        }
+        assert ts.latency_count() == TELEMETRY_MAX_LATENCY_SAMPLES
     }
 }

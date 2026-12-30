@@ -1,0 +1,130 @@
+/// Pure Blood `pkg/sql` database primitives for `pkg/store` over `pub shareable service FalqDb`
+/// (ZERO raw `bsqlite`, ZERO `Shared<Mutex<Store>>`, 4-way WAL reads + Single-Writer Group-Commit!).
+namespace store
+
+pub fn sql_text(s: str) -> sql.Val {
+    .Text(s.clone())
+}
+
+pub fn sql_bool(b: bool) -> sql.Val {
+    .Int(if b { 1i64 } else { 0i64 })
+}
+
+pub fn sql_opt_text(v: Option<str>) -> sql.Val {
+    if v is .Some(t) { .Text(t.clone()) } else { .Null }
+}
+
+pub fn sql_opt_bool(v: Option<bool>) -> sql.Val {
+    if v is .Some(b) { sql_bool(b) } else { .Null }
+}
+
+pub fn val_text(v: sql.Val) -> str {
+    match v {
+        .Text(s) => s.clone()
+        .Bytes(b) => std.text.from_utf8_lossy(b.view_of())
+        .Int(n) => "${n}"
+        .Real(r) => "${r}"
+        .Bool(b) => if b { "1" } else { "0" }
+        _ => ""
+    }
+}
+
+pub fn val_int(v: sql.Val) -> i64 {
+    match v {
+        .Int(n) => n
+        .Bool(b) => if b { 1i64 } else { 0i64 }
+        .Real(r) => r.to_i64()
+        .Text(s) => std.num.parse_i64(s) ?? 0i64
+        _ => 0i64
+    }
+}
+
+pub fn val_bool(v: sql.Val) -> bool {
+    val_int(v) != 0i64
+}
+
+pub fn val_bytes(v: sql.Val) -> Vec<u8> {
+    match v {
+        .Bytes(b) => b.clone()
+        .Text(s) => std.bytes.of_str(s)
+        _ => []
+    }
+}
+
+/// Runs a parameterized query on `FalqDb` (auto-routed to concurrent WAL readers on `.Auto`).
+pub fn db_query(q: str, params: [sql.Val] = []) -> sql.Rows needs { FalqDb } fails { sql.Error } {
+    match FalqDb.run(.Auto, .Query, q, params, 0u64)? {
+        .Rows { rows } => rows
+        .Exec { .. } => sql.Rows { columns: [], items: [] }
+    }
+}
+
+/// Runs a parameterized write/DDL statement on `FalqDb` (auto-batched via Group-Commit on `.Auto`).
+pub fn db_exec(q: str, params: [sql.Val] = []) -> i64 needs { FalqDb } fails { sql.Error } {
+    match FalqDb.run(.Auto, .Exec, q, params, 0u64)? {
+        .Exec { changes } => changes
+        .Rows { .. } => 0i64
+    }
+}
+
+/// Runs `body` inside a deadlock-free `IMMEDIATE` transaction; nested `db_tx` calls on the same
+/// task automatically become `SAVEPOINT`s and every `db_query`/`db_exec` auto-routes into `tx_id`.
+pub fn db_tx<T>(body: (u64) -> T from { body } fails E) -> T needs { FalqDb } fails { sql.Error, E } {
+    let tx_id = FalqDb.begin(.Immediate)?
+    let committed = false
+    defer {
+        if !committed { let _ = (try FalqDb.rollback(tx_id)).is_ok() }
+    }
+    let out = body(tx_id)?
+    FalqDb.commit(tx_id)?
+    committed = true
+    out
+}
+
+/// Runs `body` inside a `ReadOnly` transaction snapshot so multi-query reads observe one consistent moment.
+pub fn db_tx_ro<T>(body: (u64) -> T from { body } fails E) -> T needs { FalqDb } fails { sql.Error, E } {
+    let tx_id = FalqDb.begin(.ReadOnly)?
+    let committed = false
+    defer {
+        if !committed { let _ = (try FalqDb.rollback(tx_id)).is_ok() }
+    }
+    let out = body(tx_id)?
+    FalqDb.commit(tx_id)?
+    committed = true
+    out
+}
+
+/// Returns the last inserted rowid on the active transaction (`db_tx`).
+pub fn db_last_insert_rowid() -> i64 needs { FalqDb } fails { sql.Error } {
+    db_query_single_int("SELECT last_insert_rowid()")?
+}
+
+/// Single-integer query helper over `FalqDb`.
+pub fn db_query_single_int(q: str, params: [sql.Val] = []) -> i64 needs { FalqDb } fails { sql.Error } {
+    let rs = db_query(q, params)?
+    if rs.items.is_empty() || rs.items[0u64].vals.is_empty() { 0i64 } else { val_int(rs.items[0u64].vals[0u64]) }
+}
+
+/// Executes an optional PRAGMA or maintenance statement over `FalqDb`, returning `false` on unsupported/usage errors.
+pub fn exec_optional_pragma(q: str) -> bool needs { FalqDb } fails { sql.Error } {
+    try {
+        let _ = db_exec(q)?
+        true
+    } catch {
+        sql.Error.Usage | sql.Error.Internal => false
+        _ => ?
+    }
+}
+
+/// Single-integer query helper (alias matching callers inside `pkg/store`).
+pub fn query_single_int(q: str) -> i64 needs { FalqDb } fails { sql.Error } {
+    db_query_single_int(q)?
+}
+
+/// Lock-free `@inline` helper that runs `f` with a local copy of `s` (ZERO mutex, ZERO allocation;
+/// preserves early `return` and `fails` inside callers migrated off `Shared.with_mutex<Store>`).
+@inline
+pub fn run_store<T>(s: Store, f: (mut Store) -> T from { f } fails E) -> T fails { E } {
+    let local = s.clone()
+    f(mut local)?
+}

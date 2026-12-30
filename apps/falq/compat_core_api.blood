@@ -33,9 +33,9 @@ pub struct Wave1GuestShareRevokeReply {
     pub share_id: str = ""
 }
 
-priv fn handle_wave1_guest_shares_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_wave1_guest_shares_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
-    let read: Result<Vec<store.GuestShareRow>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.GuestShareRow>, bsqlite.Error>>(fx.db) { mut s =>
+    let read: Result<Vec<store.GuestShareRow>, sql.Error> = store.run_store< Result<Vec<store.GuestShareRow>, sql.Error>>(fx.db) { mut s =>
         try s.list_all_guest_shares()
     }
     match read {
@@ -52,12 +52,12 @@ priv fn handle_wave1_guest_shares_list(fx: FalqRuntime) -> http.Response needs {
     }
 }
 
-priv fn handle_wave1_guest_shares_delete(fx: FalqRuntime, raw_share_id: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_wave1_guest_shares_delete(fx: FalqRuntime, raw_share_id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let share_id = raw_share_id.trim()
     if share_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "share_id is required")
     }
-    let res: Result<bool, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bool, bsqlite.Error>>(fx.db) { mut s =>
+    let res: Result<bool, sql.Error> = store.run_store< Result<bool, sql.Error>>(fx.db) { mut s =>
         try s.revoke_guest_share_by_id(share_id)
     }
     match res {
@@ -108,7 +108,7 @@ priv fn mcp_error_status(msg: str) -> u16 {
 priv fn handle_wave1_mcp_tools_call(
     fx: FalqRuntime,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools } {
     let raw_body = std.text.from_utf8_slice(req.body_bytes()) catch {
         std.Malformed { .. } => return http.Response.error_json(400u16, "bad_request", "request body must be valid UTF-8")
     }
@@ -448,8 +448,8 @@ priv fn parse_git_worktrees_for_project(project_id: str, project_name: str, stdo
     out
 }
 
-priv fn handle_wave1_worktrees_list(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Process } {
-    let projects: Result<Vec<store.ProjectRow>, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.ProjectRow>, bsqlite.Error>>(fx.db) { mut s =>
+priv fn handle_wave1_worktrees_list(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
+    let projects: Result<Vec<store.ProjectRow>, sql.Error> = store.run_store< Result<Vec<store.ProjectRow>, sql.Error>>(fx.db) { mut s =>
         try s.list_projects()
     }
     let rows = match projects {
@@ -499,11 +499,11 @@ pub struct Wave1ThemeListReply {
     pub themes: Vec<Wave1ThemeEntry> = []
 }
 
-priv fn handle_wave1_theme_get(fx: FalqRuntime) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_wave1_theme_get(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let cfg = fx.current_config()
     let active = if cfg.ui.theme.trim().is_empty() { "default" } else { cfg.ui.theme.trim() }
     let appearance = "system"
-    let settings_raw: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+    let settings_raw: Option<str> = store.run_store< Option<str>>(fx.db) { mut s =>
         (try s.get_meta(WEB_SETTINGS_KEY)).ok() ?? .None
     }
     if settings_raw is .Some(raw) && !raw.trim().is_empty() {
@@ -586,7 +586,7 @@ pub fn dispatch_wave1_route(
     route_id: u32,
     fx: FalqRuntime,
     req: http.Request,
-) -> Option<http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools } {
+) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools } {
     match route_id {
         ROUTE_WAVE1_GUEST_SHARES_LIST => .Some(handle_wave1_guest_shares_list(fx))
         ROUTE_WAVE1_GUEST_SHARES_DELETE => .Some(handle_wave1_guest_shares_delete(fx, decode_path_segment(req.param(0u64) ?? "")))

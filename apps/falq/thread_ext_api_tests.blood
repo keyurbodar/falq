@@ -4,7 +4,7 @@ namespace falq
 
 priv layer Wave2TestApp(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
+): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let policy = http.RoutePolicy { body_plan: .Buffer }
         add_wave2_routes(mut b, policy)?
@@ -31,17 +31,25 @@ priv fn wave2_test_events(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubStat
 }
 
 test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink, tool-overrides, auto-settle, session detach)" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave2-threads")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w2-thr")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
         defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
 
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+        store.run_store< Result<(), sql.Error>>(shared) { mut s =>
             try s.upsert_thread(store.ThreadRow {
                 id: "thr-w2",
                 title: "Wave2 Source Thread",
@@ -68,7 +76,7 @@ test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink
             let srv = http.TestServer.new()?
 
             // 1. feedback-answer resolves pending request on thread_id AND persists feedback
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+            store.run_store< Result<(), sql.Error>>(shared) { mut s =>
                 try s.upsert_pending_request(store.PendingRequestRow {
                     call_id: "turn-fb:req-1",
                     thread_id: "thr-w2",
@@ -78,13 +86,13 @@ test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink
                     created_at: 1001i64,
                 })
             }?
-            let pending_before = std.sync.Shared.with_mutex<store.Store, Vec<store.PendingRequestRow>>(shared) { mut s => s.list_pending_requests("thr-w2") ?? [] }
+            let pending_before = store.run_store< Vec<store.PendingRequestRow>>(shared) { mut s => s.list_pending_requests("thr-w2") ?? [] }
             assert pending_before.len() == 1u64
             let fb = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/feedback-answer").body_text("{\"request_id\":\"req-1\",\"answer\":\"looks great\"}"))
             assert fb.status == 200u16
-            let fb_meta = std.sync.Shared.with_mutex<store.Store, Option<str>>(shared) { mut s => s.get_meta("thread_feedback:thr-w2") ?? .None }
+            let fb_meta = store.run_store< Option<str>>(shared) { mut s => s.get_meta("thread_feedback:thr-w2") ?? .None }
             assert (fb_meta ?? "").contains("looks great")
-            let pending_after = std.sync.Shared.with_mutex<store.Store, Vec<store.PendingRequestRow>>(shared) { mut s => s.list_pending_requests("thr-w2") ?? [] }
+            let pending_after = store.run_store< Vec<store.PendingRequestRow>>(shared) { mut s => s.list_pending_requests("thr-w2") ?? [] }
             assert pending_after.is_empty()
 
             // 2. handoff/adopt
@@ -92,13 +100,13 @@ test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink
             assert ho.status == 200u16
             let ho_rep = std.json.decode<Wave2HandoffAdoptReply>(ho.body_text()?)?
             assert ho_rep.ok && !ho_rep.thread_id.is_empty() && ho_rep.thread_id != "thr-w2"
-            let adopted_row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(shared) { mut s => s.get_thread(ho_rep.thread_id) ?? .None }
+            let adopted_row = store.run_store< Option<store.ThreadRow>>(shared) { mut s => s.get_thread(ho_rep.thread_id) ?? .None }
             assert adopted_row is .Some(r) && r.brief == "Continue PR review" && r.cwd == td.path()
 
             // 3. mcp-app-context
             let ctx = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/mcp-app-context").body_text("{\"app\":\"kanban\",\"selectedCard\":\"C-42\"}"))
             assert ctx.status == 200u16
-            let ctx_meta = std.sync.Shared.with_mutex<store.Store, Option<str>>(shared) { mut s => s.get_meta("thread_mcp_app_ctx:thr-w2") ?? .None }
+            let ctx_meta = store.run_store< Option<str>>(shared) { mut s => s.get_meta("thread_mcp_app_ctx:thr-w2") ?? .None }
             assert (ctx_meta ?? "").contains("C-42")
 
             // 4. issues/link (and dedup) persisted in indexed `thread_issue_links` SQLite table,
@@ -133,24 +141,24 @@ test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink
             // 6. tool-overrides
             let to = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/tool-overrides").body_text("{\"disabled\":[\"shell\"]}"))
             assert to.status == 200u16
-            let to_meta = std.sync.Shared.with_mutex<store.Store, Option<str>>(shared) { mut s => s.get_meta("thread_tool_overrides:thr-w2") ?? .None }
+            let to_meta = store.run_store< Option<str>>(shared) { mut s => s.get_meta("thread_tool_overrides:thr-w2") ?? .None }
             assert (to_meta ?? "").contains("shell")
 
             // 7. auto-settle
             let as_res = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/auto-settle").body_text("{\"archive\":true}"))
             assert as_res.status == 200u16
-            let settled_row = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(shared) { mut s => s.get_thread("thr-w2") ?? .None }
+            let settled_row = store.run_store< Option<store.ThreadRow>>(shared) { mut s => s.get_thread("thr-w2") ?? .None }
             assert settled_row is .Some(sr) && sr.settled && sr.archived
 
             // 8. session/detach (single harness first, then all)
             let dt1 = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/session/detach").body_text("{\"harness\":\"claude\"}"))
             assert dt1.status == 200u16
-            let after_dt1 = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(shared) { mut s => s.get_thread("thr-w2") ?? .None }
+            let after_dt1 = store.run_store< Option<store.ThreadRow>>(shared) { mut s => s.get_thread("thr-w2") ?? .None }
             assert after_dt1 is .Some(r1) && !r1.provider_session_ids_json.contains("claude") && r1.provider_session_ids_json.contains("codex")
 
             let dt2 = srv.call(http.TestReq.post("/api/v1/threads/thr-w2/session/detach").body_text("{}"))
             assert dt2.status == 200u16
-            let after_dt2 = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(shared) { mut s => s.get_thread("thr-w2") ?? .None }
+            let after_dt2 = store.run_store< Option<store.ThreadRow>>(shared) { mut s => s.get_thread("thr-w2") ?? .None }
             assert after_dt2 is .Some(r2) && r2.provider_session_ids_json == "{}"
 
             // Verify live broadcasts were published
@@ -159,10 +167,21 @@ test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink
             assert events.any({ e => e.event == "thread_issue_linked" })
         }
     }
+        }
+    }
 }
 
 test "wave2: GET /api/v1/mcp/discovered and GET /api/v1/mcp/icons scan configs without leaking secrets" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave2-mcp")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -192,8 +211,7 @@ test "wave2: GET /api/v1/mcp/discovered and GET /api/v1/mcp/icons scan configs w
             "{\"mcpServers\":{\"github\":{\"command\":\"gh-mcp\"},\"custom-api\":{\"url\":\"https://mcp.example.com/v1\"}}}",
         )?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w2-mcp")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -232,14 +250,24 @@ test "wave2: GET /api/v1/mcp/discovered and GET /api/v1/mcp/icons scan configs w
             assert dig_str(iv, "icons.custom-api") == "https://mcp.example.com/favicon.ico"
         }
     }
+        }
+    }
 }
 
 test "wave2: webhook deliveries recording, bounded history, single fetch, and token rotation" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave2-wh")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w2-wh")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -255,7 +283,7 @@ test "wave2: webhook deliveries recording, bounded history, single fetch, and to
             created_at: 100i64,
             updated_at: 100i64,
         }
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(shared) { mut s =>
+        store.run_store< Result<(), sql.Error>>(shared) { mut s =>
             try s.upsert_webhook(wh.clone())
         }?
 
@@ -297,7 +325,7 @@ test "wave2: webhook deliveries recording, bounded history, single fetch, and to
             assert rot_rep.ok && rot_rep.secret.len() == 64u64 && std.enc.is_lower_hex(rot_rep.secret) && rot_rep.secret != "old-secret-value"
 
             // Verify persisted in SQLite
-            let persisted = std.sync.Shared.with_mutex<store.Store, Option<store.WebhookRow>>(shared) { mut s => s.get_webhook("wh-1") ?? .None }
+            let persisted = store.run_store< Option<store.WebhookRow>>(shared) { mut s => s.get_webhook("wh-1") ?? .None }
             assert persisted is .Some(p) && p.secret == rot_rep.secret
 
             // Rotate unknown webhook -> 404
@@ -305,14 +333,24 @@ test "wave2: webhook deliveries recording, bounded history, single fetch, and to
             assert rot_miss.status == 404u16
         }
     }
+        }
+    }
 }
 
 test "wave2: worktrees layout approve and custom harnesses upsert/delete" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave2-lay")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w2-lay")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -330,7 +368,7 @@ test "wave2: worktrees layout approve and custom harnesses upsert/delete" {
             let app = srv.call(http.TestReq.post("/api/v1/worktrees/layout/approve").body_text("{\"workspace_path\":${std.json.encode(td.path())},\"commands\":[\"pnpm install\",\"pnpm build\"]}"))
             assert app.status == 200u16
             let canon = std.sys.Fs.resolve(td.path()) ?? td.path()
-            let saved_lay = std.sync.Shared.with_mutex<store.Store, Option<str>>(shared) { mut s => s.get_meta("worktree_layout_approved:${canon}") ?? .None }
+            let saved_lay = store.run_store< Option<str>>(shared) { mut s => s.get_meta("worktree_layout_approved:${canon}") ?? .None }
             assert (saved_lay ?? "").contains("pnpm build")
 
             // Upsert custom harness
@@ -351,17 +389,28 @@ test "wave2: worktrees layout approve and custom harnesses upsert/delete" {
             assert events.any({ e => e.event == "harness_updated" })
         }
     }
+        }
+    }
 }
 
 test "wave2 github: PR cache list-stats, filter-options, and report-state run with zero GitHub API calls" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
 
         assert is_pr_op("list-stats") && is_pr_op("filter-options") && is_pr_op("report-state")
 
         // Seed pr_cache directly in SQLite (no gh binary configured!)
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
             try {
                 s.put_pr_cache(store.PrCacheEntry {
                     host: "github.com",
@@ -420,7 +469,7 @@ test "wave2 github: PR cache list-stats, filter-options, and report-state run wi
 
         let rep_raw = run_pr_op(fx, "report-state", sent_body("{\"scope\":\"inbox\",\"state\":\"open\"}")?)?
         assert rep_raw == "{\"ok\":true}"
-        let stored_state = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s => s.get_meta("pr_view_state:inbox") ?? .None }
+        let stored_state = store.run_store< Option<str>>(fx.db) { mut s => s.get_meta("pr_view_state:inbox") ?? .None }
         assert (stored_state ?? "").contains("\"inbox\"")
 
         // POST /api/v1/pull-requests/list (cached entries + refresh via fake gh + graceful empty)
@@ -441,5 +490,7 @@ test "wave2 github: PR cache list-stats, filter-options, and report-state run wi
         assert dig_bool(list_fresh, "ok")
         let fresh_nums = dig_each(list_fresh, "entries", { e => "${dig_int(e, "number")}:${dig_str(e, "projectId")}" })
         assert fresh_nums == ["11:p1", "12:p1"]
+    }
+        }
     }
 }

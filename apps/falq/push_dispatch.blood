@@ -66,11 +66,11 @@ pub fn dispatch_push_alert(
     alert: protocol.PushAlert,
     now_ms: i64,
     force: bool = false,
-) -> (bool, u64, u64) needs { std.sys.Fs, http.Call } {
+) -> (bool, u64, u64) needs { store.FalqDb, std.sys.Fs, http.Call } {
     if !force && should_suppress_push(ext_host, alert.thread_id, now_ms) {
         return (true, 0u64, 0u64)
     }
-    let devices: Vec<protocol.PushDevice> = std.sync.Shared.with_mutex<store.Store, Vec<protocol.PushDevice>>(fx.db) { mut s =>
+    let devices: Vec<protocol.PushDevice> = store.run_store< Vec<protocol.PushDevice>>(fx.db) { mut s =>
         s.list_push_devices() ?? []
     }
     let targets = devices.len()

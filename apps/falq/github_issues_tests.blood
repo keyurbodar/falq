@@ -2,7 +2,7 @@
 /// Zero network calls: all `gh` commands run against a temporary fake `gh` script.
 namespace falq
 
-priv layer GithubExtTestApp(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+priv layer GithubExtTestApp(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_github_ext_routes(mut b, http.RoutePolicy { body_plan: .Buffer })?
     }
@@ -155,7 +155,16 @@ test "github_issues: JSON parsers for issues, PR guide, PR stack, and repo looku
 }
 
 test "github_issues: full route dispatch for issues CRUD, comments, reactions, templates, and linked threads" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh-issues")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -169,7 +178,7 @@ test "github_issues: full route dispatch for issues CRUD, comments, reactions, t
         std.sys.write_text("${repo_dir}/.github/ISSUE_TEMPLATE/feature.yml", "name: Feature\n")?
 
         // Seed SQLite threads for `/issues/42/threads`.
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        store.run_store< ()>(fx.db) { mut s =>
             s.upsert_thread(store.ThreadRow {
                 id: "t-match-hash", title: "Fix #42 crash", cwd: repo_dir.clone(), model: "m", harness: "h",
                 machine_id: "", interaction_mode: "default", runtime_mode: "auto", status: "idle",
@@ -280,9 +289,9 @@ test "github_issues: full route dispatch for issues CRUD, comments, reactions, t
             assert dig_each(get_comments_json, "comments", { c => "${dig_int(c, "id")}:${dig_str(c, "author")}" }) == ["701:bob"]
 
             // 12. Unified thread_issue_links SQLite lookup in GET /issues/{number}/threads
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
-                let p: Vec<bsqlite.OwnedVal> = [db_text("t-linked-sqlite"), db_text("github.com"), db_text("acme/app"), .Int(42i64), db_text("https://github.com/acme/app/issues/42"), db_text("Fix crash"), .Int(1000i64)]
-                try { let _ = s.db.exec_params("INSERT INTO thread_issue_links (thread_id, host, repository, number, url, title, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)", p.view_of())? }
+            store.run_store< Result<(), sql.Error>>(fx.db) { mut _s =>
+                let p: Vec<sql.Val> = [db_text("t-linked-sqlite"), db_text("github.com"), db_text("acme/app"), .Int(42i64), db_text("https://github.com/acme/app/issues/42"), db_text("Fix crash"), .Int(1000i64)]
+                try { let _ = store.db_exec("INSERT INTO thread_issue_links (thread_id, host, repository, number, url, title, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)", p.view_of())? }
             }?
             let thr_unified = srv.get("/api/v1/github/issues/42/threads?repository=acme/app")
             assert thr_unified.status == 200u16
@@ -292,10 +301,21 @@ test "github_issues: full route dispatch for issues CRUD, comments, reactions, t
             assert thr_unified_ids.contains("t-match-url")
         }
     }
+        }
+    }
 }
 
 test "github_issues: PR review guide head_sha caching, PR artifacts with failed logs, and PR stack" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh-pr-ext")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -352,10 +372,21 @@ test "github_issues: PR review guide head_sha caching, PR artifacts with failed 
             assert dig_each(st_json, "stack", { n => "${dig_int(n, "number")}:${dig_bool(n, "is_current")}" }) == ["11:false", "12:true", "13:false"]
         }
     }
+        }
+    }
 }
 
 test "github_issues: repo lookup, publish, star GET/POST, and unknown route passthrough" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh-repos")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -404,6 +435,8 @@ test "github_issues: repo lookup, publish, star GET/POST, and unknown route pass
             assert srv.get("/api/v1/github/nonexistent").status == 404u16
         }
     }
+        }
+    }
 }
 
 priv const FAKE_CURL_ETAG: str = r##"#!/bin/sh
@@ -443,7 +476,16 @@ test "github_issues: ETag 200 store -> 304 Not Modified cache hit without data l
     assert !should_use_github_direct_fast_path("ghe.corp.internal", "gho_token")
 
     // 3. End-to-end ETag 200 -> 304 hit via fake curl + Enterprise fallback to fake gh.
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-gh-etag")?
         defer { let _ = try td.close() }
         let fx = test_runtime("")?
@@ -471,7 +513,7 @@ test "github_issues: ETag 200 store -> 304 Not Modified cache hit without data l
         // First call: HTTP 200 -> stores ETag + body in SQLite falq_meta.
         let body1 = github_rest_get_cached(fx, "github.com", "repos/acme/app/issues?state=open")?
         assert body1.contains("Cached ETag Issue")
-        let meta_entry = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+        let meta_entry = store.run_store< Option<str>>(fx.db) { mut s =>
             (try s.get_meta(gh_etag_meta_key("github.com", "repos/acme/app/issues?state=open"))).ok() ?? .None
         }
         assert meta_entry.is_some()
@@ -490,6 +532,8 @@ test "github_issues: ETag 200 store -> 304 Not Modified cache hit without data l
         assert ghe_body.contains("Fix crash")
         let gh_calls = asked_gh(td.path())?
         assert !gh_calls.is_empty() && gh_calls[0].contains("--hostname ghe.corp.internal")
+    }
+        }
     }
 }
 

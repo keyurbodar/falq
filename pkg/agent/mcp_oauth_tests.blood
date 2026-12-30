@@ -179,8 +179,8 @@ test "a login starts with a PKCE authorize URL and its code buys a token that ca
 }
 
 /// Stores `secrets` in a fresh vault.
-priv fn seed_vault(shared: std.sync.Shared<std.sync.Mutex<store.Store>>, key: [u8], secrets: [(str, str)]) -> bool needs { std.sys.Fs, std.sys.Random } {
-    std.sync.Shared.with_mutex<store.Store, bool>(shared, { mut s =>
+priv fn seed_vault(shared: store.Store, key: [u8], secrets: [(str, str)]) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Random } {
+    store.run_store< bool>(shared, { mut s =>
         try {
             for (k, v) in secrets {
                 s.vault_set_secure(key, k, v, 1i64)?
@@ -206,10 +206,18 @@ priv fn all_authorized(want: str) -> bool needs { http.ClientStubCtrl } {
 }
 
 test "a stored OAuth token becomes the bearer of an HTTP server without its own Authorization" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let key = store.derive_master_key_32("mcp-oauth")
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let shared = store.Store.open_memory()?
         let tok = std.json.encode(McpOAuthToken { access_token: "oauth-tok", refresh_token: "r" })
         assert seed_vault(shared, key.view_of(), [(mcp_oauth_vault_key("web"), tok.clone()), (mcp_oauth_vault_key("own"), tok), ("STATIC", "static-tok")])
         let specs = parse_mcp_config("{\"mcpServers\":{\"web\":{\"url\":\"https://mcp.test/mcp\"},\"own\":{\"url\":\"https://mcp.test/mcp\",\"headers\":{\"authorization\":\"Bearer $${vault:STATIC}\"}}}}")?
@@ -225,6 +233,8 @@ test "a stored OAuth token becomes the bearer of an HTTP server without its own 
             // A configured header wins over the stored token.
             assert sync_mcp_server(state, shared, "own")? == 1u64
             assert all_authorized("Bearer static-tok")
+        }
+    }
         }
     }
 }
@@ -256,16 +266,24 @@ priv fn requests_to(url: str) -> u64 needs { http.ClientStubCtrl } {
     n
 }
 
-priv fn stored_token(shared: std.sync.Shared<std.sync.Mutex<store.Store>>, key: Vec<u8>, server: str) -> McpOAuthToken needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn stored_token(shared: store.Store, key: Vec<u8>, server: str) -> McpOAuthToken needs { store.FalqDb, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let raw = provide { VaultSecrets(shared, key) } { SecretSource.secret(mcp_oauth_vault_key(server)) }
     std.json.decode<McpOAuthToken>(raw ?? "") ?? McpOAuthToken { access_token: "" }
 }
 
 test "an expiring OAuth token is refreshed before the request, and a 401 refreshes and retries once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let key = store.derive_master_key_32("mcp-refresh")
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let shared = store.Store.open_memory()?
         let token_url = "https://auth.test/tenant1/token"
         let far = 9000000000000i64
         assert seed_vault(shared, key.view_of(), [
@@ -334,6 +352,8 @@ test "an expiring OAuth token is refreshed before the request, and a 401 refresh
             assert requests_to("https://mcp.test/denied") == 4u64 && requests_to(token_url) == 2u64
         }
     }
+        }
+    }
 }
 
 /// Reports progress twice, asks one elicitation, and answers with the line it got back. `cap` says
@@ -387,15 +407,23 @@ priv fn elicit_state(script: str) -> std.sync.Shared<std.sync.Mutex<McpClientSta
 }
 
 test "a stdio tool call delivers progress and answers elicitation/create, accepting or declining" {
-    provide { std.sys.Host } { provide { std.sys.Env.Test } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } { provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
         let td = std.r#test.TempDir.with_prefix("falq-mcp-elicit")?
         defer { td.close() ?? () }
         let script = "${td.path()}/elicit.sh"
         std.sys.Fs.write_atomic(script, std.bytes.of_str(MOCK_ELICIT_MCP).view_of())?
         let key = store.derive_master_key_32("mcp-elicit")
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let shared = store.Store.open_memory()?
         let progress = std.sync.Shared.new_mutex<Vec<McpProgressEvent>>([])
         defer std.sync.Shared.release_mutex<Vec<McpProgressEvent>>(move progress)
         let asked = std.sync.Shared.new_mutex<Vec<str>>([])
@@ -436,6 +464,8 @@ test "a stdio tool call delivers progress and answers elicitation/create, accept
             assert out.starts_with("cap=yes tok=none answer=") && out.contains("\"action\":\"decline\"")
         }
     } }
+        }
+    }
 }
 
 test "no OAuth hop may lead to a private address, however it is spelled" {
@@ -474,10 +504,18 @@ test "no OAuth hop may lead to a private address, however it is spelled" {
 }
 
 test "an HTTP MCP server at a private address needs allow_private_ips in its entry" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let key = store.derive_master_key_32("mcp-private")
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let shared = store.Store.open_memory()?
         let specs = parse_mcp_config("{\"mcpServers\":{\"shut\":{\"url\":\"http://127.0.0.1:9/mcp\"},\"open\":{\"url\":\"http://127.0.0.1:9/mcp\",\"allow_private_ips\":true}}}")?
         let state = std.sync.Shared.new_mutex<McpClientState>(McpClientState.new(specs))
         defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
@@ -490,6 +528,8 @@ test "an HTTP MCP server at a private address needs allow_private_ips in its ent
             assert sync_mcp_server(state, shared, "open")? == 1u64
         }
     }
+        }
+    }
 }
 
 /// How many live processes have `marker` on their command line.
@@ -499,14 +539,22 @@ priv fn count_marked(marker: str) -> str needs { std.sys.Process } {
 }
 
 test "reloading closes idle servers at once and leaves a server in use to its caller" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-mcp-reload")?
         defer { td.close() ?? () }
         let script = "${td.path()}/elicit.sh"
         std.sys.Fs.write_atomic(script, std.bytes.of_str(MOCK_ELICIT_MCP).view_of())?
         let key = store.derive_master_key_32("mcp-reload")
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() })
+        let shared = store.Store.open_memory()?
         let state = elicit_state(script)
         defer std.sync.Shared.release_mutex_with<McpClientState>(move state, { move st => st.close_all() })
         let changed: Vec<(str, McpServerSpec)> = [("mock", .Stdio { command: "/bin/sh", args: [script.clone(), "v2"], env: [], cwd: "" })]
@@ -526,6 +574,8 @@ test "reloading closes idle servers at once and leaves a server in use to its ca
             assert count_marked("${script} v2") == "1"
             let (_, names) = reload_mcp_servers(state, [])
             assert names.is_empty() && count_marked(script) == "0"
+        }
+    }
         }
     }
 }

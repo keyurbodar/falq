@@ -72,27 +72,27 @@ pub fn compute_action_key(
 }
 
 /// Ensures the `action_cache` SQLite table exists in `s.db`.
-pub fn Store.ensure_action_cache_schema(mut s: Store) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS action_cache (key TEXT PRIMARY KEY, command TEXT NOT NULL, tree_root TEXT NOT NULL, exit_code INTEGER NOT NULL, stdout TEXT NOT NULL, stderr TEXT NOT NULL, duration_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, last_hit_at_ms INTEGER NOT NULL, hits INTEGER NOT NULL DEFAULT 0)")?
-    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_action_cache_tree_root ON action_cache (tree_root)")?
-    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_action_cache_lru ON action_cache (last_hit_at_ms ASC)")?
+pub fn Store.ensure_action_cache_schema(mut s: Store) -> () needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let _ = db_exec("CREATE TABLE IF NOT EXISTS action_cache (key TEXT PRIMARY KEY, command TEXT NOT NULL, tree_root TEXT NOT NULL, exit_code INTEGER NOT NULL, stdout TEXT NOT NULL, stderr TEXT NOT NULL, duration_ms INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, last_hit_at_ms INTEGER NOT NULL, hits INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_action_cache_tree_root ON action_cache (tree_root)")?
+    let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_action_cache_lru ON action_cache (last_hit_at_ms ASC)")?
 }
 
 /// Looks up a cached action by `key`, incrementing `hits` and updating `last_hit_at_ms` on a hit.
-pub fn Store.action_cache_get(mut s: Store, key: str, now_ms: i64) -> Option<ActionCacheEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.action_cache_get(mut s: Store, key: str, now_ms: i64) -> Option<ActionCacheEntry> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_action_cache_schema()?
-    let rs = s.db.query_params(
+    let rs = db_query(
         "SELECT key, command, tree_root, exit_code, stdout, stderr, duration_ms, created_at_ms, last_hit_at_ms, hits FROM action_cache WHERE key = ?1 LIMIT 1",
         [sql_text(key)],
     )?
-    if rs.rows.is_empty() {
+    if rs.items.is_empty() {
         return .None
     }
-    let vals = rs.rows[0].vals
+    let vals = rs.items[0].vals
     let next_hits = val_int(vals[9]) + 1i64
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "UPDATE action_cache SET hits = ?1, last_hit_at_ms = ?2 WHERE key = ?3",
-        [bsqlite.OwnedVal.Int(next_hits), bsqlite.OwnedVal.Int(now_ms), sql_text(key)],
+        [sql.Val.Int(next_hits), sql.Val.Int(now_ms), sql_text(key)],
     )?
     .Some(ActionCacheEntry {
         key: val_text(vals[0]),
@@ -113,53 +113,53 @@ pub fn Store.action_cache_put(
     mut s: Store,
     entry: ActionCacheEntry,
     max_entries: i64 = DEFAULT_ACTION_CACHE_MAX_ENTRIES,
-) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> () needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_action_cache_schema()?
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT OR REPLACE INTO action_cache (key, command, tree_root, exit_code, stdout, stderr, duration_ms, created_at_ms, last_hit_at_ms, hits) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         [
             sql_text(entry.key),
             sql_text(entry.command),
             sql_text(entry.tree_root),
-            bsqlite.OwnedVal.Int(entry.exit_code),
+            sql.Val.Int(entry.exit_code),
             sql_text(entry.stdout),
             sql_text(entry.stderr),
-            bsqlite.OwnedVal.Int(entry.duration_ms),
-            bsqlite.OwnedVal.Int(entry.created_at_ms),
-            bsqlite.OwnedVal.Int(entry.last_hit_at_ms),
-            bsqlite.OwnedVal.Int(entry.hits),
+            sql.Val.Int(entry.duration_ms),
+            sql.Val.Int(entry.created_at_ms),
+            sql.Val.Int(entry.last_hit_at_ms),
+            sql.Val.Int(entry.hits),
         ],
     )?
     let cap = if max_entries < 1i64 { 1i64 } else { max_entries }
-    let count_rs = s.db.query("SELECT COUNT(*) FROM action_cache")?
-    let total = if !count_rs.rows.is_empty() { val_int(count_rs.rows[0].vals[0]) } else { 0i64 }
+    let count_rs = db_query("SELECT COUNT(*) FROM action_cache")?
+    let total = if !count_rs.items.is_empty() { val_int(count_rs.items[0].vals[0]) } else { 0i64 }
     if total > cap {
         let excess = total - cap
-        let _ = s.db.exec_params(
+        let _ = db_exec(
             "DELETE FROM action_cache WHERE key IN (SELECT key FROM action_cache ORDER BY last_hit_at_ms ASC, created_at_ms ASC LIMIT ?1)",
-            [bsqlite.OwnedVal.Int(excess)],
+            [sql.Val.Int(excess)],
         )?
     }
 }
 
 /// Invalidates all cached actions associated with a given Merkle `tree_root`.
-pub fn Store.action_cache_invalidate_tree(mut s: Store, tree_root: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.action_cache_invalidate_tree(mut s: Store, tree_root: str) -> i64 needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_action_cache_schema()?
-    s.db.exec_params(
+    db_exec(
         "DELETE FROM action_cache WHERE tree_root = ?1",
         [sql_text(tree_root)],
     )?
 }
 
 /// Returns total entry count and cumulative hit count for the action cache.
-pub fn Store.action_cache_stats(mut s: Store) -> ActionCacheStats needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.action_cache_stats(mut s: Store) -> ActionCacheStats needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_action_cache_schema()?
-    let rs = s.db.query("SELECT COUNT(*), COALESCE(SUM(hits), 0) FROM action_cache")?
-    if rs.rows.is_empty() {
+    let rs = db_query("SELECT COUNT(*), COALESCE(SUM(hits), 0) FROM action_cache")?
+    if rs.items.is_empty() {
         return ActionCacheStats { entries: 0i64, total_hits: 0i64 }
     }
     ActionCacheStats {
-        entries: val_int(rs.rows[0].vals[0]),
-        total_hits: val_int(rs.rows[0].vals[1]),
+        entries: val_int(rs.items[0].vals[0]),
+        total_hits: val_int(rs.items[0].vals[1]),
     }
 }

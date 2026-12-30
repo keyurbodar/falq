@@ -6,7 +6,7 @@ namespace falq
 priv layer ParityTestApp(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
-): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+): http.App needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_parity_routes(mut b, http.RoutePolicy { body_plan: .Buffer })?
     }
@@ -41,13 +41,21 @@ priv layer RoutinePushMockApp(sink: std.sync.Shared<std.sync.Mutex<Vec<protocol.
 }
 
 test "workflows_projections: POST /api/v1/theme activates theme live and GET /api/v1/secrets/check reports vault + 1Password" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-proj-theme")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-theme")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -98,16 +106,26 @@ test "workflows_projections: POST /api/v1/theme activates theme live and GET /ap
         assert resolve_vault_secret_value("op://Dev/API/token", fake_op) == "resolved-secret-42"
         assert resolve_vault_secret_value("op://Dev/API/token", "${td.path()}/missing-op") == "op://Dev/API/token"
     }
+        }
+    }
 }
 
 test "workflows_projections: Merkle action cache helpers and voice local CLI probing" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-proj-cache")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-cache")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -148,16 +166,26 @@ test "workflows_projections: Merkle action cache helpers and voice local CLI pro
         assert probe_local_cli_binary(["definitely-not-a-real-binary-xyz", "sh"]) == .Some("sh")
         assert probe_local_cli_binary(["definitely-not-a-real-binary-xyz"]).is_none()
     }
+        }
+    }
 }
 
 test "workflows_projections: Workflows CRUD, lifecycle (start/answer/resume/cancel/delete), counts, and durable_steps" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-proj-crud")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-wf")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -235,17 +263,27 @@ test "workflows_projections: Workflows CRUD, lifecycle (start/answer/resume/canc
             assert srv.call(http.TestReq.get("/api/v1/workflows/wf-deploy")).status == 404u16
         }
     }
+        }
+    }
 }
 
 test "workflows_projections: Home Widgets CRUD, Triage Inbox aggregation, and Storage Cleanup dry-run + execute" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-proj-misc")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
         let db_path = "${td.path()}/falq.db"
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open(db_path)?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    store.falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { store.FalqDbLive(_fdb_pool) } {        let shared = store.Store.open(db_path)?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-misc")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -259,7 +297,7 @@ test "workflows_projections: Home Widgets CRUD, Triage Inbox aggregation, and St
 
         // Seed threads, pending request, waiting turn for triage test.
         let now_ms = 1700001000i64
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
             try {
                 s.upsert_thread(store.ThreadRow {
                     id: "t-err",
@@ -338,16 +376,27 @@ test "workflows_projections: Home Widgets CRUD, Triage Inbox aggregation, and St
             assert cleaned.ok && cleaned.reclaimed_bytes >= 0i64 && cleaned.wal_bytes >= 0i64
         }
     }
+            }
+        }
+}
 }
 
 test "workflows_projections: evaluate_stateful_routine_and_record tracks history and dispatches push alert" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-proj-routine")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-routine")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -357,7 +406,7 @@ test "workflows_projections: evaluate_stateful_routine_and_record tracks history
         let ext_host = std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new("${td.path()}/data"))
         defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
 
-        let _ = std.sync.Shared.with_mutex<store.Store, Result<protocol.PushDevice, bsqlite.Error>>(fx.db) { mut s =>
+        let _ = store.run_store< Result<protocol.PushDevice, sql.Error>>(fx.db) { mut s =>
             try s.upsert_push_device(protocol.PushDevice {
                 device_id: "phone-1",
                 platform: "android",
@@ -400,7 +449,7 @@ test "workflows_projections: evaluate_stateful_routine_and_record tracks history
             assert res2 is .Ok(r) && !r.condition_met && !r.notified && r.push_delivered == 0u64 && r.status == "ok"
         }
 
-        let runs = std.sync.Shared.with_mutex<store.Store, Result<Vec<store.RoutineRunRecord>, bsqlite.Error>>(fx.db) { mut s =>
+        let runs = store.run_store< Result<Vec<store.RoutineRunRecord>, sql.Error>>(fx.db) { mut s =>
             try s.list_routine_runs("rtn-disk", 20i64)
         }?
         assert runs.len() == 2u64
@@ -410,16 +459,26 @@ test "workflows_projections: evaluate_stateful_routine_and_record tracks history
         let pushed_count = std.sync.Shared.with_mutex<Vec<protocol.PushAlert>, u64>(sink) { mut items => items.len() }
         assert pushed_count == 1u64
     }
+        }
+    }
 }
 
 test "workflows_projections: POST /api/v1/workflows/about filters accurately by issue, pullRequest, and subject" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-about")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-about")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -432,7 +491,7 @@ test "workflows_projections: POST /api/v1/workflows/about filters accurately by 
         defer { std.sync.Shared.release_mutex<ExtHostState>(move ext_host) }
 
         // Seed durable runs: issue #42, PR #42, and issue #420 in acme/falq.
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s =>
+        store.run_store< Result<(), sql.Error>>(fx.db) { mut s =>
             try {
                 s.ensure_workflow_engine_schema()?
                 s.wf_upsert_run(store.WfRunRow {
@@ -517,6 +576,8 @@ test "workflows_projections: POST /api/v1/workflows/about filters accurately by 
             assert all_body.contains("run-issue-42")
             assert all_body.contains("run-pr-42")
             assert all_body.contains("run-issue-420")
+        }
+    }
         }
     }
 }

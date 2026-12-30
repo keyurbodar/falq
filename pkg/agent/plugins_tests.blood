@@ -680,11 +680,12 @@ test "invalid on_http response shapes increment rpc_failures and trip the breake
 
 test "the interactive card tools have valid schemas and agree with the built-in ones" {
     let cards = interactive_card_tool_specs()
-    assert [s.name.clone() for s in cards] == ["request_secret", "html_render", "ask_user", "todo_write", "todo_read", "propose_plan", "request_machine_link", "request_thread_handoff"]
+    assert [s.name.clone() for s in cards] == ["request_secret", "html_render", "send_to_user", "ask_user", "todo_write", "todo_read", "propose_plan", "request_machine_link", "request_thread_handoff"]
     let builtin = builtin_tool_specs()
     for (name, props, required) in [
         ("request_secret", "key prompt description url placeholder delivery fields", "key prompt"),
         ("html_render", "title html height", "title html"),
+        ("send_to_user", "text", "text"),
         ("ask_user", "question options questions", ""),
         ("todo_write", "items", "items"),
         ("todo_read", "", ""),

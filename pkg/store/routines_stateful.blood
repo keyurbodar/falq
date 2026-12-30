@@ -49,40 +49,40 @@ pub fn should_notify_routine(
 }
 
 /// Ensures the `routine_state` and `routine_runs` SQLite tables exist.
-pub fn Store.ensure_routine_state_schema(mut s: Store) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS routine_state (routine_id TEXT PRIMARY KEY, notify_policy TEXT NOT NULL DEFAULT 'always', condition_prompt TEXT NOT NULL DEFAULT '', last_state_json TEXT NOT NULL DEFAULT '{}', updated_at_ms INTEGER NOT NULL DEFAULT 0)")?
-    let _ = s.db.exec("CREATE TABLE IF NOT EXISTS routine_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, routine_id TEXT NOT NULL, started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER NOT NULL, status TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0, state_json TEXT NOT NULL DEFAULT '{}', summary TEXT NOT NULL DEFAULT '')")?
-    let _ = s.db.exec("CREATE INDEX IF NOT EXISTS idx_routine_runs_rid ON routine_runs (routine_id, id DESC)")?
+pub fn Store.ensure_routine_state_schema(mut s: Store) -> () needs { FalqDb, std.sys.Fs } fails { sql.Error } {
+    let _ = db_exec("CREATE TABLE IF NOT EXISTS routine_state (routine_id TEXT PRIMARY KEY, notify_policy TEXT NOT NULL DEFAULT 'always', condition_prompt TEXT NOT NULL DEFAULT '', last_state_json TEXT NOT NULL DEFAULT '{}', updated_at_ms INTEGER NOT NULL DEFAULT 0)")?
+    let _ = db_exec("CREATE TABLE IF NOT EXISTS routine_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, routine_id TEXT NOT NULL, started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER NOT NULL, status TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0, state_json TEXT NOT NULL DEFAULT '{}', summary TEXT NOT NULL DEFAULT '')")?
+    let _ = db_exec("CREATE INDEX IF NOT EXISTS idx_routine_runs_rid ON routine_runs (routine_id, id DESC)")?
 }
 
 /// Upserts stateful/conditional settings and last persisted JSON state for `config.routine_id`.
-pub fn Store.set_routine_state_config(mut s: Store, config: RoutineStateConfig) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.set_routine_state_config(mut s: Store, config: RoutineStateConfig) -> () needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_routine_state_schema()?
     let policy = normalize_notify_policy(config.notify_policy)
     let state = if config.last_state_json.trim().is_empty() { "{}" } else { config.last_state_json.trim() }
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "INSERT OR REPLACE INTO routine_state (routine_id, notify_policy, condition_prompt, last_state_json, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
         [
             sql_text(config.routine_id),
             sql_text(policy),
             sql_text(config.condition_prompt),
             sql_text(state),
-            bsqlite.OwnedVal.Int(config.updated_at_ms),
+            sql.Val.Int(config.updated_at_ms),
         ],
     )?
 }
 
 /// Reads stateful/conditional settings for `routine_id`, or `None` when not configured.
-pub fn Store.get_routine_state_config(mut s: Store, routine_id: str) -> Option<RoutineStateConfig> needs { std.sys.Fs } fails { bsqlite.Error } {
+pub fn Store.get_routine_state_config(mut s: Store, routine_id: str) -> Option<RoutineStateConfig> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_routine_state_schema()?
-    let rs = s.db.query_params(
+    let rs = db_query(
         "SELECT routine_id, notify_policy, condition_prompt, last_state_json, updated_at_ms FROM routine_state WHERE routine_id = ?1 LIMIT 1",
         [sql_text(routine_id)],
     )?
-    if rs.rows.is_empty() {
+    if rs.items.is_empty() {
         return .None
     }
-    let v = rs.rows[0].vals
+    let v = rs.items[0].vals
     .Some(RoutineStateConfig {
         routine_id: val_text(v[0]),
         notify_policy: val_text(v[1]),
@@ -97,30 +97,32 @@ pub fn Store.record_routine_run(
     mut s: Store,
     rec: RoutineRunRecord,
     max_runs: i64 = ROUTINE_RUN_HISTORY_LIMIT,
-) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> i64 needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_routine_state_schema()?
     let state = if rec.state_json.trim().is_empty() { "{}" } else { rec.state_json.trim() }
-    let _ = s.db.exec_params(
-        "INSERT INTO routine_runs (routine_id, started_at_ms, finished_at_ms, status, notified, state_json, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        [
-            sql_text(rec.routine_id),
-            bsqlite.OwnedVal.Int(rec.started_at_ms),
-            bsqlite.OwnedVal.Int(rec.finished_at_ms),
-            sql_text(rec.status),
-            bsqlite.OwnedVal.Int(if rec.notified { 1i64 } else { 0i64 }),
-            sql_text(state),
-            sql_text(rec.summary),
-        ],
-    )?
-    let run_id = s.db.last_insert_rowid()
-    let _ = s.db.exec_params(
+    let run_id = db_tx { _ =>
+        let _ = db_exec(
+            "INSERT INTO routine_runs (routine_id, started_at_ms, finished_at_ms, status, notified, state_json, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [
+                sql_text(rec.routine_id),
+                sql.Val.Int(rec.started_at_ms),
+                sql.Val.Int(rec.finished_at_ms),
+                sql_text(rec.status),
+                sql.Val.Int(if rec.notified { 1i64 } else { 0i64 }),
+                sql_text(state),
+                sql_text(rec.summary),
+            ],
+        )?
+        db_last_insert_rowid()?
+    }?
+    let _ = db_exec(
         "UPDATE routine_state SET last_state_json = ?1, updated_at_ms = ?2 WHERE routine_id = ?3",
-        [sql_text(state), bsqlite.OwnedVal.Int(rec.finished_at_ms), sql_text(rec.routine_id)],
+        [sql_text(state), sql.Val.Int(rec.finished_at_ms), sql_text(rec.routine_id)],
     )?
     let cap = if max_runs < 1i64 { 1i64 } else { max_runs }
-    let _ = s.db.exec_params(
+    let _ = db_exec(
         "DELETE FROM routine_runs WHERE routine_id = ?1 AND id NOT IN (SELECT id FROM routine_runs WHERE routine_id = ?1 ORDER BY id DESC LIMIT ?2)",
-        [sql_text(rec.routine_id), bsqlite.OwnedVal.Int(cap)],
+        [sql_text(rec.routine_id), sql.Val.Int(cap)],
     )?
     run_id
 }
@@ -130,15 +132,15 @@ pub fn Store.list_routine_runs(
     mut s: Store,
     routine_id: str,
     limit: i64 = ROUTINE_RUN_HISTORY_LIMIT,
-) -> Vec<RoutineRunRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> Vec<RoutineRunRecord> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_routine_state_schema()?
     let cap = if limit < 1i64 { 1i64 } else { limit }
-    let rs = s.db.query_params(
+    let rs = db_query(
         "SELECT id, routine_id, started_at_ms, finished_at_ms, status, notified, state_json, summary FROM routine_runs WHERE routine_id = ?1 ORDER BY id DESC LIMIT ?2",
-        [sql_text(routine_id), bsqlite.OwnedVal.Int(cap)],
+        [sql_text(routine_id), sql.Val.Int(cap)],
     )?
     let out: Vec<RoutineRunRecord> = []
-    for row in rs.rows {
+    for row in rs.items {
         let v = row.vals
         out.push(RoutineRunRecord {
             id: val_int(v[0]),

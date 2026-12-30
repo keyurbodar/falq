@@ -38,13 +38,21 @@ priv fn await_topic_data(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState
 }
 
 test "run_multi_project_watch_cached publishes live inotify file changes for registered projects" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ws-watch")?
         defer { td.close() ?? () }
         let dir = td.path()
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        let seeded = std.sync.Shared.with_mutex<store.Store, bool>(shared, { mut s =>
+        let shared = store.Store.open_memory()?
+        let seeded = store.run_store< bool>(shared, { mut s =>
             (try s.upsert_project(store.ProjectRow {
                 id: "proj-1",
                 name: "Demo",
@@ -76,6 +84,8 @@ test "run_multi_project_watch_cached publishes live inotify file changes for reg
         }
         assert saw
     }
+        }
+    }
 }
 
 test "run_git_argv rejects flag injection and handles missing repo cleanly" {
@@ -86,7 +96,16 @@ test "run_git_argv rejects flag injection and handles missing repo cleanly" {
 }
 
 test "content-addressed blobs, base64, and HMAC-SHA256 webhook verification work end-to-end" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let raw = std.bytes.of_str("hello multimodal blob")
         let b64 = store.base64_encode(raw.view_of())
         let decoded = store.base64_decode(b64)?
@@ -116,6 +135,8 @@ test "content-addressed blobs, base64, and HMAC-SHA256 webhook verification work
             updated_at: 1000i64,
         })?
         assert db.get_webhook("wh-gh")? is .Some(wh) && wh.name == "GitHub"
+    }
+        }
     }
 }
 
@@ -270,7 +291,16 @@ test "PromptDiscoveryCache stays within its entry limit" {
 }
 
 test "run_multi_project_watch_cached invalidates prompts on AGENTS.md, and ignores build noise" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ws-cache")?
         defer { td.close() ?? () }
         let dir = td.path()
@@ -278,8 +308,7 @@ test "run_multi_project_watch_cached invalidates prompts on AGENTS.md, and ignor
             std.sys.Fs.make_dir_all("${dir}/${d}")?
         }
         assert put_text("${dir}/AGENTS.md", "before")
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-cache")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let stop = std.sync.Shared.new_atomic<bool>(false)
@@ -320,6 +349,8 @@ test "run_multi_project_watch_cached invalidates prompts on AGENTS.md, and ignor
             assert !f.data.contains("/target/") && !f.data.contains("/.git/") && !f.data.contains("/node_modules/") && !f.data.contains("/.blood/")
         }
     }
+        }
+    }
 }
 
 priv fn plugin_ids(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, home: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
@@ -338,15 +369,23 @@ priv fn await_plugins(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, ho
 }
 
 test "a plugin.toml added or edited in the workspace or the home directory reaches the cache through the watcher" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ws-plugins")?
         defer { td.close() ?? () }
         let dir = "${td.path()}/work"
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all("${agent.plugins_dir(dir)}/w")?
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-plugins")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let stop = std.sync.Shared.new_atomic<bool>(false)
@@ -379,18 +418,28 @@ test "a plugin.toml added or edited in the workspace or the home directory reach
         assert user
         assert edited
     }
+        }
+    }
 }
 
 test "a .lua file or extension.toml added, edited or removed in .falq/extensions reaches the cache through the watcher" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ws-exts")?
         defer { td.close() ?? () }
         let dir = "${td.path()}/work"
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all("${agent.extensions_dir(dir)}")?
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-exts")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let stop = std.sync.Shared.new_atomic<bool>(false)
@@ -427,10 +476,21 @@ test "a .lua file or extension.toml added, edited or removed in .falq/extensions
         assert user
         assert edited
     }
+        }
+    }
 }
 
 test "a workspace's config.toml neither switches off nor configures the user's extensions, only its own" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ws-guard")?
         defer { td.close() ?? () }
         let work = "${td.path()}/work"
@@ -457,8 +517,7 @@ level = "lax"
 [extensions.ws-on.settings]
 level = "own"
 """)?
-        let td_db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move td_db, { move s => s.close() }) }
+        let td_db = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-guard")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -474,10 +533,21 @@ level = "own"
         assert found[0].settings_json == "{\"level\":\"strict\"}" && found[4].settings_json == "{\"level\":\"own\"}"
         assert found[2].path == "${more}/path-guard.lua"
     }
+        }
+    }
 }
 
 test "Sol-Loop S1: workspace config never overrides user extension priority or merges workspace trust_grants into ExtensionScope.full" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-sol-s1")?
         defer { td.close() ?? () }
         let work = "${td.path()}/work"
@@ -498,8 +568,7 @@ trust_grants = ["vault", "ui_replace"]
 [extensions.ws-ext]
 trust_grants = ["vault", "ui_replace"]
 """)?
-        let td_db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move td_db, { move s => s.close() }) }
+        let td_db = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-s1")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -519,10 +588,21 @@ trust_grants = ["vault", "ui_replace"]
         assert (scope_cfg.full.per_extension.lookup_str("user-ext") ?? store.ExtensionSettingsConfig {}).trust_grants == ["kv"]
         assert (scope_cfg.full.per_extension.lookup_str("ws-ext") ?? store.ExtensionSettingsConfig {}).trust_grants.is_empty()
     }
+        }
+    }
 }
 
 test "run_extension_watcher rebuilds edited extensions and broadcasts extensions_reloaded while ignoring node_modules and ext-dist" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-watch")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -534,8 +614,7 @@ test "run_extension_watcher rebuilds edited extensions and broadcasts extensions
         std.sys.write_text("${ext_dir}/extension.toml", "id = \"live-ui\"\nname = \"Live UI\"\n[caps]\nui_slots = true\n[ui]\nentry = \"ui/index.tsx\"\n")?
         std.sys.write_text("${ext_dir}/ui/index.tsx", "export default { setup() {} };\n")?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("w-ext-live")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -567,6 +646,8 @@ test "run_extension_watcher rebuilds edited extensions and broadcasts extensions
         assert saw_reload
         assert built_hash.len() == 64u64
     }
+        }
+    }
 }
 
 test "only roots that no project stands for are let go, and the new watcher watches the rest alone" {
@@ -591,11 +672,19 @@ test "only roots that no project stands for are let go, and the new watcher watc
 }
 
 test "run_multi_project_watch_cached lets go of a removed project and still reports the others" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ws-gone")?
         defer { td.close() ?? () }
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
+        let shared = store.Store.open_memory()?
         for id in ["gone", "kept"] {
             std.sys.Fs.make_dir_all("${td.path()}/${id}")?
             save_project(shared, id, "${td.path()}/${id}")?
@@ -608,9 +697,10 @@ test "run_multi_project_watch_cached lets go of a removed project and still repo
         defer { std.sync.Shared.release_atomic<bool>(move ready) }
         let cache = PromptDiscoveryCache.new()
         defer { PromptDiscoveryCache.release(move cache) }
+        let shared_for_watch = shared.clone()
         let (was_told, saw_kept, saw_gone) = scope {
-            let t = fork { run_multi_project_watch_cached(shared, "", hub, stop, cache, .Some(ready.share())) }
-            let removed = await_ready(ready) && std.sync.Shared.with_mutex<store.Store, bool>(shared) { mut s => s.delete_project("gone") ?? false }
+            let t = fork { run_multi_project_watch_cached(shared_for_watch, "", hub, stop, cache, .Some(ready.share())) }
+            let removed = await_ready(ready) && store.run_store< bool>(shared) { mut s => s.delete_project("gone") ?? false }
             // The new watcher says that the remaining project may have changed meanwhile. Projects are read again every two
             // seconds, which is as long as one wait lasts.
             let was_told = removed && [0u64, 1u64, 2u64].any({ _ => await_topic_data(hub, "workspace:kept", "\"kind\":\"rescan\"") })
@@ -623,6 +713,8 @@ test "run_multi_project_watch_cached lets go of a removed project and still repo
             (was_told, saw_kept, saw_gone)
         }
         assert was_told && saw_kept && !saw_gone
+    }
+        }
     }
 }
 

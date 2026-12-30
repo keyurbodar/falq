@@ -89,7 +89,7 @@ priv struct FoundItem {
 
 priv const ITEM_COLUMNS: str = "SELECT seq, id, turn_id, kind, content, created_at FROM turn_items WHERE thread_id = ?1"
 
-priv fn found_items(rows: [bsqlite.OutRow]) -> Vec<FoundItem> {
+priv fn found_items(rows: [sql.Record]) -> Vec<FoundItem> {
     let out: Vec<FoundItem> = []
     for r in rows {
         out.push(FoundItem { seq: db_int(r.vals[0]), id: db_str(r.vals[1]), turn_id: db_str(r.vals[2]), kind: db_str(r.vals[3]), content: db_str(r.vals[4]), created_at: db_int(r.vals[5]) })
@@ -97,9 +97,9 @@ priv fn found_items(rows: [bsqlite.OutRow]) -> Vec<FoundItem> {
     out
 }
 
-priv fn db_int(v: bsqlite.OwnedVal) -> i64 { if v is .Int(n) { n } else { 0i64 } }
+priv fn db_int(v: sql.Val) -> i64 { if v is .Int(n) { n } else { 0i64 } }
 
-priv fn db_str(v: bsqlite.OwnedVal) -> str { if v is .Text(t) { std.text.from_utf8_lossy(t.view_of()) } else { "" } }
+priv fn db_str(v: sql.Val) -> str { store.val_text(v) }
 
 /// The turn and the item of the message `event_id`, as the ids of both are made: `TURN:u` asks and `TURN:a` answers.
 priv fn item_of_event(event_id: str) -> (str, str) {
@@ -138,21 +138,21 @@ priv fn match_of(item: FoundItem, said: store.ThreadEventMatch, query: str) -> T
 }
 
 /// The message `m` as the timeline has it; one without an item gets the id its item will have.
-priv fn item_of_match(mut s: store.Store, thread_id: str, m: store.ThreadEventMatch) -> FoundItem needs { std.sys.Fs } fails { bsqlite.Error } {
-    let ask: Vec<bsqlite.OwnedVal> = [db_text(thread_id), db_text(m.event_id)]
-    let said = s.db.query_params("SELECT text FROM session_events WHERE thread_id = ?1 AND id = ?2", ask.view_of())?
-    let text = if said.rows.is_empty() { "" } else { db_str(said.rows[0].vals[0]) }
+priv fn item_of_match(mut s: store.Store, thread_id: str, m: store.ThreadEventMatch) -> FoundItem needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let ask: Vec<sql.Val> = [db_text(thread_id), db_text(m.event_id)]
+    let said = store.db_query("SELECT text FROM session_events WHERE thread_id = ?1 AND id = ?2", ask.view_of())?
+    let text = if said.items.is_empty() { "" } else { db_str(said.items[0].vals[0]) }
     let (turn_id, item_id) = item_of_event(m.event_id)
     // By its own id, or else the first that says the same, as in a fork.
-    let find: Vec<bsqlite.OwnedVal> = [db_text(thread_id), db_text(item_id), db_text(text), .Int(m.created_at)]
-    let rows = s.db.query_params("${ITEM_COLUMNS} AND (id = ?2 OR content = ?3) ORDER BY id = ?2 DESC, abs(created_at - ?4), seq LIMIT 1", find.view_of())?
-    let items = found_items(rows.rows.view_of())
+    let find: Vec<sql.Val> = [db_text(thread_id), db_text(item_id), db_text(text), .Int(m.created_at)]
+    let rows = store.db_query("${ITEM_COLUMNS} AND (id = ?2 OR content = ?3) ORDER BY id = ?2 DESC, abs(created_at - ?4), seq LIMIT 1", find.view_of())?
+    let items = found_items(rows.items.view_of())
     if !items.is_empty() { return items[0].clone() }
     FoundItem { seq: 0i64, id: item_id, turn_id: turn_id, kind: m.role.clone(), content: text, created_at: m.created_at }
 }
 
 /// Adds to the messages `said` everything else in the thread that holds `query`; the newest `limit` of all, the oldest first.
-priv fn find_in_thread(mut s: store.Store, thread_id: str, query: str, limit: i64, said: [store.ThreadEventMatch]) -> Vec<ThreadItemMatch> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn find_in_thread(mut s: store.Store, thread_id: str, query: str, limit: i64, said: [store.ThreadEventMatch]) -> Vec<ThreadItemMatch> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let out: Vec<(i64, ThreadItemMatch)> = []
     let seen: std.Set<str> = std.Set.new()
     for m in said {
@@ -163,9 +163,9 @@ priv fn find_in_thread(mut s: store.Store, thread_id: str, query: str, limit: i6
     }
     let text = query.trim()
     if !text.is_empty() {
-        let find: Vec<bsqlite.OwnedVal> = [db_text(thread_id), db_text(like_pattern(text)), .Int(limit)]
-        let rows = s.db.query_params("${ITEM_COLUMNS} AND content LIKE ?2 ESCAPE '\\' ORDER BY seq DESC LIMIT ?3", find.view_of())?
-        for item in found_items(rows.rows.view_of()) {
+        let find: Vec<sql.Val> = [db_text(thread_id), db_text(like_pattern(text)), .Int(limit)]
+        let rows = store.db_query("${ITEM_COLUMNS} AND content LIKE ?2 ESCAPE '\\' ORDER BY seq DESC LIMIT ?3", find.view_of())?
+        for item in found_items(rows.items.view_of()) {
             if seen.contains(item.id) { continue }
             seen.insert(item.id.clone())
             let role = match item.kind {
@@ -181,11 +181,8 @@ priv fn find_in_thread(mut s: store.Store, thread_id: str, query: str, limit: i6
     [m.1.clone() for m in out[from..out.len()]]
 }
 
-priv fn search_in_thread(fx: FalqRuntime, id: str, body: ThreadEventSearchRequest) -> Vec<ThreadItemMatch> needs { std.sys.Fs } {
+priv fn search_in_thread(fx: FalqRuntime, id: str, body: ThreadEventSearchRequest) -> Vec<ThreadItemMatch> needs { store.FalqDb, std.sys.Fs } {
     let limit = if body.limit <= 0i64 || body.limit > MAX_THREAD_MATCHES { DEFAULT_THREAD_MATCHES } else { body.limit }
-    let beside: Option<Vec<store.ThreadEventMatch>> = if fx.readers is .Some(rp) { (try rp.search_thread_events(id, body.query, limit)).ok() } else { .None }
-    let said = beside ?? std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadEventMatch>>(fx.db) { mut s => s.search_thread_events(id, body.query, limit) ?? [] }
-    let db = if fx.snapshot_db is .Some(other) { other.share() } else { fx.db.share() }
-    defer std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() })
-    std.sync.Shared.with_mutex<store.Store, Vec<ThreadItemMatch>>(db) { mut s => find_in_thread(mut s, id, body.query, limit, said.view_of()) ?? [] }
+    let said = store.run_store< Vec<store.ThreadEventMatch>>(fx.db) { mut s => s.search_thread_events(id, body.query, limit) ?? [] }
+    store.run_store< Vec<ThreadItemMatch>>(fx.db) { mut s => find_in_thread(mut s, id, body.query, limit, said.view_of()) ?? [] }
 }

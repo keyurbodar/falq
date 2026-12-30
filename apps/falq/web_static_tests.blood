@@ -74,7 +74,16 @@ priv fn header_of(res: http.TestRes, name: str) -> str {
 priv fn asset(path: str, accept: str) -> http.TestReq { http.TestReq.get(path).header("Accept-Encoding", accept) }
 
 test "hashed assets are immutable, negotiate their encoding and revalidate each one apart" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-web")?
@@ -131,10 +140,21 @@ test "hashed assets are immutable, negotiate their encoding and revalidate each 
             }
         }
     }
+        }
+    }
 }
 
 test "files too big for the memory cache keep their encoding, type and validators" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-web-big")?
@@ -175,10 +195,21 @@ test "files too big for the memory cache keep their encoding, type and validator
             }
         }
     }
+        }
+    }
 }
 
 test "app routes give the page without a token, while the API keeps its own answers and its bearer check" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-web-spa")?
@@ -226,10 +257,21 @@ test "app routes give the page without a token, while the API keeps its own answ
             assert srv.call(http.TestReq.get("/threads/123").body_text("no token, no body")).status == 401u16
         }
     }
+        }
+    }
 }
 
 test "without a web app everything goes to the API, and a wrong directory says so" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-web-off")?
@@ -254,10 +296,21 @@ test "without a web app everything goes to the API, and a wrong directory says s
         defer { web.close() }
         assert web.is_enabled() && !web.problem.is_empty()
     }
+        }
+    }
 }
 
 test "no path, however encoded, and no symlink reaches outside the web app" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-web-out")?
@@ -283,10 +336,21 @@ test "no path, however encoded, and no symlink reaches outside the web app" {
             assert srv.get("/icon.ico").body_text()? == "icon"
         }
     }
+        }
+    }
 }
 
 test "the page and its files spend no limit once they are in memory, and everything else does" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-web-rate")?
@@ -333,13 +397,24 @@ test "the page and its files spend no limit once they are in memory, and everyth
             assert srv.call(http.TestReq.get("/api/v1/threads").bearer(EDGE_KEY)).status == 200u16
         }
     }
+        }
+    }
 }
 
 test "configured origins may call the API and open its socket, and none may by default" {
     let parsed = CorsOrigins.parse(" http://127.0.0.1:5733 ,http://localhost:5733,*,null,https://a.b/path,HTTP://X,https://,")
     assert std.text.join(parsed.allowed, " ") == "http://127.0.0.1:5733 http://localhost:5733"
     assert std.text.join(parsed.invalid, " ") == "* null https://a.b/path HTTP://X https://"
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let open = ClientLimiter.new(1000u64, 1000u64, "", parsed.allowed)?
@@ -378,10 +453,21 @@ test "configured origins may call the API and open its socket, and none may by d
             assert srv.call(upgrade_to("/ws", DEV_ORIGIN).bearer(EDGE_KEY)).status == 403u16
         }
     }
+        }
+    }
 }
 
 test "large text replies are gzipped for clients that take it, from the reactor and from workers" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let get = http.TestReq.get("/api/v1/threads").bearer(EDGE_KEY)
@@ -403,6 +489,8 @@ test "large text replies are gzipped for clients that take it, from the reactor 
             assert header_of(res, "Content-Encoding") == "gzip" && header_of(res, "Access-Control-Allow-Origin") == DEV_ORIGIN
             let body = std.text.from_utf8(std.compress.gzip.decompress(res.body.view_of(), 1_000_000u64)?)?
             assert std.json.decode<str>(body)? == big_reply()
+        }
+    }
         }
     }
 }

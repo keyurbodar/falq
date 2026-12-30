@@ -281,11 +281,14 @@ pub fn disable_once_routine_before_dispatch(
     mut s: store.Store,
     routine_id: str,
     now_ms: i64,
-) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> bool needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     s.ensure_workflow_engine_schema()?
     let ext_opt = s.get_routine_schedule_ext(routine_id)?
     let .Some(ext) = ext_opt else {
-        return false
+        // Legacy once:<ts> routine without an ext row: atomically disable in routines table.
+        let params: Vec<sql.Val> = [store.sql_text(routine_id)]
+        let changed = store.db_exec("UPDATE routines SET enabled = 0 WHERE id = ? AND enabled = 1", params.view_of())?
+        return changed > 0i64
     }
     if ext.last_run_at_ms > 0i64 {
         return false
@@ -349,7 +352,7 @@ pub fn check_and_update_routine_breaker(
     routine_id: str,
     succeeded: bool,
     now_ms: i64,
-) -> (bool, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+) -> (bool, i64) needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
     let ext = (s.get_routine_schedule_ext(routine_id)?) ?? store.RoutineScheduleExtRow { routine_id: routine_id.clone() }
     let max_f = if ext.max_failures > 0i64 { ext.max_failures.to_u64() } else { 5u64 }
     let st = durable.RoutineState.new(max_f)
@@ -382,10 +385,10 @@ pub fn record_stateful_routine_outcome(
     next_state_json: str,
     condition_met: bool,
     summary: str,
-) -> (i64, bool) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> (i64, bool) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let norm_status = status.trim().lower()
     let succeeded = norm_status == "succeeded" || norm_status == "ok" || norm_status == "completed"
-    let (run_id, notified, breaker_open, failures) = std.sync.Shared.with_mutex<store.Store, (i64, bool, bool, i64)>(fx.db) { mut s =>
+    let (run_id, notified, breaker_open, failures) = store.run_store< (i64, bool, bool, i64)>(fx.db) { mut s =>
         let cfg = (try s.get_routine_state_config(routine_id)).ok() ?? .None
         let policy = if cfg is .Some(c) { c.notify_policy.clone() } else { "always" }
         let prev_state = if cfg is .Some(c) { c.last_state_json.clone() } else { "{}" }
@@ -665,8 +668,8 @@ pub fn evaluate_webhook_gate(
     webhook_id: str,
     req: http.Request,
     now_ms: i64,
-) -> WebhookGateVerdict needs { std.sys.Fs } {
-    let ext_opt = std.sync.Shared.with_mutex<store.Store, Option<store.RoutineScheduleExtRow>>(fx.db) { mut s =>
+) -> WebhookGateVerdict needs { store.FalqDb, std.sys.Fs } {
+    let ext_opt = store.run_store< Option<store.RoutineScheduleExtRow>>(fx.db) { mut s =>
         (try s.get_routine_schedule_ext(webhook_id)).ok() ?? .None
     }
     let .Some(ext) = ext_opt else {
@@ -724,7 +727,7 @@ pub fn evaluate_webhook_gate(
     if !ext.replay_key_tpl.trim().is_empty() {
         let key = render_webhook_template(ext.replay_key_tpl, body_val, headers, query, raw_body).trim().clone()
         if !key.is_empty() {
-            let fresh = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            let fresh = store.run_store< bool>(fx.db) { mut s =>
                 (try s.check_and_record_webhook_dedupe(webhook_id, "replay", key, now_ms, WEBHOOK_REPLAY_TTL_MS)).ok() ?? true
             }
             if !fresh {
@@ -743,7 +746,7 @@ pub fn evaluate_webhook_gate(
         let key = render_webhook_template(ext.coalesce_key_tpl, body_val, headers, query, raw_body).trim().clone()
         if !key.is_empty() {
             let window_ms = ext.coalesce_window_sec * 1000i64
-            let fresh = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            let fresh = store.run_store< bool>(fx.db) { mut s =>
                 (try s.check_and_record_webhook_dedupe(webhook_id, "coalesce", key, now_ms, window_ms)).ok() ?? true
             }
             if !fresh {
@@ -823,8 +826,8 @@ priv fn rtn_json_bool(v: std.json.Value, k1: str, k2: str = "") -> Option<bool> 
 }
 
 /// Lists all routines merged with their `routine_schedule_ext` and webhook metadata in a single lock acquisition.
-pub fn list_routines_enriched_json(fx: FalqRuntime) -> http.Response needs { std.sys.Fs } {
-    let (rows, exts, webhooks) = std.sync.Shared.with_mutex<store.Store, (Vec<store.RoutineRow>, Vec<store.RoutineScheduleExtRow>, Vec<store.WebhookRow>)>(fx.db) { mut s =>
+pub fn list_routines_enriched_json(fx: FalqRuntime) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let (rows, exts, webhooks) = store.run_store< (Vec<store.RoutineRow>, Vec<store.RoutineScheduleExtRow>, Vec<store.WebhookRow>)>(fx.db) { mut s =>
         let rs = s.list_routines() ?? []
         let es = (try s.list_routine_schedule_exts()).ok() ?? []
         let ws = s.list_webhooks() ?? []
@@ -922,9 +925,9 @@ pub fn list_routines_enriched_json(fx: FalqRuntime) -> http.Response needs { std
 
 /// Persists a routine row AND its `routine_schedule_ext` metadata (supporting `interval`, `fixed_time`, `once`, `cron`, `webhook`).
 pub fn upsert_routine_enriched(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     body: [u8],
-) -> OkReply needs { std.sys.Fs, std.sys.Clock } {
+) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let raw_str = std.text.from_utf8_slice(body) catch {
         std.Malformed { .. } => return OkReply { ok: false, error: "routine body must be valid UTF-8" }
     }
@@ -960,7 +963,7 @@ pub fn upsert_routine_enriched(
         || val.get_view("signature").is_some()
         || val.get_view("maxDeliveryAgeMinutes").is_some()
 
-    let saved: Result<(), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(db_ref) { mut s =>
+    let saved: Result<(), sql.Error> = store.run_store< Result<(), sql.Error>>(db_ref) { mut s =>
         try {
             s.upsert_routine(row.clone())?
             if has_ext {

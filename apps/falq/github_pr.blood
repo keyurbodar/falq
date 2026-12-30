@@ -281,9 +281,9 @@ pub fn parse_http_etag_response(raw_headers_and_body: str) -> (u16, str, str) {
     (status, etag, body)
 }
 
-priv fn gh_etag_cache_load(fx: FalqRuntime, host: str, path: str) -> Option<GhEtagCacheEntry> needs { std.sys.Fs } {
+priv fn gh_etag_cache_load(fx: FalqRuntime, host: str, path: str) -> Option<GhEtagCacheEntry> needs { store.FalqDb, std.sys.Fs } {
     let key = gh_etag_meta_key(host, path)
-    let raw = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+    let raw = store.run_store< Option<str>>(fx.db) { mut s =>
         (try s.get_meta(key)).ok() ?? .None
     }
     let .Some(text) = raw else { return .None }
@@ -302,7 +302,7 @@ priv fn gh_etag_cache_store(
     host: str,
     path: str,
     entry: GhEtagCacheEntry,
-) needs { std.sys.Fs } {
+) needs { store.FalqDb, std.sys.Fs } {
     if entry.etag.is_empty() { return }
     let key = gh_etag_meta_key(host, path)
     let entry_obj = JsonObj {}
@@ -311,7 +311,7 @@ priv fn gh_etag_cache_store(
     entry_obj.int("updated_at_ms", entry.updated_at_ms)
     let entry_json = entry_obj.end()
 
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+    store.run_store< ()>(fx.db) { mut s =>
         let _ = (try s.set_meta(key, entry_json)).is_ok()
         let keys: Vec<str> = []
         if ((try s.get_meta(GH_ETAG_INDEX_META_KEY)).ok() ?? .None) is .Some(idx_raw) && !idx_raw.is_empty() {
@@ -448,7 +448,7 @@ pub fn github_rest_get_cached(
     fx: FalqRuntime,
     host: str,
     path: str,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { GhError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { GhError } {
     let norm_host = host.trim().lower()
     let cached = gh_etag_cache_load(fx, norm_host, path)
     let cached_etag = if cached is .Some(c) { c.etag.clone() } else { "" }
@@ -496,7 +496,7 @@ priv fn github_rest_get_cached_json(
     fx: FalqRuntime,
     host: str,
     path: str,
-) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { GhError } {
+) -> std.json.Value needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { GhError } {
     let body = github_rest_get_cached(fx, host, path)?
     std.json.Value.parse(body) catch { _ => fail GhError { reason: "invalid", detail: "GitHub's answer cannot be read" } }
 }
@@ -564,7 +564,7 @@ priv fn gh_authenticated_hosts(base_env: [str]) -> Vec<str> needs { std.sys.Fs }
 
 /// Whether `host` is trusted for GitHub PR operations: `github.com`, any registered local project's remote host,
 /// or a host that `gh` is already signed into. Blocks prompt-injected / SSRF hosts.
-priv fn is_trusted_pr_host(fx: FalqRuntime, host: str, projects: [store.ProjectRow]) -> bool needs { std.sys.Fs } {
+priv fn is_trusted_pr_host(fx: FalqRuntime, host: str, projects: [store.ProjectRow]) -> bool needs { store.FalqDb, std.sys.Fs } {
     let h = host.trim().lower()
     if !is_host_name(h) { return false }
     if h == "github.com" { return true }
@@ -604,7 +604,7 @@ priv fn sent_bool(body: std.json.Value, key: str) -> bool {
 
 /// The pull request that `body` names, under its project, or under one of the same repository when it names none.
 /// Set `allow_untrusted = true` only for `unlink`, so a user can always remove a previously linked untrusted host.
-priv fn pr_target(fx: FalqRuntime, body: std.json.Value, allow_untrusted: bool = false) -> PrTarget needs { std.sys.Fs } fails { GhError } {
+priv fn pr_target(fx: FalqRuntime, body: std.json.Value, allow_untrusted: bool = false) -> PrTarget needs { store.FalqDb, std.sys.Fs } fails { GhError } {
     // It may be nested, as in an invalidation.
     if sent(body, "reference") is .Some(inner) && inner.is_object() { return pr_target(fx, inner, allow_untrusted)? }
     let t = PrTarget {
@@ -621,7 +621,7 @@ priv fn pr_target(fx: FalqRuntime, body: std.json.Value, allow_untrusted: bool =
     }
     if !is_repository_name(t.repository) { fail GhError { reason: "invalid", detail: "'${t.repository}' is not a repository (owner/name)" } }
     if t.number <= 0i64 { fail GhError { reason: "invalid", detail: "a pull request has a number above 0" } }
-    let projects = std.sync.Shared.with_mutex<store.Store, Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
+    let projects = store.run_store< Vec<store.ProjectRow>>(fx.db) { mut s => s.list_projects() ?? [] }
     for p in projects {
         if !is_local(p) || (!t.project_id.is_empty() && p.id != t.project_id) { continue }
         let id = store.git_repo_identity(p.cwd)
@@ -668,8 +668,8 @@ priv fn end_read(fx: FalqRuntime, key: str) {
     std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st => st.reading.retain { k => k != key } }
 }
 
-priv fn kept_pr(fx: FalqRuntime, t: PrTarget, kind: str) -> Option<store.PrCacheEntry> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Option<store.PrCacheEntry>>(fx.db) { mut s => s.get_pr_cache(t.host, t.repository, t.number, kind) ?? .None }
+priv fn kept_pr(fx: FalqRuntime, t: PrTarget, kind: str) -> Option<store.PrCacheEntry> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<store.PrCacheEntry>>(fx.db) { mut s => s.get_pr_cache(t.host, t.repository, t.number, kind) ?? .None }
 }
 
 /// Whether reading the pull request without what was said about it brings `kind`.
@@ -693,7 +693,7 @@ priv fn refresh_later(scm: std.sync.Shared<std.sync.Mutex<ScmState>>, job: PrJob
 
 /// The `kind` of a pull request as JSON text: what is kept, which is read again behind the answer when it is old, or else
 /// what GitHub says now.
-priv fn read_pr(fx: FalqRuntime, t: PrTarget, kind: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+priv fn read_pr(fx: FalqRuntime, t: PrTarget, kind: str) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
     if kept_pr(fx, t, kind) is .Some(kept) {
         let is_done = kept.payload_json.contains("\"state\":\"closed\"") || kept.payload_json.contains("\"state\":\"merged\"")
         if wall_ms() - kept.updated_at_ms > (if is_done && is_core_kind(kind) { PR_DONE_FRESH_MS } else { PR_FRESH_MS }) {
@@ -733,7 +733,7 @@ priv fn all_checks(fx: FalqRuntime, t: PrTarget, pr: std.json.Value) -> Vec<Chec
 }
 
 /// Reads a pull request from GitHub, keeps every view of it, and tells clients which of those they may hold changed.
-priv fn fetch_pr(fx: FalqRuntime, t: PrTarget, full: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+priv fn fetch_pr(fx: FalqRuntime, t: PrTarget, full: bool) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
     let vars = pr_vars(t)
     vars.push(("headRef", .Text { value: "refs/pull/${t.number}/head" }))
     vars.push(("full", .Plain { value: "${full}" }))
@@ -755,9 +755,9 @@ priv fn fetch_pr(fx: FalqRuntime, t: PrTarget, full: bool) needs { std.sys.Fs, s
     keep_pr(fx, t, views, dig_str(pr, "headRefOid"))
 }
 
-priv fn keep_pr(fx: FalqRuntime, t: PrTarget, views: Vec<(str, str)>, head: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn keep_pr(fx: FalqRuntime, t: PrTarget, views: Vec<(str, str)>, head: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let now_ms = wall_ms()
-    let (news, moved) = std.sync.Shared.with_mutex<store.Store, (Vec<str>, bool)>(fx.db) { mut s =>
+    let (news, moved) = store.run_store< (Vec<str>, bool)>(fx.db) { mut s =>
         let news: Vec<str> = []
         let threads: Vec<store.ThreadRow> = []
         let moved = false
@@ -792,7 +792,7 @@ priv fn keep_pr(fx: FalqRuntime, t: PrTarget, views: Vec<(str, str)>, head: str)
 }
 
 /// Brings what is kept for the branch of a pull request in line with its `PullRequestSummary`. True when it was not.
-priv fn update_branch_pr(mut s: store.Store, t: PrTarget, summary: std.json.Value) -> bool needs { std.sys.Fs } {
+priv fn update_branch_pr(mut s: store.Store, t: PrTarget, summary: std.json.Value) -> bool needs { store.FalqDb, std.sys.Fs } {
     let kind = branch_kind(dig_str(summary, "headBranch"))
     let kept: Option<store.PrCacheEntry> = s.get_pr_cache(t.host, t.repository, 0i64, kind) ?? .None
     let .Some(entry) = kept else { return false }
@@ -806,8 +806,8 @@ priv fn update_branch_pr(mut s: store.Store, t: PrTarget, summary: std.json.Valu
 
 /// Forgets what is kept of a pull request, and tells clients once to read it again. The event names the first of `kinds`, the
 /// views that changed: clients read all they show after any of them.
-priv fn forget_pr(fx: FalqRuntime, t: PrTarget, kinds: [str]) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.invalidate_pr_cache(t.host, t.repository, t.number)).is_ok() }
+priv fn forget_pr(fx: FalqRuntime, t: PrTarget, kinds: [str]) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    store.run_store< ()>(fx.db) { mut s => let _ = (try s.invalidate_pr_cache(t.host, t.repository, t.number)).is_ok() }
     std.sync.Shared.with_mutex<ScmState, ()>(fx.scm) { mut st => let _ = st.retry_at_ms.remove(read_key(t.host, t.repository, t.number)) }
     if !kinds.is_empty() { publish_pr_refreshed(fx, t.as_ref(), kinds[0]) }
 }
@@ -816,24 +816,24 @@ priv fn forget_pr(fx: FalqRuntime, t: PrTarget, kinds: [str]) needs { std.sys.Fs
 
 /// Has the pull request of the branch checked out in `dir` read, when what is known of it is old. Only a branch that was
 /// pushed has one.
-priv fn want_branch_pr(db: std.sync.Shared<std.sync.Mutex<store.Store>>, readers: Option<store.ReaderPool>, scm: std.sync.Shared<std.sync.Mutex<ScmState>>, dir: str, status: store.GitRichStatus) needs { std.sys.Fs, std.sys.Clock } {
+priv fn want_branch_pr(db: store.Store, scm: std.sync.Shared<std.sync.Mutex<ScmState>>, dir: str, status: store.GitRichStatus) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     if status.branch.is_empty() || status.is_default_ref || status.provider_kind != "github" { return }
     let .Some(id) = store.git_repo_identity(dir) else { return }
     let is_pushed = status.has_upstream || (store.git_list_remote_branches(dir) ?? []).any({ b => b == "origin/${status.branch}" })
     if !is_pushed { return }
     let t = PrTarget { host: id.host.lower(), repository: "${id.owner}/${id.name}" }
-    if cached_branch_pr(db, readers, id, status.branch) is .Some(kept) && wall_ms() - kept.updated_at_ms < BRANCH_FRESH_MS { return }
+    if cached_branch_pr(db, id, status.branch) is .Some(kept) && wall_ms() - kept.updated_at_ms < BRANCH_FRESH_MS { return }
     refresh_later(scm, PrJob { host: t.host.clone(), repository: t.repository.clone(), branch: status.branch.clone(), cwd: dir.clone() })
 }
 
 /// Reads the pull request of a branch and keeps it; `.None` when it has none.
-priv fn fetch_branch_pr(fx: FalqRuntime, t: PrTarget, branch: str, cwd: str) -> Option<GitPrWire> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { GhError } {
+priv fn fetch_branch_pr(fx: FalqRuntime, t: PrTarget, branch: str, cwd: str) -> Option<GitPrWire> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { GhError } {
     let (owner, name) = repo_parts(t.repository)
     let data = gh_graphql(fx, t.host, GH_BRANCH, [("owner", .Text { value: owner.clone() }), ("name", .Text { value: name }), ("branch", .Text { value: branch.clone() })], "repository")?
     let found = branch_pr_of(data, owner)
     let json = if found is .Some(pr) { std.json.encode(pr) } else { "null" }
     let now_ms = wall_ms()
-    let is_news = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let is_news = store.run_store< bool>(fx.db) { mut s =>
         let before: Option<store.PrCacheEntry> = s.get_pr_cache(t.host, t.repository, 0i64, branch_kind(branch)) ?? .None
         let _ = (try s.put_pr_cache(store.PrCacheEntry { host: t.host.clone(), repository: t.repository.clone(), number: 0i64, kind: branch_kind(branch), payload_json: json.clone(), updated_at_ms: now_ms })).is_ok()
         if before is .Some(b) { b.payload_json != json } else { json != "null" }
@@ -845,7 +845,7 @@ priv fn fetch_branch_pr(fx: FalqRuntime, t: PrTarget, branch: str, cwd: str) -> 
 }
 
 /// Reads again what was answered from what is kept, until `stop` is set.
-priv fn run_pr_refreshes(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv fn run_pr_refreshes(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     while !is_stopped(stop) {
@@ -855,7 +855,7 @@ priv fn run_pr_refreshes(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, sto
 }
 
 /// Does one waiting job; false when there is none.
-priv fn refresh_next_pr(fx: FalqRuntime) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv fn refresh_next_pr(fx: FalqRuntime) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let next = std.sync.Shared.with_mutex<ScmState, Option<PrJob>>(fx.scm) { mut st =>
         for i in 0u64..st.jobs.len() {
             let key = read_key(st.jobs[i].host, st.jobs[i].repository, st.jobs[i].number, st.jobs[i].branch)
@@ -912,7 +912,7 @@ priv fn diff_page(fx: FalqRuntime, t: PrTarget, commit: str, page: u64) -> str n
 }
 
 /// `PullRequestDiffResult`: the whole patch when GitHub makes one, and otherwise pages of files.
-priv fn read_pr_diff(fx: FalqRuntime, t: PrTarget, commit: str, cursor: str, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+priv fn read_pr_diff(fx: FalqRuntime, t: PrTarget, commit: str, cursor: str, path: str) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
     if !commit.is_empty() && !is_commit_sha(commit) { fail GhError { reason: "invalid", detail: "'${commit}' is not a commit" } }
     let page = if cursor.is_empty() { 0u64 } else { std.num.parse_u64(cursor) ?? 0u64 }
     if !cursor.is_empty() && page == 0u64 { fail GhError { reason: "invalid", detail: "'${cursor}' is no cursor of this diff" } }
@@ -940,7 +940,7 @@ priv fn read_pr_diff(fx: FalqRuntime, t: PrTarget, commit: str, cursor: str, pat
     }
     if path.is_empty() && !at.is_empty() && made.len() <= DIFF_KEEP_BYTES {
         let now_ms = wall_ms()
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+        store.run_store< ()>(fx.db) { mut s =>
             let _ = (try s.put_pr_cache(store.PrCacheEntry { host: t.host.clone(), repository: t.repository.clone(), number: t.number, kind: kind.clone(), payload_json: made.clone(), updated_at_ms: now_ms })).is_ok()
         }
     }

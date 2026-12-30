@@ -632,13 +632,13 @@ pub layer DirectTunnelProcTransport(registry: std.sync.Shared<std.sync.Mutex<Tun
 /// The registry is read under the store mutex, so when a disconnect races a reconnect the last
 /// write still matches the registry.
 pub fn sync_machine_status(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     machine_id: str,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
     let now_ms = std.sys.Clock.wall().ns / 1000000i64
-    let failure = std.sync.Shared.with_mutex<store.Store, str>(db_ref, { mut s =>
+    let failure = store.run_store< str>(db_ref, { mut s =>
         let attached = std.sync.Shared.with_mutex<TunnelRegistry, bool>(registry, { mut r => r.is_attached(machine_id) })
         try {
             let row = store.MachineRow {
@@ -671,16 +671,11 @@ pub fn sync_machine_status(
 
 /// Clears `online` left behind by a previous process for machines reachable only through a tunnel.
 pub fn reset_stale_tunnels(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-    readers: Option<store.ReaderPool>,
+    db_ref: store.Store,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
-    let read = if readers is .Some(rp) && (try rp.list_machines()) is .Ok(found) {
-        Result<Vec<store.MachineRow>, bsqlite.Error>.Ok(found)
-    } else {
-        std.sync.Shared.with_mutex<store.Store, Result<Vec<store.MachineRow>, bsqlite.Error>>(db_ref) { mut s => try s.list_machines() }
-    }
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
+    let read = store.run_store< Result<Vec<store.MachineRow>, sql.Error>>(db_ref) { mut s => try s.list_machines() }
     match read {
         .Ok(rows) => {
             for m in rows {
@@ -777,9 +772,9 @@ pub fn serve_node_tunnel(
     machine_id: str,
     registry: std.sync.Shared<std.sync.Mutex<TunnelRegistry>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } {
     let (fd, buffered) = conn.into_fd()
     defer std.sys.Net.close_quiet(move fd)
     let outbox = std.sync.Channel.new<Vec<u8>>(TUNNEL_OUTBOX)

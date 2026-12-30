@@ -103,12 +103,12 @@ priv fn compiled_ext_snapshot_of(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     force_refresh: bool = false,
-) -> agent.CompiledExtSnapshot needs { std.sys.Fs, std.sys.Clock } {
+) -> agent.CompiledExtSnapshot needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     if !force_refresh && fx.ext_snapshots.current_epoch() > 0u64 {
         return fx.ext_snapshots.snapshot()
     }
     let installed = installed_extensions_v2(fx, "")
-    let active_theme = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+    let active_theme = store.run_store< str>(fx.db) { mut s =>
         (s.get_meta("active_theme") ?? .None) ?? ""
     }
     let _ = sync_ext_snapshot(fx.ext_snapshots, active_theme, installed.view_of())
@@ -579,7 +579,7 @@ pub fn activate_theme_live(
     fx: FalqRuntime,
     theme_id: str,
     appearance: str = "",
-) -> Result<ThemeApplyReply, str> needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> Result<ThemeApplyReply, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let tid = theme_id.trim()
     if tid.is_empty() {
         return .Err("theme id must not be empty")
@@ -628,7 +628,7 @@ pub fn activate_theme_live(
     }
     pw.end_object()
     let patch_str = pw.finish()
-    let merged_settings: Option<str> = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+    let merged_settings: Option<str> = store.run_store< Option<str>>(fx.db) { mut s =>
         let cur = (try s.get_meta(WEB_SETTINGS_KEY)).ok() ?? .None
         let cur_json = cur ?? "{}"
         match protocol.merge_settings_json(cur_json, patch_str) {
@@ -740,7 +740,7 @@ pub fn apply_extensions_live(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     only_id: str = "",
     reason: str = "apply",
-) -> ExtApplyReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> ExtApplyReply needs { store.FalqDb, std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     begin_apply(ext_host)
     defer end_apply(ext_host)
     // Read only now: the caller before this one may have taken long.
@@ -871,7 +871,7 @@ priv fn handle_auth_session_create(
     req: http.Request,
     access_key: str,
     jwt_secret: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let now_ns = std.sys.Clock.wall().ns
     let now_sec = now_ns / 1000000000i64
     let now_ms = now_ns / 1000000i64
@@ -896,7 +896,7 @@ priv fn handle_auth_session_delete(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     if request_cookie(req, SESSION_COOKIE_NAME) is .Some(token) {
         if !fx.sessions.revoke(token) {
             return http.Response.error_json(500u16, "session_error", "failed to revoke browser session")
@@ -907,9 +907,8 @@ priv fn handle_auth_session_delete(
 }
 
 /// How many UI errors each extension reported, for those that did.
-priv fn ext_error_counts(fx: FalqRuntime) -> Map<str, i64> needs { std.sys.Fs } {
-    if fx.readers is .Some(rp) && (try rp.count_ext_ui_errors_by_ext()) is .Ok(counts) { return counts }
-    std.sync.Shared.with_mutex<store.Store, Map<str, i64>>(fx.db) { mut s => s.count_ext_ui_errors_by_ext() ?? Map.new() }
+priv fn ext_error_counts(fx: FalqRuntime) -> Map<str, i64> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Map<str, i64>>(fx.db) { mut s => s.count_ext_ui_errors_by_ext() ?? Map.new() }
 }
 
 /// What `GET /api/v1/extensions?surface=web|mobile|all` answers and the bootstrap carries: all discovered extensions
@@ -918,7 +917,7 @@ priv fn build_extensions_json(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     surface: str = "all",
-) -> str needs { std.sys.Fs, std.sys.Clock } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let installed_v2 = installed_extensions_v2(fx, "")
     let installed_v1 = [e.to_v1() for e in installed_v2]
     let enabled = enabled_extensions(installed_v1.view_of(), decode_plugins(stored_plugin_rows(fx)).view_of())
@@ -1050,7 +1049,7 @@ priv fn handle_ext_apply(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let only_id = ""
     let body_bytes = req.body_bytes()
     if !body_bytes.is_empty() {
@@ -1104,7 +1103,7 @@ priv fn handle_ext_reset(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if !is_safe_ext_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid extension id '${id}'")
     }
@@ -1121,7 +1120,7 @@ priv fn handle_ext_reset(
             st.lifecycles.insert(id.clone(), lc)
         }
     }
-    let _ = std.sync.Shared.with_mutex<store.Store, i64>(fx.db) { mut s =>
+    let _ = store.run_store< i64>(fx.db) { mut s =>
         s.clear_ext_ui_errors(id) ?? 0i64
     }
     let _ = bump_and_broadcast_reload(fx, ext_host, "reset", id)
@@ -1223,7 +1222,7 @@ priv fn handle_ext_rpc(
     fx: FalqRuntime,
     req: http.Request,
     id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let parsed = std.json.Value.parse_bytes(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -1264,7 +1263,7 @@ priv fn handle_ext_http(
     req: http.Request,
     id: str,
     rest: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let installed = installed_extensions(fx, "")
     let grants = user_trust_grants(fx, installed.view_of())
     let target: Option<agent.ExtensionManifest> = .None
@@ -1336,10 +1335,10 @@ priv fn require_kv_cap(fx: FalqRuntime, id: str) -> Result<(), http.Response> ne
     .Err(http.Response.error_json(404u16, "not_found", "extension '${id}' not found"))
 }
 
-priv fn handle_ext_kv_list(fx: FalqRuntime, req: http.Request, id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_ext_kv_list(fx: FalqRuntime, req: http.Request, id: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     if require_kv_cap(fx, id) is .Err(res) { return res }
     let prefix = query_value(req, "prefix")
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<(str, str)>>(fx.db) { mut s =>
+    let rows = store.run_store< Vec<(str, str)>>(fx.db) { mut s =>
         s.plugin_kv_list(id, prefix) ?? []
     }
     let w = std.json.Writer.new()
@@ -1358,9 +1357,9 @@ priv fn handle_ext_kv_list(fx: FalqRuntime, req: http.Request, id: str) -> http.
     json_raw_response(200u16, w.finish())
 }
 
-priv fn handle_ext_kv_get(fx: FalqRuntime, id: str, key: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_ext_kv_get(fx: FalqRuntime, id: str, key: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     if require_kv_cap(fx, id) is .Err(res) { return res }
-    let found = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+    let found = store.run_store< Option<str>>(fx.db) { mut s =>
         s.plugin_kv_get(id, key) ?? .None
     }
     let .Some(raw) = found else {
@@ -1374,7 +1373,7 @@ priv fn handle_ext_kv_get(fx: FalqRuntime, id: str, key: str) -> http.Response n
     json_raw_response(200u16, w.finish())
 }
 
-priv fn handle_ext_kv_put(fx: FalqRuntime, req: http.Request, id: str, key: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_ext_kv_put(fx: FalqRuntime, req: http.Request, id: str, key: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if require_kv_cap(fx, id) is .Err(res) { return res }
     let parsed = std.json.Value.parse_bytes(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
@@ -1384,7 +1383,7 @@ priv fn handle_ext_kv_put(fx: FalqRuntime, req: http.Request, id: str, key: str)
     }
     let now_ms = wall_ms()
     let encoded = val.encode()
-    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let ok = store.run_store< bool>(fx.db) { mut s =>
         s.plugin_kv_set(id, key, encoded, now_ms) ?? false
     }
     if !ok {
@@ -1398,9 +1397,9 @@ priv fn handle_ext_kv_put(fx: FalqRuntime, req: http.Request, id: str, key: str)
     http.Response.json(200u16, OkReply { ok: true })
 }
 
-priv fn handle_ext_kv_delete(fx: FalqRuntime, id: str, key: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_ext_kv_delete(fx: FalqRuntime, id: str, key: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if require_kv_cap(fx, id) is .Err(res) { return res }
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let _ = store.run_store< bool>(fx.db) { mut s =>
         s.plugin_kv_delete(id, key) ?? false
     }
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "ext_kv_updated", std.json.encode(ExtKvUpdatedEvent {
@@ -1411,8 +1410,8 @@ priv fn handle_ext_kv_delete(fx: FalqRuntime, id: str, key: str) -> http.Respons
     http.Response.json(200u16, OkReply { ok: true })
 }
 
-priv fn handle_ext_marks_get(fx: FalqRuntime, id: str, kind: str, entity: str) -> http.Response needs { std.sys.Fs } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.EntityMark>>(fx.db) { mut s =>
+priv fn handle_ext_marks_get(fx: FalqRuntime, id: str, kind: str, entity: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let rows = store.run_store< Vec<store.EntityMark>>(fx.db) { mut s =>
         s.list_entity_marks(kind, entity) ?? []
     }
     let w = std.json.Writer.new()
@@ -1430,7 +1429,7 @@ priv fn handle_ext_marks_get(fx: FalqRuntime, id: str, kind: str, entity: str) -
     json_raw_response(200u16, w.finish())
 }
 
-priv fn handle_ext_marks_put(fx: FalqRuntime, req: http.Request, target: store.EntityMarkKey) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_ext_marks_put(fx: FalqRuntime, req: http.Request, target: store.EntityMarkKey) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if find_installed_extension(fx, target.ext_id).is_none() {
         return http.Response.error_json(404u16, "not_found", "extension '${target.ext_id}' not found")
     }
@@ -1449,7 +1448,7 @@ priv fn handle_ext_marks_put(fx: FalqRuntime, req: http.Request, target: store.E
         value_json: val.encode(),
         updated_at_ms: now_ms,
     }
-    let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let ok = store.run_store< bool>(fx.db) { mut s =>
         s.set_entity_mark(mark.clone()) ?? false
     }
     if !ok {
@@ -1465,8 +1464,8 @@ priv fn handle_ext_marks_put(fx: FalqRuntime, req: http.Request, target: store.E
     http.Response.json(200u16, OkReply { ok: true })
 }
 
-priv fn handle_ext_marks_delete(fx: FalqRuntime, key: store.EntityMarkKey) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+priv fn handle_ext_marks_delete(fx: FalqRuntime, key: store.EntityMarkKey) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let _ = store.run_store< bool>(fx.db) { mut s =>
         s.delete_entity_mark(key.clone()) ?? false
     }
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "marks_updated", std.json.encode(ExtMarksUpdatedEvent {
@@ -1495,7 +1494,7 @@ priv fn handle_ext_errors_report(
     fx: FalqRuntime,
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let parsed = std.json.Value.parse_bytes(req.body_bytes()) catch {
         std.json.Bad { .. } => return http.Response.error_json(400u16, "bad_request", "invalid JSON body")
     }
@@ -1521,7 +1520,7 @@ priv fn handle_ext_errors_report(
         stack: stack,
         created_at_ms: now_wall,
     }
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let _ = store.run_store< bool>(fx.db) { mut s =>
         (try s.record_ext_ui_error(record.clone())).is_ok()
     }
     // Use monotonic clock for crash-window quarantine so wall-clock jumps cannot defeat or trigger it.
@@ -1545,10 +1544,10 @@ priv fn handle_ext_errors_report(
 }
 
 /// `GET /api/v1/extensions/errors?ext_id=...&limit=...`.
-priv fn handle_ext_errors_list(fx: FalqRuntime, req: http.Request) -> http.Response needs { std.sys.Fs } {
+priv fn handle_ext_errors_list(fx: FalqRuntime, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     let ext_id = query_value(req, "ext_id")
     let limit = std.num.parse_i64(query_value(req, "limit")) ?? store.EXT_UI_ERRORS_KEPT
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ExtUiError>>(fx.db) { mut s =>
+    let rows = store.run_store< Vec<store.ExtUiError>>(fx.db) { mut s =>
         s.list_ext_ui_errors(ext_id, limit) ?? []
     }
     let w = std.json.Writer.new()
@@ -1560,8 +1559,8 @@ priv fn handle_ext_errors_list(fx: FalqRuntime, req: http.Request) -> http.Respo
 }
 
 /// `DELETE /api/v1/extensions/{id}/errors`.
-priv fn handle_ext_errors_clear(fx: FalqRuntime, id: str) -> http.Response needs { std.sys.Fs } {
-    let cleared = std.sync.Shared.with_mutex<store.Store, i64>(fx.db) { mut s =>
+priv fn handle_ext_errors_clear(fx: FalqRuntime, id: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
+    let cleared = store.run_store< i64>(fx.db) { mut s =>
         s.clear_ext_ui_errors(id) ?? 0i64
     }
     json_raw_response(200u16, "{\"ok\":true,\"cleared\":${cleared}}")
@@ -1694,7 +1693,7 @@ priv fn handle_ext_core_models(fx: FalqRuntime, action: str) -> http.Response ne
     json_raw_response(200u16, w.finish())
 }
 
-priv fn handle_ext_core_harnesses(fx: FalqRuntime, action: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn handle_ext_core_harnesses(fx: FalqRuntime, action: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     if !action.is_empty() && action != "list" {
         return http.Response.error_json(400u16, "bad_request", "unsupported harnesses action '${action}'; expected 'list'")
     }
@@ -1715,11 +1714,11 @@ priv fn handle_ext_core_scheduler(
     ext_id: str,
     action: str,
     parsed: std.json.Value,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let eff_action = if action.is_empty() { "list" } else { action }
     match eff_action {
         "list" => {
-            let routines = std.sync.Shared.with_mutex<store.Store, Vec<store.RoutineRow>>(fx.db) { mut s =>
+            let routines = store.run_store< Vec<store.RoutineRow>>(fx.db) { mut s =>
                 s.list_routines() ?? []
             }
             let w = std.json.Writer.new()
@@ -1769,7 +1768,7 @@ priv fn handle_ext_core_scheduler(
                 thread_id: json_field_str(parsed, "thread_id").trim(),
                 timezone_offset_min: tz,
             }
-            let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            let saved = store.run_store< bool>(fx.db) { mut s =>
                 (try s.upsert_routine(row.clone())).is_ok()
             }
             if !saved {
@@ -1790,7 +1789,7 @@ priv fn handle_ext_core_scheduler(
             if rid.is_empty() {
                 return http.Response.error_json(400u16, "bad_request", "'id' is required")
             }
-            let deleted = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+            let deleted = store.run_store< bool>(fx.db) { mut s =>
                 s.delete_routine(rid) ?? false
             }
             let w = std.json.Writer.new()
@@ -1813,11 +1812,11 @@ priv fn handle_ext_core_push(
     ext: agent.ExtensionManifestV2,
     action: str,
     parsed: std.json.Value,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let eff_action = if action.is_empty() { "send" } else { action }
     match eff_action {
         "devices" | "list" => {
-            let devices = std.sync.Shared.with_mutex<store.Store, Vec<protocol.PushDevice>>(fx.db) { mut s =>
+            let devices = store.run_store< Vec<protocol.PushDevice>>(fx.db) { mut s =>
                 s.list_push_devices() ?? []
             }
             let w = std.json.Writer.new()
@@ -1838,7 +1837,7 @@ priv fn handle_ext_core_push(
             let force = json_field_bool(parsed, "force", false)
             let now_ms = wall_ms()
             let suppressed = !force && !thread_id.is_empty() && should_suppress_push(ext_host, thread_id, now_ms)
-            let devices = std.sync.Shared.with_mutex<store.Store, Vec<protocol.PushDevice>>(fx.db) { mut s =>
+            let devices = store.run_store< Vec<protocol.PushDevice>>(fx.db) { mut s =>
                 s.list_push_devices() ?? []
             }
             let alert = protocol.PushAlert {
@@ -1878,7 +1877,7 @@ priv fn handle_ext_core_vault(
     ext_id: str,
     action: str,
     parsed: std.json.Value,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let key = json_field_str(parsed, "key").trim()
     let eff_action = if action.is_empty() {
         if key.is_empty() { "list" } else { "get" }
@@ -1888,7 +1887,7 @@ priv fn handle_ext_core_vault(
     match eff_action {
         "list" => {
             let prefix = agent.plugin_vault_key(ext_id, "")
-            let all_keys = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+            let all_keys = store.run_store< Vec<str>>(fx.db) { mut s =>
                 s.vault_list_prefix(prefix) ?? []
             }
             let scoped: Vec<str> = []
@@ -1965,7 +1964,7 @@ priv fn handle_ext_core_vault(
     }
 }
 
-priv fn handle_ext_core_voice(fx: FalqRuntime, action: str) -> http.Response needs { std.sys.Fs } {
+priv fn handle_ext_core_voice(fx: FalqRuntime, action: str) -> http.Response needs { store.FalqDb, std.sys.Fs } {
     if !action.is_empty() && action != "status" {
         return http.Response.error_json(400u16, "bad_request", "unsupported voice action '${action}'; expected 'status'")
     }
@@ -2000,7 +1999,7 @@ priv fn handle_ext_core_service(
     req: http.Request,
     id: str,
     service: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
     if !is_safe_ext_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid extension id '${id}'")
     }
@@ -2048,7 +2047,7 @@ priv fn handle_ext_core_service(
     }
 }
 
-priv fn json_to_sql_val(v: std.json.Value) -> bsqlite.OwnedVal {
+priv fn json_to_sql_val(v: std.json.Value) -> sql.Val {
     match v {
         .Null => .Null
         .Bool { value } => .Int(if value { 1i64 } else { 0i64 })
@@ -2061,26 +2060,28 @@ priv fn json_to_sql_val(v: std.json.Value) -> bsqlite.OwnedVal {
                 if parsed_f is .Some(f) {
                     .Real(f)
                 } else {
-                    .Text(std.bytes.of_str(value.text))
+                    .Text(value.text.clone())
                 }
             }
         }
-        .Str { value } => .Text(std.bytes.of_str(value))
-        _ => .Text(std.bytes.of_str(v.encode()))
+        .Str { value } => .Text(value.clone())
+        _ => .Text(v.encode())
     }
 }
 
-priv fn write_sql_val(mut w: std.json.Writer, v: bsqlite.OwnedVal) {
+priv fn write_sql_val(mut w: std.json.Writer, v: sql.Val) {
     match v {
         .Null => w.null()
+        .Bool(b) => w.bool(b)
         .Int(n) => w.i64(n)
         .Real(f) => w.f64(f)
-        .Text(bs) => w.str(std.text.from_utf8_slice(bs.view_of()) ?? "")
-        .Blob(bs) => w.str(std.enc.hex_str(bs.view_of()))
+        .Text(s) => w.str(s)
+        .Bytes(bs) => w.str(std.enc.hex_str(bs.view_of()))
+        _ => w.null()
     }
 }
 
-priv fn encode_sql_query_reply(mode_str: str, rs: bsqlite.RowSet) -> str {
+priv fn encode_sql_query_reply(mode_str: str, rs: sql.Rows) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", true)
@@ -2088,12 +2089,12 @@ priv fn encode_sql_query_reply(mode_str: str, rs: bsqlite.RowSet) -> str {
     w.key("columns")
     w.begin_array()
     for col in rs.columns {
-        w.str(col.name)
+        w.str(col)
     }
     w.end_array()
     w.key("rows")
     w.begin_array()
-    for row in rs.rows {
+    for row in rs.items {
         w.begin_array()
         for cell in row.vals {
             write_sql_val(mut w, cell)
@@ -2116,16 +2117,6 @@ priv fn encode_sql_exec_reply(mode_str: str, changes: i64, last_rowid: i64) -> s
     w.finish()
 }
 
-priv fn run_optional_db_pragma(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    try {
-        let _ = db.exec(sql)?
-        true
-    } catch {
-        bsqlite.Error.Unsupported => false
-        _ => ?
-    }
-}
-
 /// `POST /api/v1/extensions/{id}/db`: capability-gated (`caps.sqlite`) parameterized SQL `query` / `exec`
 /// enforcing `ext_<sanitized_id>_` table prefixes in `shared` mode or targeting `modes/<sanitized_id>.db`
 /// (WAL + `incremental_vacuum(256)`) in `isolated` mode.
@@ -2134,7 +2125,7 @@ priv fn handle_ext_db(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     req: http.Request,
     id: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     if !is_safe_ext_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid extension id '${id}'")
     }
@@ -2161,11 +2152,11 @@ priv fn handle_ext_db(
     if op != "query" && op != "exec" {
         return http.Response.error_json(400u16, "bad_request", "'op' must be \"query\" or \"exec\"")
     }
-    let sql = json_field_str(parsed, "sql")
-    if sql.trim().is_empty() {
+    let sql_text = json_field_str(parsed, "sql")
+    if sql_text.trim().is_empty() {
         return http.Response.error_json(400u16, "bad_request", "'sql' is required")
     }
-    let params: Vec<bsqlite.OwnedVal> = []
+    let params: Vec<sql.Val> = []
     if parsed.get_view("params") is .Some(pv) {
         let .List { items } = pv else {
             return http.Response.error_json(400u16, "bad_request", "'params' must be a JSON array")
@@ -2177,22 +2168,22 @@ priv fn handle_ext_db(
 
     let mode_str = mode.as_str()
     if mode == .Shared {
-        if agent.validate_shared_ext_sql(sql, id) is .Err(reason) {
+        if agent.validate_shared_ext_sql(sql_text, id) is .Err(reason) {
             return http.Response.error_json(403u16, "forbidden_sql", reason)
         }
         if op == "query" {
-            let res: Result<bsqlite.RowSet, bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<bsqlite.RowSet, bsqlite.Error>>(fx.db) { mut s =>
-                try s.db.query_params(sql, params.view_of())
+            let res: Result<sql.Rows, sql.Error> = store.run_store< Result<sql.Rows, sql.Error>>(fx.db) { mut _s =>
+                try store.db_query(sql_text, params.view_of())
             }
             return match res {
                 .Ok(rs) => json_raw_response(200u16, encode_sql_query_reply(mode_str, rs))
                 .Err(e) => http.Response.error_json(400u16, "sql_error", std.text.show(e))
             }
         }
-        let res: Result<(i64, i64), bsqlite.Error> = std.sync.Shared.with_mutex<store.Store, Result<(i64, i64), bsqlite.Error>>(fx.db) { mut s =>
+        let res: Result<(i64, i64), sql.Error> = store.run_store< Result<(i64, i64), sql.Error>>(fx.db) { mut _s =>
             try {
-                let n = s.db.exec_params(sql, params.view_of())?
-                (n, s.db.last_insert_rowid())
+                let n = store.db_exec(sql_text, params.view_of())?
+                (n, store.db_last_insert_rowid()?)
             }
         }
         return match res {
@@ -2201,8 +2192,8 @@ priv fn handle_ext_db(
         }
     }
 
-    // Isolated mode: `<data_dir>/modes/<sanitized_id>.db` via bsqlite WAL + incremental_vacuum(256).
-    if agent.validate_isolated_ext_sql(sql) is .Err(reason) {
+    // Isolated mode: `<data_dir>/modes/<sanitized_id>.db` via `sql.sqlite.Open` WAL.
+    if agent.validate_isolated_ext_sql(sql_text) is .Err(reason) {
         return http.Response.error_json(403u16, "forbidden_sql", reason)
     }
     let data_dir = std.sync.Shared.with_mutex<ExtHostState, str>(ext_host) { mut st =>
@@ -2213,26 +2204,38 @@ priv fn handle_ext_db(
     if (try std.sys.Fs.make_dir_all(modes_dir)) is .Err(e) {
         return http.Response.error_json(500u16, "storage_error", "cannot create modes directory: ${e.kind}")
     }
-    let db = bsqlite.Database.open_rw(db_path) catch {
-        e => return http.Response.error_json(500u16, "storage_error", "cannot open isolated db: ${std.text.show(e)}")
-    }
-    defer { db.close() }
-    let pragma_err: Result<(), bsqlite.Error> = try {
-        let _ = db.query("PRAGMA journal_mode = WAL")?
-        let _ = run_optional_db_pragma(mut db, "PRAGMA auto_vacuum = INCREMENTAL")?
-        let _ = run_optional_db_pragma(mut db, "PRAGMA incremental_vacuum(256)")?
-    }
-    if pragma_err is .Err(e) {
-        return http.Response.error_json(500u16, "storage_error", "cannot configure isolated db pragmas: ${std.text.show(e)}")
-    }
     if op == "query" {
-        return match try db.query_params(sql, params.view_of()) {
+        let res: Result<sql.Rows, sql.Error> = try {
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                let _ = (try sql.sqlite.Sqlite.pragma_exec("auto_vacuum = INCREMENTAL")).is_ok()
+                let _ = (try sql.sqlite.Sqlite.pragma_exec("incremental_vacuum(256)")).is_ok()
+                match sql.Db.run(.Auto, .Query, sql_text, params.view_of(), 0u64)? {
+                    .Rows { rows } => rows
+                    .Exec { .. } => sql.Rows { columns: [], items: [] }
+                }
+            }
+        }
+        return match res {
             .Ok(rs) => json_raw_response(200u16, encode_sql_query_reply(mode_str, rs))
             .Err(e) => http.Response.error_json(400u16, "sql_error", std.text.show(e))
         }
     }
-    match try db.exec_params(sql, params.view_of()) {
-        .Ok(changes) => json_raw_response(200u16, encode_sql_exec_reply(mode_str, changes, db.last_insert_rowid()))
+    let exec_res: Result<(i64, i64), sql.Error> = try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            let _ = (try sql.sqlite.Sqlite.pragma_exec("auto_vacuum = INCREMENTAL")).is_ok()
+            let _ = (try sql.sqlite.Sqlite.pragma_exec("incremental_vacuum(256)")).is_ok()
+            sql.tx_with(.Immediate) { mut tx =>
+                let changes = match sql.Db.run(.In(tx.id()), .Exec, sql_text, params.view_of(), 0u64)? {
+                    .Exec { changes } => changes
+                    .Rows { .. } => 0i64
+                }
+                let rowid = sql.sqlite.Sqlite.last_insert_rowid()?
+                (changes, rowid)
+            }?
+        }
+    }
+    match exec_res {
+        .Ok((changes, rowid)) => json_raw_response(200u16, encode_sql_exec_reply(mode_str, changes, rowid))
         .Err(e) => http.Response.error_json(400u16, "sql_error", std.text.show(e))
     }
 }
@@ -2338,7 +2341,7 @@ pub layer FalqExtApi(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     access_key: str,
     jwt_secret: str,
-): http.App needs { http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): http.App needs { store.FalqDb, http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         register_ext_routes(mut b, .Buffer)?
@@ -2359,7 +2362,7 @@ pub fn handle_falq_ext_request(
     access_key: str,
     jwt_secret: str,
     mut req: http.Request,
-) -> http.Response needs { http.App, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
+) -> http.Response needs { store.FalqDb, http.App, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
         match req.route_id {
             ROUTE_EXT_AUTH_CREATE => {
                 let fx = FalqRuntime.from_cell(cell)

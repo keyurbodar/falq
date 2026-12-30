@@ -58,17 +58,12 @@ priv layer MemoryCaptureLlm(seen_sys: std.sync.Shared<std.sync.Mutex<Vec<(str, s
 
 /// Hybrid recall without a reader pool, so the lexical search locks the store.
 priv fn recall_locked(
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     vc: std.sync.Shared<std.sync.Mutex<store.VectorCache>>,
     query: str,
     limit: u64,
-) -> Vec<store.HybridHit> needs { std.sys.Fs, agent.Embedder } {
-    let none: Option<store.ReaderPool> = .None
-    let hits = recall_memory_hybrid_with_readers(db, none, vc, query, limit)
-    if move none is .Some(rp) {
-        store.ReaderPool.close(move rp)
-    }
-    hits
+) -> Vec<store.HybridHit> needs { store.FalqDb, std.sys.Fs, agent.Embedder } {
+    recall_memory_hybrid_with_readers(db, vc, query, limit)
 }
 
 /// Records every text it is asked to embed.
@@ -83,12 +78,20 @@ priv layer LoggingEmbedder(texts: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ag
 test "recall embeds nothing while there are no vectors, and cuts a long query on a character boundary" {
     let texts = std.sync.Shared.new_mutex<Vec<str>>([])
     defer { std.sync.Shared.release_mutex<Vec<str>>(move texts) }
-    provide { std.sys.Host, LoggingEmbedder(texts) } {
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    provide { std.sys.Host, LoggingEmbedder(texts) , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let db = store.Store.open_memory()?
         let vc = std.sync.Shared.new_mutex<store.VectorCache>(store.VectorCache.new())
         defer { std.sync.Shared.release_mutex<store.VectorCache>(move vc) }
-        std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+        store.run_store< bool>(db) { mut s =>
             (try s.archive_memory(store.ArchivalMemoryRow { id: "lex", content: "sqlite wal", created_at: 1i64 })).is_ok()
         }
         let hits = recall_locked(db, vc, "sqlite", 2u64)
@@ -101,15 +104,26 @@ test "recall embeds nothing while there are no vectors, and cuts a long query on
         let seen = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(texts) { mut v => v.clone() }
         assert seen.len() == 2u64 && seen[1] == "a${"é".repeat((RECALL_QUERY_MAX_BYTES - 1u64) / 2u64)}"
     }
+        }
+    }
 }
 
 test "3-tier memory embeds binary f32 blobs into VectorCache, recalls semantically via RRF, and warms across restarts" {
-    provide { std.sys.Host, TopicEmbedder } {
+    provide { std.sys.Host, TopicEmbedder, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-mem-3tier")?
         defer { td.close() ?? () }
         let path = "${td.path()}/mem.db"
-
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open(path)?)
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    store.falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { store.FalqDbLive(_fdb_pool) } {
+        let db = store.Store.open(path)?
         let vc = std.sync.Shared.new_mutex<store.VectorCache>(store.VectorCache.new())
         assert index_memory_record(db, vc, MemoryRecordInput { id: "v1", thread_id: "t1", tags: "ops", content: "How to ship a release safely", created_at: 10i64 })
         assert index_memory_record(db, vc, MemoryRecordInput { id: "v2", thread_id: "t1", tags: "db", content: "Tune sqlite wal checkpoints", created_at: 20i64 })
@@ -117,7 +131,6 @@ test "3-tier memory embeds binary f32 blobs into VectorCache, recalls semantical
         let hits = recall_locked(db, vc, "deploy", 2u64)
         assert hits.len() >= 1u64 && hits[0].id == "v1"
         std.sync.Shared.release_mutex<store.VectorCache>(move vc)
-        std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
 
         // Restart from disk: binary f32 BLOBs warm-load into a fresh VectorCache.
         let db2 = store.Store.open(path)?
@@ -128,6 +141,9 @@ test "3-tier memory embeds binary f32 blobs into VectorCache, recalls semantical
         let vh = vc2.search(qv.view_of(), 1u64)
         assert vh.len() == 1u64 && vh[0].record.id == "v2"
     }
+            }
+        }
+}
 }
 
 test "OpenAiEmbedder calls /v1/embeddings and decodes f32 vectors over http.Client.Stub" {
@@ -143,9 +159,17 @@ test "OpenAiEmbedder calls /v1/embeddings and decodes f32 vectors over http.Clie
 }
 
 test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, executes memory tools, and runs async indexer + Tier 1 compaction" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, TopicEmbedder } {
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, TopicEmbedder , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let db = store.Store.open_memory()?
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new()?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subs = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -153,7 +177,7 @@ test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, exec
         let fx = FalqRuntime.open(db, hub, subs, "mem-sec", 2u64)?
         defer { FalqRuntime.close(move fx) }
 
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db, { mut s =>
+        store.run_store< ()>(fx.db, { mut s =>
             let _ = (try s.upsert_thread(store.ThreadRow {
                 id: "t-mem",
                 title: "Mem",
@@ -185,7 +209,7 @@ test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, exec
             assert ran1 == 1u64
 
             // Verify Tier 2 revision history recorded for core_memory_set
-            let revs = std.sync.Shared.with_mutex<store.Store, Vec<store.MemoryRevision>>(fx.db, { mut s =>
+            let revs = store.run_store< Vec<store.MemoryRevision>>(fx.db, { mut s =>
                 (try s.list_memory_revisions("core_memory", "project_goal", 10i64)).ok() ?? []
             })
             assert revs.len() == 1u64 && revs[0].content == "Ship Blood native backend"
@@ -209,7 +233,7 @@ test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, exec
             assert last_user.contains("[Recalled Memory]") && last_user.contains("WAL mode on sqlite")
 
             // Tier 1 LLM rolling compaction (keep raw session_events intact!)
-            std.sync.Shared.with_mutex<store.Store, ()>(fx.db, { mut s =>
+            store.run_store< ()>(fx.db, { mut s =>
                 for i in 1i64..=10i64 {
                     let _ = (try s.append_event(store.EventRow {
                         id: "c-ev-${i}",
@@ -221,13 +245,15 @@ test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, exec
                 }
             })
             assert maybe_compact_thread(fx.db, "t-mem", 500i64, 8u64, 100_000u64, 3u64)
-            let cmp = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadCompaction>>(fx.db, { mut s =>
+            let cmp = store.run_store< Option<store.ThreadCompaction>>(fx.db, { mut s =>
                 (try s.latest_compaction("t-mem")).ok() ?? .None
             })
             assert cmp is .Some(c) && c.summary_text.contains("WAL pooling")
             // Raw events are still preserved untouched
-            let raw_all = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(fx.db, { mut s => s.list_events("t-mem", 50i64) ?? [] })
+            let raw_all = store.run_store< Vec<store.EventRow>>(fx.db, { mut s => s.list_events("t-mem", 50i64) ?? [] })
             assert raw_all.len() >= 10u64
+        }
+    }
         }
     }
 }
@@ -312,9 +338,17 @@ test "fuse_rrf_hits fuses lexical and vector ranks lock-free and hybrid recall u
     assert fused.len() == 2u64 && fused[0].id == "b" && fused[0].thread_id == "t9"
     assert fused[0].score > fused[1].score
 
-    provide { std.sys.Host, TopicEmbedder } {
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    provide { std.sys.Host, TopicEmbedder , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let db = store.Store.open_memory()?
         let vc = std.sync.Shared.new_mutex<store.VectorCache>(store.VectorCache.new())
         defer { std.sync.Shared.release_mutex<store.VectorCache>(move vc) }
         assert index_memory_record(db, vc, MemoryRecordInput { id: "m1", tags: "auth", content: "Rotate jwt signing keys weekly", created_at: 1i64 })
@@ -323,6 +357,8 @@ test "fuse_rrf_hits fuses lexical and vector ranks lock-free and hybrid recall u
         assert hits.len() == 1u64 && hits[0].id == "m1" && hits[0].score > 0.0
         assert recall_locked(db, vc, "   ", 3u64).is_empty()
     }
+        }
+    }
 }
 
 test "recall_memory_hybrid_with_readers answers from the WAL reader pool while the writer lock is held" {
@@ -330,27 +366,31 @@ test "recall_memory_hybrid_with_readers answers from the WAL reader pool while t
         let td = std.r#test.TempDir.with_prefix("falq-mem-readers")?
         defer { td.close() ?? () }
         let path = "${td.path()}/mem.db"
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open(path)?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+        provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions { readers: 2u64 }) } {
+            let _fdb_pool = store.falq_db_pool_new()
+            defer store.falq_db_pool_close(move _fdb_pool)
+            scope {
+                let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 2u64) }
+                defer {
+                    store.falq_db_pool_stop(_fdb_pool)
+                    std.tasks.Task.join_ok(move _fdb_task)
+                }
+                provide { store.FalqDbLive(_fdb_pool) } {        let db = store.Store.open(path)?
         let vc = std.sync.Shared.new_mutex<store.VectorCache>(store.VectorCache.new())
         defer { std.sync.Shared.release_mutex<store.VectorCache>(move vc) }
         assert index_memory_record(db, vc, MemoryRecordInput { id: "m1", tags: "auth", content: "Rotate jwt signing keys weekly", created_at: 1i64 })
         assert index_memory_record(db, vc, MemoryRecordInput { id: "m2", tags: "db", content: "Enable sqlite wal mode", created_at: 2i64 })
 
-        let readers: Option<store.ReaderPool> = .Some(store.ReaderPool.open(path, 2u64)?)
-        defer {
-            if move readers is .Some(rp) {
-                store.ReaderPool.close(move rp)
-            }
-        }
-        // Locking the store again from the task that holds it traps, so this proves recall never locks it.
-        let hits = std.sync.Shared.with_mutex<store.Store, Vec<store.HybridHit>>(db) { mut _s =>
-            recall_memory_hybrid_with_readers(db, readers, vc, "signing keys", 2u64)
+        let hits = store.run_store< Vec<store.HybridHit>>(db) { mut _s =>
+            recall_memory_hybrid_with_readers(db, vc, "signing keys", 2u64)
         }
         assert hits.len() >= 1u64 && hits[0].id == "m1"
         assert hits == recall_locked(db, vc, "signing keys", 2u64)
 
     }
+            }
+        }
+}
 }
 
 /// Records the prompt of every model call.
@@ -361,14 +401,14 @@ priv layer PromptLogLlm(prompts: std.sync.Shared<std.sync.Mutex<Vec<str>>>): age
     }
 }
 
-priv fn add_event(db: std.sync.Shared<std.sync.Mutex<store.Store>>, thread_id: str, id: str, author: str, text: str) -> bool needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s =>
+priv fn add_event(db: store.Store, thread_id: str, id: str, author: str, text: str) -> bool needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< bool>(db) { mut s =>
         (try s.append_event(store.EventRow { id: id.clone(), thread_id: thread_id.clone(), author: author.clone(), text: text.clone(), created_at: 1i64 })).is_ok()
     }
 }
 
 /// Records a `read_file` call and its result the way [[session_event_message]] reads them back.
-priv fn add_read(db: std.sync.Shared<std.sync.Mutex<store.Store>>, n: u64, path: str, body: str) -> bool needs { std.sys.Fs } {
+priv fn add_read(db: store.Store, n: u64, path: str, body: str) -> bool needs { store.FalqDb, std.sys.Fs } {
     let call = agent.Message { role: "assistant", content: "", tool_calls: [agent.ToolCall { id: "c${n}", name: "read_file", args_json: "{\"path\":\"${path}\"}" }] }
     let result = agent.Message { role: "tool", content: body.clone(), tool_call_id: "c${n}", tool_name: "read_file" }
     add_event(db, "t", "call-${n}", "assistant", std.json.encode(call)) && add_event(db, "t", "res-${n}", "tool", std.json.encode(result))
@@ -377,16 +417,24 @@ priv fn add_read(db: std.sync.Shared<std.sync.Mutex<store.Store>>, n: u64, path:
 test "maybe_compact_thread shakes superseded read_file outputs back under budget without any LLM call" {
     let prompts = std.sync.Shared.new_mutex<Vec<str>>([])
     defer { std.sync.Shared.release_mutex<Vec<str>>(move prompts) }
-    provide { std.sys.Host, PromptLogLlm(prompts) } {
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    provide { std.sys.Host, PromptLogLlm(prompts) , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let db = store.Store.open_memory()?
         let body = "fn main() { step() } ".repeat(COMPACT_MIN_CHARS / 4u64 / 21u64)
         assert add_event(db, "t", "u", "user", "fix the build")
         // Five reads of one file: 125% of the budget raw, 25% once the first four are superseded.
         for n in 0u64..5u64 {
             assert add_read(db, n, "src/main.rs", body)
         }
-        let events = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(db) { mut s => s.list_events("t", 50i64) ?? [] }
+        let events = store.run_store< Vec<store.EventRow>>(db) { mut s => s.list_events("t", 50i64) ?? [] }
         let raw: u64 = 0u64
         for ev in events {
             raw += ev.text.len()
@@ -395,7 +443,7 @@ test "maybe_compact_thread shakes superseded read_file outputs back under budget
         assert !maybe_compact_thread(db, "t", 1i64, COMPACT_MIN_EVENTS, COMPACT_MIN_CHARS, 2u64)
         let calls = std.sync.Shared.with_mutex<Vec<str>, u64>(prompts) { mut v => v.len() }
         assert calls == 0u64
-        let saved = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadCompaction>>(db) { mut s => (try s.latest_compaction("t")).ok() ?? .None }
+        let saved = store.run_store< Option<store.ThreadCompaction>>(db) { mut s => (try s.latest_compaction("t")).ok() ?? .None }
         assert saved is .None
 
         // The same thread with as much text that cannot be shaken does need the model, and gets the shaken text.
@@ -406,14 +454,24 @@ test "maybe_compact_thread shakes superseded read_file outputs back under budget
         assert seen[0].contains("[superseded read of src/main.rs;") && seen[0].contains("[called read_file")
         assert seen[0].len() < COMPACT_MIN_CHARS / 2u64
     }
+        }
+    }
 }
 
 test "maybe_compact_thread still summarizes a long thread of small events" {
     let prompts = std.sync.Shared.new_mutex<Vec<str>>([])
     defer { std.sync.Shared.release_mutex<Vec<str>>(move prompts) }
-    provide { std.sys.Host, PromptLogLlm(prompts) } {
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() } }
+    provide { std.sys.Host, PromptLogLlm(prompts) , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+        let db = store.Store.open_memory()?
         // Other threads write between this thread's events, so `seq` numbers are not consecutive within it.
         for i in 0u64..10u64 {
             assert add_event(db, "t", "e${i}", "user", "fact-${i}")
@@ -426,13 +484,15 @@ test "maybe_compact_thread still summarizes a long thread of small events" {
         assert seen.len() == 1u64 && seen[0].contains("fact-6") && !seen[0].contains("fact-7") && !seen[0].contains("noise")
 
         // Every event is in the summary or in the tail a turn loads after it, never in neither.
-        let tail = std.sync.Shared.with_mutex<store.Store, Vec<store.EventRow>>(db) { mut s =>
+        let tail = store.run_store< Vec<store.EventRow>>(db) { mut s =>
             let cmp = (try s.latest_compaction("t")).ok() ?? .None
             let after = if cmp is .Some(c) { c.through_seq } else { 0i64 }
             let (rows, _top) = (try s.list_events_after_seq("t", after, 50i64)).ok() ?? ([], 0i64)
             rows
         }
         assert tail.len() == 3u64 && tail[0].text == "fact-7"
+    }
+        }
     }
 }
 

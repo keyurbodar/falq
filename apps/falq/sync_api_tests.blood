@@ -1,14 +1,22 @@
 namespace falq
 
 test "multi-device sync: thread read watermark, presence suppression, pairing single-use, push CRUD, and Lua UI" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-sync")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let shared = store.Store.open_memory()?
+        store.run_store< ()>(shared) { mut _s => store.converge_ext_schema()? }
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-sync")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -41,7 +49,7 @@ test "multi-device sync: thread read watermark, presence suppression, pairing si
             updated_at: 1000i64,
             unread: true,
         }
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = try s.upsert_thread(t) }
+        store.run_store< ()>(fx.db) { mut s => let _ = try s.upsert_thread(t) }
 
         // Seed an Option C Lua UI extension
         let ext_dir = "${agent.extensions_dir(home)}/status-card"
@@ -148,17 +156,27 @@ end
             assert act_reply.ok && act_reply.tree.nodes.len() == 1u64 && act_reply.tree.nodes[0].text == "shipped"
         }
     }
+        }
+    }
 }
 
 test "voice transcribe and speak endpoints validate input, return structured 400/503 problem JSON, and resolve vault/env keys" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-voice")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let shared = store.Store.open_memory()?
+        store.run_store< ()>(shared) { mut _s => store.converge_ext_schema()? }
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-voice")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -235,17 +253,27 @@ test "voice transcribe and speak endpoints validate input, return structured 400
         let .Ok(decoded) = decode_quic_frames(mut buf) else { assert false; return }
         assert decoded.len() == 1u64 && (std.text.from_utf8_slice(decoded[0].view_of()) ?? "") == "cbor-payload"
     }
+        }
+    }
 }
 
 test "sync eta phone HTTP bridge: capabilities registration, reverse RPC poll & reply, and bearer auth enforcement" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-phone-http")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let shared = store.Store.open_memory()?
+        store.run_store< ()>(shared) { mut _s => store.converge_ext_schema()? }
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-phone")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -293,7 +321,7 @@ test "sync eta phone HTTP bridge: capabilities registration, reverse RPC poll & 
                 args_json: "{\"include_screenshot\":false}",
                 created_at_ms: wall_ms(),
             }
-            std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+            store.run_store< ()>(fx.db) { mut s =>
                 let _ = try s.send_workflow_mail("phone:req:pixel-9", "phone_rpc_req", std.json.encode(queued_req), wall_ms())
             }
             let poll1 = srv.call(http.TestReq.get("/api/v1/phone/rpc/poll?device_id=pixel-9").bearer(EXT_TEST_KEY))
@@ -324,10 +352,21 @@ test "sync eta phone HTTP bridge: capabilities registration, reverse RPC poll & 
             assert srv.call(http.TestReq.post("/api/v1/phone/rpc/reply").bearer(EXT_TEST_KEY).body_text("{\"request_id\":\"\",\"ok\":true}")).status == 400u16
         }
     }
+        }
+    }
 }
 
 test "ext mika core service proxy enforces capabilities and returns structured JSON for all 6 services" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-core-proxy")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -366,9 +405,8 @@ kind = "plugin"
 kv = true
 """)?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let shared = store.Store.open_memory()?
+        store.run_store< ()>(shared) { mut _s => store.converge_ext_schema()? }
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-core")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -470,10 +508,21 @@ kv = true
             assert t_voice.contains("\"transcribe_configured\":true") && t_voice.contains("\"groq\"") && !t_voice.contains("gsk_unit_test")
         }
     }
+        }
+    }
 }
 
 test "local-sync snapshot roundtrip, /app/{id} HTML shell, /api/v1/mobile/latest, multi-route pairing, and falq pair CLI" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-wave2c")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -508,9 +557,8 @@ kind = "plugin"
 kv = true
 """)?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let shared = store.Store.open_memory()?
+        store.run_store< ()>(shared) { mut _s => store.converge_ext_schema()? }
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w2c")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -630,5 +678,7 @@ kv = true
         assert parse_pair_cli_args(["--bogus"]).is_err()
         let inst = format_pair_offline_instructions("https://falq.local:4243/")
         assert inst.contains("falq://pair?url=https%3A%2F%2Ffalq.local%3A4243&token=<token>")
+    }
+        }
     }
 }

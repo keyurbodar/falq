@@ -1,10 +1,10 @@
 /// Behavior of entity marks, the UI error ring and browser sessions.
 namespace store
 
-priv fn ext_store() -> Store needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+priv fn ext_store() -> Store needs { FalqDb, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     let st = Store.open_memory()?
     errdefer Store.close(move st)
-    converge_ext_schema(mut st.db)?
+    converge_ext_schema()?
     st
 }
 
@@ -22,20 +22,40 @@ priv fn mark_shape(marks: [EntityMark]) -> str {
 }
 
 test "converge_ext_schema repeats safely and keeps what is stored" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = ext_store()?
         defer Store.close(move st)
         assert st.set_entity_mark(mark("t", "a", "k", "1"))?
         st.record_ext_ui_error(ExtUiError { ext_id: "a", message: "boom" })?
         let token = st.create_browser_session(0i64, 10i64)?
-        converge_ext_schema(mut st.db)?
+        converge_ext_schema()?
         assert st.list_entity_marks("thread", "t")?.len() == 1u64 && st.list_ext_ui_errors("a")?.len() == 1u64
         assert st.verify_browser_session(token, 1i64)?
+    }
+        }
     }
 }
 
 test "marks belong to one extension on one entity, are replaced by key and go with the extension" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = ext_store()?
         defer Store.close(move st)
         assert st.set_entity_mark(mark("t1", "b", "badge", "\"new\""))?
@@ -52,10 +72,21 @@ test "marks belong to one extension on one entity, are replaced by key and go wi
         assert st.delete_entity_marks_for_ext("a")? == 3i64
         assert mark_shape(st.list_entity_marks("thread", "t1")?) == "b/badge=\"new\"" && st.list_entity_marks("thread", "t2")?.is_empty()
     }
+        }
+    }
 }
 
 test "a mark with a missing part, a value that is not JSON or too much text is refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = ext_store()?
         defer Store.close(move st)
         let long = "x".repeat(ENTITY_MARK_MAX_VALUE_BYTES)
@@ -64,25 +95,47 @@ test "a mark with a missing part, a value that is not JSON or too much text is r
         }
         assert st.list_entity_marks("thread", "t")?.is_empty()
     }
+        }
+    }
 }
 
 test "an extension at its cap can change its marks but add none, and another can still add" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = ext_store()?
         defer Store.close(move st)
-        st.db.transaction_immediate { mut db =>
+        db_tx { _ =>
             for i in 0i64..ENTITY_MARKS_MAX_PER_EXT {
-                let _ = db.exec("INSERT INTO entity_marks VALUES ('thread', 't${i}', 'a', 'k', '1', 0)")?
+                let _ = db_exec("INSERT INTO entity_marks VALUES ('thread', 't${i}', 'a', 'k', '1', 0)")?
             }
         }?
         assert !st.set_entity_mark(mark("new", "a", "k", "1"))? && st.set_entity_mark(mark("t1", "a", "k", "2"))?
         assert mark_shape(st.list_entity_marks("thread", "t1")?) == "a/k=2" && st.set_entity_mark(mark("new", "b", "k", "1"))?
         assert st.delete_entity_mark(thread_mark("t2", "a", "k"))? && st.set_entity_mark(mark("new", "a", "k", "1"))?
     }
+        }
+    }
 }
 
 test "only the latest 100 errors of each extension are kept, and long ones are cut at a character" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = ext_store()?
         defer Store.close(move st)
         let first = ExtUiError { ext_id: "b", bundle_hash: "h", surface: "chat.composer", message: "only", stack: "at x", created_at_ms: 7i64 }
@@ -101,16 +154,27 @@ test "only the latest 100 errors of each extension are kept, and long ones are c
         assert cut[0].message.len() == EXT_UI_ERROR_MAX_BYTES && cut[0].stack.len() == EXT_UI_ERROR_MAX_BYTES - 1u64
         assert st.clear_ext_ui_errors("a")? == 100i64 && st.list_ext_ui_errors("a")?.is_empty() && st.list_ext_ui_errors("b")?.len() == 1u64
     }
+        }
+    }
 }
 
 test "a browser session opens with its token until it expires or is revoked, and the token is not stored" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = falq_db_pool_new()
+        defer falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { FalqDbLive(_fdb_pool) } {
         let st = ext_store()?
         defer Store.close(move st)
         let (token, other) = (st.create_browser_session(1_000i64, 500i64)?, st.create_browser_session(1_000i64, 5_000i64)?)
         assert token.len() == 64u64 && token != other
-        let stored = st.db.query("SELECT token_hash FROM browser_sessions ORDER BY expires_at_ms")?
-        let hash = val_text(stored.rows[0].vals[0])
+        let stored = db_query("SELECT token_hash FROM browser_sessions ORDER BY expires_at_ms")?
+        let hash = val_text(stored.items[0].vals[0])
         assert hash == sha256_hex(std.bytes.of_str(token)) && hash != token
         // Who reads the database cannot use what it holds.
         for forged in [hash, "", "x", token[0u64..63u64].clone()] {
@@ -123,5 +187,7 @@ test "a browser session opens with its token until it expires or is revoked, and
         assert st.prune_expired_browser_sessions(1_499i64)? == 0i64 && st.prune_expired_browser_sessions(1_500i64)? == 1i64
         // A revoked session stays revoked until it would have expired.
         assert !st.verify_browser_session(other, 1_001i64)? && st.prune_expired_browser_sessions(6_000i64)? == 1i64
+    }
+        }
     }
 }

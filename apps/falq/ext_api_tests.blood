@@ -98,14 +98,22 @@ export default definePlugin({
 }
 
 test "POST/DELETE /api/v1/auth/session issues HttpOnly SameSite=Strict cookie accepted by FalqExchange and revoked on DELETE" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-auth")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
         std.sys.Fs.make_dir_all(home)?
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let shared = store.Store.open_memory()?
+        store.run_store< ()>(shared) { mut _s => store.converge_ext_schema()? }
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-auth")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -161,10 +169,21 @@ test "POST/DELETE /api/v1/auth/session issues HttpOnly SameSite=Strict cookie ac
             assert after_logout.status == 401u16
         }
     }
+        }
+    }
 }
 
 test "FalqExtApi fullstack bridge: list, apply, immutable UI assets, traversal/symlink refusal, RPC, HTTP header stripping, KV, Marks, Errors & 3-crash auto-quarantine" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-bridge")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -174,9 +193,8 @@ test "FalqExtApi fullstack bridge: list, apply, immutable UI assets, traversal/s
         let _ = write_demo_fullstack_ext(home, "demo-ext", true, true)?
         let _ = write_demo_fullstack_ext(home, "no-caps", false, false)?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let shared = store.Store.open_memory()?
+        store.run_store< ()>(shared) { mut _s => store.converge_ext_schema()? }
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-bridge")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -355,10 +373,21 @@ test "FalqExtApi fullstack bridge: list, apply, immutable UI assets, traversal/s
             assert caught.frames.any { f => f.event == "marks_updated" }
         }
     }
+        }
+    }
 }
 
 test "falq ext CLI new/info/check/apply/errors/reset and agent ext_* tools refuse workspace cap escalation" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-cli-tools")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -375,9 +404,8 @@ test "falq ext CLI new/info/check/apply/errors/reset and agent ext_* tools refus
         }
 
         // Agent ext_* tools: allow user-scoped creation/check/errors, refuse workspace vault/ui_replace escalation!
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let shared = store.Store.open_memory()?
+        store.run_store< ()>(shared) { mut _s => store.converge_ext_schema()? }
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-tools")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -436,10 +464,21 @@ test "falq ext CLI new/info/check/apply/errors/reset and agent ext_* tools refus
         let fallback = resolve_ext_verify_script()
         assert fallback is .Some(p2) && std.path.is_abs(p2) && p2.ends_with("/scripts/falq_ext_verify.mjs")
     }
+        }
+    }
 }
 
 test "an extension that config.toml switches on again builds, and applies from two places take turns" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-again")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -466,18 +505,19 @@ test "an extension that config.toml switches on again builds, and applies from t
         }
         assert one.ok && two.ok && one.epoch != two.epoch
     }
+        }
+    }
 }
 
 /// What the watcher of extensions does when a file changed.
-priv fn apply_from_cell(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>) -> ExtApplyReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn apply_from_cell(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>) -> ExtApplyReply needs { store.FalqDb, std.sys.Fs, std.sys.Process, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     apply_extensions_live(fx, ext_host, "", "watch")
 }
 
-priv fn ext_test_runtime(home: str, config: str) -> FalqRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
-    let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-    defer { std.sync.Shared.release_mutex_with<store.Store>(move db, { move s => s.close() }) }
+priv fn ext_test_runtime(home: str, config: str) -> FalqRuntime needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.sys.IoError, sql.Error } {
+    let db = store.Store.open_memory()?
     let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-again")?)
     defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
     let subs = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -486,7 +526,16 @@ priv fn ext_test_runtime(home: str, config: str) -> FalqRuntime needs { std.sys.
 }
 
 test "v2 extensions API: ?surface=web|mobile|all filtering, /app/{id}/manifest.webmanifest, and /db shared & isolated SQLite" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None } {
+    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-v2-api")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -551,9 +600,8 @@ sqlite = true
         std.sys.Fs.make_dir_all("${no_sql_dir}")?
         std.sys.write_text("${no_sql_dir}/extension.toml", "id = \"kv-only\"\nname = \"KV Only\"\napi = \"2.0\"\nkind = \"plugin\"\n[caps]\nkv = true\n")?
 
-        let shared = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
-        defer { std.sync.Shared.release_mutex_with<store.Store>(move shared, { move s => s.close() }) }
-        std.sync.Shared.with_mutex<store.Store, ()>(shared) { mut s => store.converge_ext_schema(mut s.db)? }
+        let shared = store.Store.open_memory()?
+        store.run_store< ()>(shared) { mut _s => store.converge_ext_schema()? }
         let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-v2")?)
         defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
         let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
@@ -647,6 +695,8 @@ sqlite = true
             assert std.sys.Fs.exists("${data_dir}/modes/notes_app.db")?
             // ATTACH is rejected even in isolated mode.
             assert srv.call(http.TestReq.post("/api/v1/extensions/notes-app/db").header("Content-Type", "application/json").body_text("{\"op\":\"exec\",\"sql\":\"ATTACH DATABASE '/tmp/x.db' AS x\"}").bearer(EXT_TEST_KEY)).status == 403u16
+        }
+    }
         }
     }
 }

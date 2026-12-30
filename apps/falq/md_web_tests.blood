@@ -323,25 +323,45 @@ test "falq skills read styles the body for a terminal, unless it is told not to"
 }
 
 test "a stored plan carries its title, without the secrets in it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t")
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(fx.db) { mut s => try s.upsert_durable_turn(store.DurableTurnRow { id: "u", thread_id: "t", op_id: "u", phase: "running", prompt: "p", created_at: 1i64 }) }?
+        store.run_store< Result<(), sql.Error>>(fx.db) { mut s => try s.upsert_durable_turn(store.DurableTurnRow { id: "u", thread_id: "t", op_id: "u", phase: "running", prompt: "p", created_at: 1i64 }) }?
         store_items(fx.db, fx.telemetry.logs, fx.scrubber, "t", [
             store.TurnItemRow { kind: "proposed_plan", ..bare_item("u", "plan1", "Intro\n\n# Use *the* \"key\" ${TEST_API_KEY}\n\nbody") },
             store.TurnItemRow { kind: "proposed_plan", ..bare_item("u", "plan2", "no heading") },
             bare_item("u", "text", "# not a plan"),
         ])
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.TurnItemRow>>(fx.db) { mut s => s.list_turn_items("t") ?? [] }
+        let rows = store.run_store< Vec<store.TurnItemRow>>(fx.db) { mut s => s.list_turn_items("t") ?? [] }
         assert rows.len() == 3u64 && !rows[0].meta_json.contains(TEST_API_KEY)
         assert std.json.Value.parse(rows[0].meta_json)?.get("title")?.as_str() is .Some(title) && title.starts_with("Use the \"key\" ")
         assert rows[1].meta_json == "{}" && rows[2].meta_json == "{}"
     }
+        }
+    }
 }
 
 test "shared pages, exports and Markdown files are served to who may have them, and nothing else" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         provide {
@@ -356,7 +376,7 @@ test "shared pages, exports and Markdown files are served to who may have them, 
         } {
             let srv = http.TestServer.new()?
             save_thread(f.db, "t", "/repo", "A <b>title</b>")?
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s =>
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s =>
                 try {
                     for (kind, content) in [("user", "hello **guest** ${TEST_API_KEY}"), ("thinking", "HIDDEN_a"), ("tool_call", "HIDDEN_b"), ("tool_result", "HIDDEN_c"), ("approval", "HIDDEN_d"), ("question", "HIDDEN_e"), ("secret", "HIDDEN_f"), ("error", "HIDDEN_g"), ("compaction", "HIDDEN_h"), ("later", "HIDDEN_i"), ("assistant", "the reply <script>x</script>"), ("assistant", "# The plan"), ("proposed_plan", "# The plan")] {
                         let _ = s.append_turn_item(store.TurnItemRow { id: "${kind}:${content}", thread_id: "t", turn_id: "t1", kind: kind.clone(), name: "HIDDEN_name", content: content.clone(), meta_json: "{\"x\":\"HIDDEN_meta\"}", created_at: 10i64 })?
@@ -436,6 +456,8 @@ test "shared pages, exports and Markdown files are served to who may have them, 
                     assert srv.call(http.TestReq.get("${base}-${route}?path=${path}").bearer(EDGE_KEY)).status == status
                 }
             }
+        }
+    }
         }
     }
 }

@@ -42,8 +42,7 @@ pub fn BunHostMux.close(move m: BunHostMux) needs { std.sys.Process } {
 
 /// Everything a worker needs to run a turn. HTTP handlers and workers borrow one instance.
 pub linear struct FalqRuntime {
-    pub db: std.sync.Shared<std.sync.Mutex<store.Store>>
-    pub readers: Option<store.ReaderPool>
+    pub db: store.Store
     pub hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>
     pub subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>
     pub vec_cache: std.sync.Shared<std.sync.Mutex<store.VectorCache>>
@@ -107,8 +106,6 @@ pub linear struct FalqRuntime {
     pub git_status: store.GitStatusCache
     /// Who the cookies of browsers admit.
     pub sessions: SessionVerifier
-    /// Reads whole threads without the writer; `.None` for a database in memory.
-    pub snapshot_db: Option<std.sync.Shared<std.sync.Mutex<store.Store>>>
     pub memos: std.sync.Shared<std.sync.Mutex<HotMemos>>
     pub web: WebCaches
     /// Signs the tokens that external harnesses call the orchestrator with.
@@ -145,7 +142,7 @@ pub linear struct FalqRuntime {
 }
 
 pub fn FalqRuntime.open(
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     subagents: std.sync.Shared<std.sync.Mutex<agent.SubagentHubState>>,
     jwt_secret: str,
@@ -160,7 +157,7 @@ pub fn FalqRuntime.open(
     move telemetry_opt: Option<FalqTelemetry> = .None,
     trust_workspace_plugins: bool = false,
     ext_data_dir: str = "",
-) -> FalqRuntime needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+) -> FalqRuntime needs { store.FalqDb, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let mem_sink = match move sink_opt {
         .Some(s) => move s
         .None => {
@@ -177,19 +174,9 @@ pub fn FalqRuntime.open(
     }
     errdefer { FalqTelemetry.close(move telemetry) }
     let turns = agent.TurnRuntime.new(workers)?
-    let readers: Option<store.ReaderPool> = if !db_path.is_empty() && db_path != ":memory:" {
-        (try store.ReaderPool.open(db_path, 4u64)).ok()
-    } else {
-        .None
-    }
-    let snapshot_db: Option<std.sync.Shared<std.sync.Mutex<store.Store>>> = if readers is .Some(_) && (try open_snapshot_db(db_path)) is .Ok(opened) {
-        .Some(std.sync.Shared.new_mutex<store.Store>(move opened))
-    } else {
-        .None
-    }
-    let sessions = SessionVerifier.new(db, share_readers(readers))
+    let sessions = SessionVerifier.new(db)
     let vc_raw = store.VectorCache.new()
-    let _ = std.sync.Shared.with_mutex<store.Store, u64>(db, { mut s =>
+    let _ = store.run_store< u64>(db, { mut s =>
         (try vc_raw.warm_from_store(mut s)).ok() ?? 0u64
     })
     let vec_cache = std.sync.Shared.new_mutex<store.VectorCache>(move vc_raw)
@@ -199,8 +186,7 @@ pub fn FalqRuntime.open(
     let redact_key = store.derive_master_key_32("falq:redact:${jwt_secret}")
     set_subagent_limit(subagents, config)
     FalqRuntime {
-        db: db.share(),
-        readers: move readers,
+        db: db.clone(),
         hub: hub.share(),
         subagents: subagents.share(),
         vec_cache: move vec_cache,
@@ -242,14 +228,13 @@ pub fn FalqRuntime.open(
         scm: std.sync.Shared.new_mutex<ScmState>(ScmState {}),
         git_status: store.GitStatusCache.new(),
         sessions: move sessions,
-        snapshot_db: move snapshot_db,
         memos: std.sync.Shared.new_mutex<HotMemos>(HotMemos {}),
         web: WebCaches.new(),
         orchestrator_secret: orchestrator_secret(jwt_secret),
         listen_port: std.sync.Shared.new_atomic<u64>(0u64),
         ext_host: std.sync.Shared.new_mutex<ExtHostState>(ExtHostState.new(if !ext_data_dir.trim().is_empty() { ext_data_dir.trim() } else { default_ext_data_dir(home_dir) })),
         ext_snapshots: agent.ExtSnapshotStore.new(),
-        telemetry_tier: std.sync.Shared.new_atomic<u64>(std.sync.Shared.with_mutex<store.Store, u64>(db) { mut s =>
+        telemetry_tier: std.sync.Shared.new_atomic<u64>(store.run_store< u64>(db) { mut s =>
             let saved = s.get_meta("telemetry_tier") ?? .None
             if saved is .Some(t) && !t.trim().is_empty() { telemetry_tier_code(t.trim()) } else { 2u64 }
         }),
@@ -263,7 +248,7 @@ pub fn FalqRuntime.open(
         }),
         builtin_modules: std.sync.Shared.new_mutex<ext.BuiltinModuleRegistry>({
             let reg = ext.BuiltinModuleRegistry.default_registry()
-            let saved = std.sync.Shared.with_mutex<store.Store, str>(db) { mut s =>
+            let saved = store.run_store< str>(db) { mut s =>
                 (s.get_meta("builtin_modules_json") ?? .None) ?? ""
             }
             reg.apply_state_json(saved)
@@ -273,17 +258,15 @@ pub fn FalqRuntime.open(
         bun_credits: std.sync.Shared.new_mutex<ext.CreditWindow>(ext.CreditWindow.new(ext.DEFAULT_BUN_CREDITS)),
         lua_credits: std.sync.Shared.new_mutex<ext.CreditWindow>(ext.CreditWindow.new(ext.DEFAULT_BUN_CREDITS)),
         bun_host: std.sync.Shared.new_mutex<BunHostMux>(BunHostMux.new()),
-        environment_id: std.sync.Shared.with_mutex<store.Store, str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
+        environment_id: store.run_store< str>(db) { mut s => s.get_or_create_environment_id() ?? "" },
         is_owner: true,
     }
 }
 
 /// Another handle to the same runtime. Every handle needs its own `close`.
 pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
-    let snapshot_db: Option<std.sync.Shared<std.sync.Mutex<store.Store>>> = if fx.snapshot_db is .Some(s) { .Some(s.share()) } else { .None }
     FalqRuntime {
-        db: fx.db.share(),
-        readers: share_readers(fx.readers),
+        db: fx.db.clone(),
         hub: fx.hub.share(),
         subagents: fx.subagents.share(),
         vec_cache: fx.vec_cache.share(),
@@ -325,7 +308,6 @@ pub fn FalqRuntime.share(fx: FalqRuntime) -> FalqRuntime {
         scm: fx.scm.share(),
         git_status: fx.git_status.share(),
         sessions: fx.sessions.share(),
-        snapshot_db: move snapshot_db,
         memos: fx.memos.share(),
         web: fx.web.share(),
         orchestrator_secret: fx.orchestrator_secret.clone(),
@@ -373,7 +355,7 @@ pub fn set_telemetry_tier_level(fx: FalqRuntime, tier: str) -> u64 {
 }
 
 /// Loads any Vault-sealed `provider_auth:<provider>` API key for `harness` into `KEY=VALUE` env overrides.
-pub fn load_vault_provider_env(fx: FalqRuntime, harness: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn load_vault_provider_env(fx: FalqRuntime, harness: str) -> Vec<str> needs { store.FalqDb, std.sys.Fs } {
     if fx.vault_key.is_empty() {
         return []
     }
@@ -583,7 +565,7 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
         let _ = end_all_children(fx, CHILD_GRACE_MS)
         provide { agent.NoopProcessTracker } { close_native_sessions(fx.native_agents, .None) }
     }
-    let FalqRuntime { db, readers, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, snapshot_db, memos, web, listen_port, ext_host, ext_snapshots, telemetry_tier, telemetry_db, live_hub, hot_kv, builtin_modules, plugin_schemas, bun_credits, lua_credits, bun_host, .. } = move fx
+    let FalqRuntime { db, hub, subagents, vec_cache, indexed_vectors, model_cache, discovery_cache, telemetry, mem_sink, turns, lua_plugins, confirming, file_guard, config_shared, scrubber, mcp_callers, oauth_pending, side_runs, side_jobs, terminal_wake, processes, children, acp_registry, setups, clones, native_agents, leases, approvals, cohorts, waits, card_answers, told_ends, scm, git_status, sessions, memos, web, listen_port, ext_host, ext_snapshots, telemetry_tier, telemetry_db, live_hub, hot_kv, builtin_modules, plugin_schemas, bun_credits, lua_credits, bun_host, .. } = move fx
     std.sync.Shared.release_mutex_with<BunHostMux>(move bun_host) { move mux =>
         BunHostMux.close(move mux)
     }
@@ -600,7 +582,6 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
     std.sync.Shared.release_atomic<u64>(move telemetry_tier)
     store.GitStatusCache.close(move git_status)
     SessionVerifier.close(move sessions)
-    if move snapshot_db is .Some(s) { std.sync.Shared.release_mutex_with<store.Store>(move s) { move s => s.close() } }
     std.sync.Shared.release_mutex<HotMemos>(move memos)
     WebCaches.close(move web)
     std.sync.Shared.release_mutex<Map<str, CohortEntry>>(move cohorts)
@@ -628,9 +609,6 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
     agent.LuaPluginPool.close(move lua_plugins)
     std.sync.Shared.release_mutex<durable.FileGuardState>(move file_guard)
     agent.TurnRuntime.close(move turns)
-    if move readers is .Some(rp) {
-        store.ReaderPool.close(move rp)
-    }
     std.sync.Sink.release<MemoryJob>(move mem_sink)
     std.sync.Shared.release_mutex<store.Config>(move config_shared)
     FalqTelemetry.close(move telemetry)
@@ -640,7 +618,6 @@ pub fn FalqRuntime.close(move fx: FalqRuntime) needs { std.sys.Fs, std.sys.Clock
     std.sync.Shared.release_mutex<store.VectorCache>(move vec_cache)
     std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents)
     std.sync.Shared.release_mutex<agent.EventHubState>(move hub)
-    std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
 }
 
 @derive(Eq, Show)
@@ -685,47 +662,39 @@ priv fn turn_phase_live(phase: str) -> bool {
 }
 
 /// Clients choose op ids, so the same one on two threads names two turns.
-pub fn turn_by_op(fx: FalqRuntime, thread_id: str, op_id: str) -> Option<store.DurableTurnRow> needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_turn_by_thread_op_id(thread_id, op_id) ?? .None }
+pub fn turn_by_op(fx: FalqRuntime, thread_id: str, op_id: str) -> Option<store.DurableTurnRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_turn_by_thread_op_id(thread_id, op_id) ?? .None }
 }
 
-/// Reads through the reader pool, so it never waits for the writer; a database in memory has no pool.
-priv fn load_thread(fx: FalqRuntime, id: str) -> Option<store.ThreadRow> needs { std.sys.Fs } {
-    if fx.readers is .Some(rp) {
-        let read = try rp.get_thread(id)
-        if read is .Ok(row) { return row }
-    }
-    std.sync.Shared.with_mutex<store.Store, Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread(id) ?? .None }
+/// Reads via `sql.Db` (`sql.sqlite.Open` dispatches reads to concurrent WAL readers).
+priv fn load_thread(fx: FalqRuntime, id: str) -> Option<store.ThreadRow> needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< Option<store.ThreadRow>>(fx.db) { mut s => s.get_thread(id) ?? .None }
 }
 
 /// The newest 50 events of a thread past `after_seq`, oldest first.
-priv fn load_events(fx: FalqRuntime, id: str, after_seq: i64) -> Vec<store.EventRow> needs { std.sys.Fs } {
-    if fx.readers is .Some(rp) {
-        let read = try rp.list_thread_events(id, after_seq, 50i64)
-        if read is .Ok((rows, _)) { return rows }
-    }
-    let (rows, _) = std.sync.Shared.with_mutex<store.Store, (Vec<store.EventRow>, i64)>(fx.db) { mut s =>
+priv fn load_events(fx: FalqRuntime, id: str, after_seq: i64) -> Vec<store.EventRow> needs { store.FalqDb, std.sys.Fs } {
+    let (rows, _) = store.run_store< (Vec<store.EventRow>, i64)>(fx.db) { mut s =>
         s.list_events_after_seq(id, after_seq, 50i64) ?? ([], after_seq)
     }
     rows
 }
 
-pub fn thread_mode(fx: FalqRuntime, id: str) -> str needs { std.sys.Fs } {
+pub fn thread_mode(fx: FalqRuntime, id: str) -> str needs { store.FalqDb, std.sys.Fs } {
     if load_thread(fx, id) is .Some(t) && !t.interaction_mode.is_empty() { t.interaction_mode.clone() } else { "default" }
 }
 
-pub fn thread_model(fx: FalqRuntime, id: str) -> str needs { std.sys.Fs } {
+pub fn thread_model(fx: FalqRuntime, id: str) -> str needs { store.FalqDb, std.sys.Fs } {
     if load_thread(fx, id) is .Some(t) { t.model.clone() } else { "" }
 }
 
-pub fn thread_runtime_mode(fx: FalqRuntime, id: str) -> str needs { std.sys.Fs } {
+pub fn thread_runtime_mode(fx: FalqRuntime, id: str) -> str needs { store.FalqDb, std.sys.Fs } {
     if load_thread(fx, id) is .Some(t) { t.runtime_mode.clone() } else { "" }
 }
 
 /// Persists a turn, then queues it. The row comes first, so an accepted turn survives a crash.
 /// Its span becomes a child of `parent`, else of the turn that delegated it. A turn that a person started runs in the
 /// runtime mode of its thread; one that an agent started must bring its own, which is never above the agent's.
-pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob, parent: Option<otel.TraceContext> = .None) -> SubmitResult needs { std.sys.Fs, std.sys.Clock } {
+pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob, parent: Option<otel.TraceContext> = .None) -> SubmitResult needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
     let queued = job.clone()
     queued.created_at = now_ms
@@ -733,7 +702,7 @@ pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob, parent: Option<otel.Trac
     if job.options.depth == 0u64 && job.options.runtime_mode.is_empty() {
         queued.options.runtime_mode = thread_runtime_mode(fx, job.thread_id)
     }
-    let inserted: Result<bool, str> = std.sync.Shared.with_mutex<store.Store, Result<bool, str>>(fx.db) { mut s =>
+    let inserted: Result<bool, str> = store.run_store< Result<bool, str>>(fx.db) { mut s =>
         try {
             .Ok(s.insert_durable_turn(store.DurableTurnRow {
                 id: job.turn_id.clone(),
@@ -764,7 +733,7 @@ pub fn submit_turn(fx: FalqRuntime, job: agent.TurnJob, parent: Option<otel.Trac
     // threads too.
     queued.op_id = ""
     if !fx.turns.submit(queued) {
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.withdraw_queued_turn(job.turn_id)).is_ok() }
+        let _ = store.run_store< bool>(fx.db) { mut s => (try s.withdraw_queued_turn(job.turn_id)).is_ok() }
         return .Rejected { error: "turn queue is full" }
     }
     .Queued
@@ -779,11 +748,11 @@ pub fn steer_thread(
     options: agent.TurnOptions,
     op_id: str,
     parent: Option<otel.TraceContext> = .None,
-) -> SteerReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> SteerReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if fx.turns.active_turn(thread_id) is .Some(turn_id) {
         let now_ms = wall_ms()
         // Mail first: once the turn takes the message, it consumes the matching mail row.
-        let saved = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let saved = store.run_store< bool>(fx.db) { mut s =>
             (try s.send_workflow_mail(turn_id, "steer", std.json.encode(text), now_ms)).is_ok()
         }
         if !saved {
@@ -812,7 +781,7 @@ pub fn steer_thread(
 
 /// Steering from a person, who carries no delegation chain. Preserves the thread's configured model. With an `op_id` the
 /// same message is taken only once, whether it went into a running turn or became one.
-pub fn steer_from_user(fx: FalqRuntime, thread_id: str, text: str, parent: Option<otel.TraceContext> = .None, op_id: str = "") -> SteerReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+pub fn steer_from_user(fx: FalqRuntime, thread_id: str, text: str, parent: Option<otel.TraceContext> = .None, op_id: str = "") -> SteerReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let sent_as = "steer-op:${thread_id.len()}:${thread_id}:${op_id}"
     if !op_id.is_empty() {
         if turn_note(fx, sent_as, NOTE_STEERED) is .Some(turn_id) {
@@ -837,12 +806,12 @@ priv const NOTE_STEERED: str = "note:steered"
 
 /// Cancels a thread's running turn and every queued one, and ends its processes with `grace_ms` to clean up, or without
 /// warning when that is 0. False when there was nothing to cancel.
-priv fn cancel_turns(fx: FalqRuntime, thread_id: str, grace_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+priv fn cancel_turns(fx: FalqRuntime, thread_id: str, grace_ms: u64) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     // Read first: a turn that is being cancelled is still running until its worker settles.
     let active = fx.turns.running_turn(thread_id)
     let (running, dropped) = fx.turns.cancel_thread(thread_id)
     let now_ms = wall_ms()
-    let updated = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    let updated = store.run_store< bool>(fx.db) { mut s =>
         s.update_thread_active_turn_phase(thread_id, "cancelled", now_ms) ?? false
     }
     // The worker settles the running turn; turns that never started are settled here.
@@ -860,7 +829,7 @@ priv fn cancel_turns(fx: FalqRuntime, thread_id: str, grace_ms: u64) -> bool nee
 
 /// Cancels a thread's turns and every task running below it, whose results then wake nobody. False when there was
 /// nothing to cancel.
-pub fn abort_thread(fx: FalqRuntime, thread_id: str, grace_ms: u64 = CHILD_GRACE_MS) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+pub fn abort_thread(fx: FalqRuntime, thread_id: str, grace_ms: u64 = CHILD_GRACE_MS) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     // The thread itself first: a cancelled turn starts no more tasks.
     suppress_cohorts(fx, thread_id)
     let hit = cancel_turns(fx, thread_id, grace_ms)
@@ -873,7 +842,7 @@ pub fn abort_thread(fx: FalqRuntime, thread_id: str, grace_ms: u64 = CHILD_GRACE
 }
 
 /// [[abort_thread]] on behalf of a person, who may also hold back the follow-ups that wait on the thread.
-pub fn abort_from_user(fx: FalqRuntime, thread_id: str, hold_queue: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+pub fn abort_from_user(fx: FalqRuntime, thread_id: str, hold_queue: bool) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     // First, so that nothing starts once the turn is gone.
     if hold_queue { hold_followups(fx, thread_id) }
     abort_thread(fx, thread_id)
@@ -881,7 +850,7 @@ pub fn abort_from_user(fx: FalqRuntime, thread_id: str, hold_queue: bool) -> boo
 
 /// Ends a thread at once, for when it does not react to an abort: its turns are cancelled, and every process they or its
 /// kept agent started is killed without warning. False when there was nothing to end.
-pub fn force_stop_thread(fx: FalqRuntime, thread_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
+pub fn force_stop_thread(fx: FalqRuntime, thread_id: str) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
     let active = fx.turns.running_turn(thread_id)
     let hit = abort_thread(fx, thread_id, 0u64)
     let warm = end_children(fx, warm_holder(thread_id), 0u64)
@@ -899,7 +868,7 @@ pub fn force_stop_thread(fx: FalqRuntime, thread_id: str) -> bool needs { std.sy
 }
 
 /// Records a human answer to an `ask_user` prompt and resumes the waiting turn.
-pub fn answer_question_thread(fx: FalqRuntime, thread_id: str, body: QuestionAnswerRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+pub fn answer_question_thread(fx: FalqRuntime, thread_id: str, body: QuestionAnswerRequest) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let .Some(turn_id) = fx.turns.active_turn(thread_id) else {
         return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
     }
@@ -929,7 +898,7 @@ priv fn card_payload_str(payload_json: str, field: str) -> str {
 }
 
 /// Keeps the saved vault key names (never secret values) so `run_request_secret` can report exact keys saved.
-priv fn record_saved_secret_keys(fx: FalqRuntime, turn_id: str, call_id: str, saved_keys: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn record_saved_secret_keys(fx: FalqRuntime, turn_id: str, call_id: str, saved_keys: Vec<str>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let raw = std.json.encode(saved_keys)
     let _ = note_turn(fx, turn_id, secret_keys_topic(call_id), raw)
     let now_ns = std.sys.Clock.now()
@@ -944,7 +913,7 @@ pub fn answer_secret_thread(
     vault_key: [u8],
     thread_id: str,
     body: SecretAnswerRequest,
-) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let .Some(turn_id) = fx.turns.active_turn(thread_id) else {
         return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
     }
@@ -1005,7 +974,7 @@ pub fn answer_secret_thread(
 }
 
 /// Records the outcome of a `request_machine_link` card and resumes the waiting call.
-pub fn answer_link_thread(fx: FalqRuntime, thread_id: str, body: LinkAnswerRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+pub fn answer_link_thread(fx: FalqRuntime, thread_id: str, body: LinkAnswerRequest) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if body.status != "linked" && body.status != "declined" && body.status != "cancelled" && body.status != "failed" {
         return OkReply { ok: false, error: "status must be linked, declined, cancelled or failed" }
     }
@@ -1040,7 +1009,7 @@ pub fn answer_link_thread(fx: FalqRuntime, thread_id: str, body: LinkAnswerReque
 }
 
 /// Records the outcome of a `request_thread_handoff` card and resumes the waiting call.
-pub fn answer_handoff_thread(fx: FalqRuntime, thread_id: str, body: HandoffAnswerRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+pub fn answer_handoff_thread(fx: FalqRuntime, thread_id: str, body: HandoffAnswerRequest) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if body.status != "accepted" && body.status != "declined" && body.status != "cancelled" {
         return OkReply { ok: false, error: "status must be accepted, declined or cancelled" }
     }
@@ -1076,7 +1045,7 @@ pub fn answer_handoff_thread(fx: FalqRuntime, thread_id: str, body: HandoffAnswe
 
 /// [[confirm_thread]] on behalf of a person: what a refusal says to do instead reaches the turn as a message, and a
 /// cancellation ends the turn.
-pub fn decide_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+pub fn decide_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let decision = requested_decision(body)
     if decision is .Some(.Decline { feedback }) && !feedback.is_empty() && waiting_card(fx, thread_id, "approval", body.call_id) is .Some(_) {
         // First, so that the turn finds it when it goes on.
@@ -1088,7 +1057,7 @@ pub fn decide_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> O
 }
 
 /// Records a human decision and resumes the waiting turn.
-pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> OkReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let .Some(decision) = requested_decision(body) else {
         return OkReply { ok: false, error: "decision must be accept, accept_for_session, accept_always, decline or cancel" }
     }
@@ -1106,7 +1075,7 @@ pub fn confirm_thread(fx: FalqRuntime, thread_id: str, body: ConfirmRequest) -> 
         return OkReply { ok: true }
     }
     let now_ms = wall_ms()
-    let answered: Result<Option<str>, str> = std.sync.Shared.with_mutex<store.Store, Result<Option<str>, str>>(fx.db) { mut s =>
+    let answered: Result<Option<str>, str> = store.run_store< Result<Option<str>, str>>(fx.db) { mut s =>
         try { .Ok(s.answer_confirm(thread_id, body.call_id, approved, now_ms)?) } catch { err => .Err(std.text.show(err)) }
     }
     match answered {
@@ -1147,7 +1116,7 @@ pub fn send_to_thread(
     wait_for_reply: bool,
     op_id: str,
     extras: SendExtras = SendExtras {},
-) -> ThreadReply needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> ThreadReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     if agent.thread_hop_error(origin, from_thread, target) is .Some(why) {
         fail agent.ToolError { tool: "send_to_thread", message: why }
     }
@@ -1205,15 +1174,15 @@ pub fn send_to_thread(
 }
 
 /// The reply mail, or the target's own row if a crash ended it before the mail was written.
-priv fn find_reply(fx: FalqRuntime, from_turn: str, turn_id: str) -> Option<ThreadReply> needs { std.sys.Fs } {
-    let mail = std.sync.Shared.with_mutex<store.Store, Option<str>>(fx.db) { mut s =>
+priv fn find_reply(fx: FalqRuntime, from_turn: str, turn_id: str) -> Option<ThreadReply> needs { store.FalqDb, std.sys.Fs } {
+    let mail = store.run_store< Option<str>>(fx.db) { mut s =>
         s.replay_workflow_mail(from_turn, "reply:${turn_id}", 0i64) ?? .None
     }
     if mail is .Some(raw) {
         let decoded = try std.json.decode<ThreadReply>(raw)
         if decoded is .Ok(r) { return .Some(r.clone()) }
     }
-    let own = std.sync.Shared.with_mutex<store.Store, Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_durable_turn(turn_id) ?? .None }
+    let own = store.run_store< Option<store.DurableTurnRow>>(fx.db) { mut s => s.get_durable_turn(turn_id) ?? .None }
     if own is .Some(row) && !turn_phase_live(row.phase) {
         return .Some(ThreadReply {
             turn_id: turn_id.clone(),
@@ -1231,12 +1200,12 @@ priv const MAX_WAL_BYTES: i64 = 16_777_216i64
 
 /// Tells everyone waiting on a turn how it ended. Runs once per run of a turn, after its row is final. `completed_at` of 0
 /// means now.
-priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, completed_at: i64 = 0i64, has_proposed_plan: bool = false) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, completed_at: i64 = 0i64, has_proposed_plan: bool = false) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut fg => fg.release_turn(job.turn_id) }
     let o = job.options.clone()
     let now_ms = wall_ms()
     drop_decisions(fx, job.turn_id)
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.clear_pending_requests_for_turn(job.turn_id)).is_ok() }
+    store.run_store< ()>(fx.db) { mut s => let _ = (try s.clear_pending_requests_for_turn(job.turn_id)).is_ok() }
     let end_json = std.json.encode(end)
     let is_told = std.sync.Shared.with_mutex<Set<str>, bool>(fx.told_ends) { mut told => told.remove(job.turn_id) }
     if !is_told {
@@ -1262,11 +1231,11 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, compl
         }))
     }
     // A turn writes much, and nothing else keeps the log of the database from growing.
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.maybe_checkpoint_wal(MAX_WAL_BYTES)).is_ok() }
+    store.run_store< ()>(fx.db) { mut s => let _ = (try s.maybe_checkpoint_wal(MAX_WAL_BYTES)).is_ok() }
     forget_awaited(fx, job.thread_id)
     if !o.routine_id.is_empty() && end.phase != "cancelled" {
         let succeeded = end.phase == "done"
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let _ = store.run_store< bool>(fx.db) { mut s =>
             let ok1 = (try s.record_routine_result(o.routine_id, succeeded, now_ms)).is_ok()
             let _ = (try check_and_update_routine_breaker(mut s, o.routine_id, succeeded, now_ms)).is_ok()
             ok1
@@ -1285,7 +1254,7 @@ priv fn settle_turn(fx: FalqRuntime, job: agent.TurnJob, end: ThreadReply, compl
         )
     }
     if !o.reply_to_turn.is_empty() {
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let _ = store.run_store< bool>(fx.db) { mut s =>
             (try s.send_workflow_mail(o.reply_to_turn, "reply:${job.turn_id}", end_json, now_ms)).is_ok()
         }
         notify_waits(fx, turn_wait_key(job.turn_id))
@@ -1310,12 +1279,8 @@ pub fn decode_options(raw: str) -> agent.TurnOptions {
 }
 
 /// Endpoint of an enabled remote machine; `.None` when it is unknown, disabled or has no endpoint.
-priv fn machine_endpoint(fx: FalqRuntime, machine_id: str) -> Option<str> needs { std.sys.Fs } {
-    if fx.readers is .Some(rp) {
-        let read = try rp.get_machine_endpoint(machine_id)
-        if read is .Ok(endpoint) { return endpoint }
-    }
-    let machines = std.sync.Shared.with_mutex<store.Store, Vec<store.MachineRow>>(fx.db) { mut s => s.list_machines() ?? [] }
+priv fn machine_endpoint(fx: FalqRuntime, machine_id: str) -> Option<str> needs { store.FalqDb, std.sys.Fs } {
+    let machines = store.run_store< Vec<store.MachineRow>>(fx.db) { mut s => s.list_machines() ?? [] }
     for m in machines {
         if m.id == machine_id && m.enabled && !m.endpoint.is_empty() {
             return .Some(m.endpoint.clone())
@@ -1383,19 +1348,19 @@ priv fn next_titles(meta: store.ThreadTitleMeta, input: title.Input) -> Option<(
 
 /// Names an unnamed thread after `prompt`, or renames one whose topic moved on, and tells every client. A name a person
 /// gave stays. The turn goes on whatever happens here.
-priv fn maybe_auto_title_thread(fx: FalqRuntime, thread_id: str, prompt: str, files: Vec<str>) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let known = std.sync.Shared.with_mutex<store.Store, Option<store.ThreadTitleMeta>>(fx.db) { mut s => s.get_thread_title_meta(thread_id) ?? .None }
+priv fn maybe_auto_title_thread(fx: FalqRuntime, thread_id: str, prompt: str, files: Vec<str>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let known = store.run_store< Option<store.ThreadTitleMeta>>(fx.db) { mut s => s.get_thread_title_meta(thread_id) ?? .None }
     let .Some(meta) = known else { return }
     if meta.title_source != "auto" {
         return
     }
     // The model runs outside the store's lock.
     let .Some((header, sidebar)) = next_titles(meta, title.Input { text: prompt.clone(), files: files.clone() }) else { return }
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => save_auto_title(mut s, fx, thread_id, header, sidebar) }
+    let _ = store.run_store< bool>(fx.db) { mut s => save_auto_title(mut s, fx, thread_id, header, sidebar) }
 }
 
 /// False when a person renamed the thread meanwhile.
-priv fn save_auto_title(mut s: store.Store, fx: FalqRuntime, thread_id: str, header: str, sidebar: str) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn save_auto_title(mut s: store.Store, fx: FalqRuntime, thread_id: str, header: str, sidebar: str) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if !(s.set_thread_auto_title(thread_id, header, sidebar, wall_ms()) ?? false) {
         return false
     }
@@ -1411,15 +1376,15 @@ priv const RETITLE_LOOK_BACK: i64 = 50i64
 
 /// Names a thread after the latest message that says what it is about, whoever named it before, and lets later turns
 /// rename it again. False when no message does.
-priv fn regenerate_title(fx: FalqRuntime, thread_id: str) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let find: Vec<bsqlite.OwnedVal> = [db_text(thread_id), .Int(RETITLE_LOOK_BACK)]
-    let asked = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+priv fn regenerate_title(fx: FalqRuntime, thread_id: str) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let find: Vec<sql.Val> = [db_text(thread_id), .Int(RETITLE_LOOK_BACK)]
+    let asked = store.run_store< Vec<str>>(fx.db) { mut _s =>
         let out: Vec<str> = []
         // A turn that runs or failed is in the timeline only, and an old thread in the history only.
         for query in ["SELECT content FROM turn_items WHERE thread_id = ? AND kind = 'user' ORDER BY seq DESC LIMIT ?", "SELECT text FROM session_events WHERE thread_id = ? AND author = 'user' ORDER BY seq DESC LIMIT ?"] {
-            if (try s.db.query_params(query, find.view_of())) is .Ok(found) {
-                for row in found.rows {
-                    if row.vals[0] is .Text(raw) { out.push(std.text.from_utf8_lossy(raw.view_of())) }
+            if (try store.db_query(query, find.view_of())) is .Ok(found) {
+                for row in found.items {
+                    if row.vals[0] is .Text(raw) { out.push(raw.clone()) }
                 }
             }
         }
@@ -1427,9 +1392,9 @@ priv fn regenerate_title(fx: FalqRuntime, thread_id: str) -> bool needs { std.sy
     }
     for text in asked {
         if title.title_for_turn(title.Input { text: text.clone() }) is .Ready { sidebar, header } {
-            let auto: Vec<bsqlite.OwnedVal> = [db_text(thread_id)]
-            return std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-                (try s.db.exec_params("UPDATE threads SET title_source = 'auto' WHERE id = ?", auto.view_of())).is_ok() && save_auto_title(mut s, fx, thread_id, header, sidebar)
+            let auto: Vec<sql.Val> = [db_text(thread_id)]
+            return store.run_store< bool>(fx.db) { mut s =>
+                (try store.db_exec("UPDATE threads SET title_source = 'auto' WHERE id = ?", auto.view_of())).is_ok() && save_auto_title(mut s, fx, thread_id, header, sidebar)
             }
         }
     }
@@ -1443,23 +1408,23 @@ priv fn publish_thread_event(fx: FalqRuntime, thread_id: str, event: str, frame:
 }
 
 /// Sends the thread's todo list to everyone who shows it, after a change.
-priv fn publish_todos(fx: FalqRuntime, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.TodoRow>>(fx.db) { mut s => s.list_todos(thread_id) ?? [] }
+priv fn publish_todos(fx: FalqRuntime, thread_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let rows = store.run_store< Vec<store.TodoRow>>(fx.db) { mut s => s.list_todos(thread_id) ?? [] }
     publish_thread_event(fx, thread_id, "todo_updated", redact_json(fx, std.json.encode(TodoUpdatedEvent { thread_id: thread_id.clone(), todos: rows })))
 }
 
 /// The names of attached files, without their content.
-priv fn attachment_names(fx: FalqRuntime, ids: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+priv fn attachment_names(fx: FalqRuntime, ids: Vec<str>) -> Vec<str> needs { store.FalqDb, std.sys.Fs } {
     if ids.is_empty() {
         return []
     }
-    std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
+    store.run_store< Vec<str>>(fx.db) { mut _s =>
         let out: Vec<str> = []
         for id in ids {
-            let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(id))]
-            let found = s.db.query_params("SELECT filename FROM blobs WHERE id = ? AND filename <> ''", params.view_of()) ?? continue
-            for row in found.rows {
-                if row.vals[0] is .Text(b) { out.push(std.text.from_utf8_lossy(b.view_of())) }
+            let params: Vec<sql.Val> = [.Text(id.clone())]
+            let found = store.db_query("SELECT filename FROM blobs WHERE id = ? AND filename <> ''", params.view_of()) ?? continue
+            for row in found.items {
+                if row.vals[0] is .Text(b) { out.push(b.clone()) }
             }
         }
         out
@@ -1467,19 +1432,19 @@ priv fn attachment_names(fx: FalqRuntime, ids: Vec<str>) -> Vec<str> needs { std
 }
 
 /// Tells every client what the thread is after a turn was committed, its unread mark included.
-priv fn publish_stored_thread(fx: FalqRuntime, mut s: store.Store, thread_id: str) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn publish_stored_thread(fx: FalqRuntime, mut s: store.Store, thread_id: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     if (s.get_thread(thread_id) ?? .None) is .Some(row) { publish_whole_thread(fx.hub, mut s, row) }
 }
 
 /// [[is_turn_gone]] for who does not hold the store.
-priv fn turn_is_gone(fx: FalqRuntime, turn_id: str) -> bool needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => is_turn_gone(mut s, turn_id) }
+priv fn turn_is_gone(fx: FalqRuntime, turn_id: str) -> bool needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< bool>(fx.db) { mut s => is_turn_gone(mut s, turn_id) }
 }
 
 /// Runs a claimed turn to its end, settles it, and frees its thread.
 /// Needs real threads: native `Tasks.Deterministic` runs a fork inline, so the cancel watcher would never return.
-pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
-    let started = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+    let started = store.run_store< bool>(fx.db) { mut s =>
         s.start_durable_turn(job.turn_id, job.attempts.to_i64() + 1i64, wall_ms()) ?? false
     }
     if !started {
@@ -1580,7 +1545,7 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { std.sys.Fs, std
 
 /// Records how a turn left the worktree it had to itself, takes its work back, and returns what the result says of it.
 /// Outside the turn's scope, where a cancelled turn can still run git.
-priv fn leave_turn_worktree(fx: FalqRuntime, job: agent.TurnJob, is_done: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } {
+priv fn leave_turn_worktree(fx: FalqRuntime, job: agent.TurnJob, is_done: bool) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } {
     end_turn_checkpoint(fx, job.turn_id)
     let merged = if is_done { merge_back_turn(fx, job) } else { "" }
     let left_behind = release_turn_worktree(fx, job)
@@ -1588,10 +1553,10 @@ priv fn leave_turn_worktree(fx: FalqRuntime, job: agent.TurnJob, is_done: bool) 
 }
 
 /// Whether `turn_id` already emitted a `proposed_plan` timeline item (e.g. via `propose_plan`).
-priv fn turn_has_proposed_plan(mut s: store.Store, turn_id: str) -> bool needs { std.sys.Fs } {
-    let params: Vec<bsqlite.OwnedVal> = [db_text(turn_id)]
-    let found = (try s.db.query_params("SELECT 1 FROM turn_items WHERE turn_id = ? AND kind = 'proposed_plan' LIMIT 1", params.view_of())).ok()
-    found is .Some(rs) && !rs.rows.is_empty()
+priv fn turn_has_proposed_plan(mut s: store.Store, turn_id: str) -> bool needs { store.FalqDb, std.sys.Fs } {
+    let params: Vec<sql.Val> = [db_text(turn_id)]
+    let found = (try store.db_query("SELECT 1 FROM turn_items WHERE turn_id = ? AND kind = 'proposed_plan' LIMIT 1", params.view_of())).ok()
+    found is .Some(rs) && !rs.items.is_empty()
 }
 
 /// `plan` is what the turn proposed with a tool; one in plan mode proposes its answer.
@@ -1603,12 +1568,12 @@ priv fn commit_result(
     note: str,
     spent: agent.TokenUsage,
     plan: str = "",
-) -> EndedTurn needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+) -> EndedTurn needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let now_ms = wall_ms()
     let phase = if cancelled { "cancelled" } else if result.is_ok() { "done" } else { "failed" }
     let text = if result is .Ok(o) { with_note(o.text, note) } else { "" }
     let error = if cancelled { "" } else if result is .Err(e) { with_note(e.message, note) } else { "" }
-    let has_tool_plan = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => turn_has_proposed_plan(mut s, job.turn_id) }
+    let has_tool_plan = store.run_store< bool>(fx.db) { mut s => turn_has_proposed_plan(mut s, job.turn_id) }
     let proposes_answer = plan.is_empty() && !has_tool_plan && store.InteractionMode.parse(job.options.interaction_mode) == .Some(.Plan) && result is .Ok(o) && !o.text.trim().is_empty()
     let has_plan = phase == "done" && (proposes_answer || !plan.is_empty() || has_tool_plan)
     let events: Vec<store.EventRow> = []
@@ -1659,7 +1624,7 @@ priv fn commit_result(
         })
     }
     let attached = if job.options.attachment_ids.is_empty() { "" } else { std.json.encode(job.options.attachment_ids) }
-    let committed: Result<str, str> = std.sync.Shared.with_mutex<store.Store, Result<str, str>>(fx.db) { mut s =>
+    let committed: Result<str, str> = store.run_store< Result<str, str>>(fx.db) { mut s =>
         // A thread deleted meanwhile gets no messages back, but what its turn used was used.
         let is_gone = is_turn_gone(mut s, job.turn_id)
         try {
@@ -1674,8 +1639,8 @@ priv fn commit_result(
                 has_proposed_plan: .Some(has_plan),
             })?
             if !attached.is_empty() {
-                let row: Vec<bsqlite.OwnedVal> = [db_text(attached), db_text("${job.turn_id}:u")]
-                let _ = s.db.exec_params("UPDATE session_events SET attachment_ids_json = ? WHERE id = ?", row.view_of())?
+                let row: Vec<sql.Val> = [db_text(attached), db_text("${job.turn_id}:u")]
+                let _ = store.db_exec("UPDATE session_events SET attachment_ids_json = ? WHERE id = ?", row.view_of())?
             }
             publish_stored_thread(fx, mut s, job.thread_id)
             .Ok(if is_gone { "cancelled" } else { final_phase })
@@ -1701,13 +1666,13 @@ priv fn with_note(text: str, note: str) -> str {
 
 /// The directory on this server whose plugins hear of `job`: its thread's, or its parent's for a subagent. Empty for a
 /// thread on another machine, whose path means nothing here.
-priv fn hooks_cwd(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs } {
+priv fn hooks_cwd(fx: FalqRuntime, job: agent.TurnJob) -> str needs { store.FalqDb, std.sys.Fs } {
     let o = job.options
     let .Some(t) = load_thread(fx, if o.parent_thread_id.is_empty() { job.thread_id } else { o.parent_thread_id }) else { return "" }
     if t.machine_id.is_empty() || t.machine_id == "local" { t.cwd.clone() } else { "" }
 }
 
-priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, listeners: ActivePlugins, event: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+priv fn run_turn_hooks(fx: FalqRuntime, job: agent.TurnJob, listeners: ActivePlugins, event: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     run_hooks(fx, job, listeners, HookPayload {
         event: event.clone(),
         thread_id: job.thread_id.clone(),
@@ -1739,8 +1704,8 @@ priv layer TurnToolSpecs(active: ActivePlugins): agent.ExtraToolSpecs needs { To
 }
 
 /// Loads optional per-thread MCP App context set via `POST /api/v1/threads/{id}/mcp-app-context`.
-priv fn render_thread_mcp_app_context(fx: FalqRuntime, thread_id: str) -> str needs { std.sys.Fs } {
-    let raw = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+priv fn render_thread_mcp_app_context(fx: FalqRuntime, thread_id: str) -> str needs { store.FalqDb, std.sys.Fs } {
+    let raw = store.run_store< str>(fx.db) { mut s =>
         (s.get_meta("thread_mcp_app_ctx:${thread_id}") ?? .None) ?? ""
     }
     let trimmed = raw.trim()
@@ -1751,8 +1716,8 @@ priv fn render_thread_mcp_app_context(fx: FalqRuntime, thread_id: str) -> str ne
 }
 
 /// Merges per-thread tool overrides set via `POST /api/v1/threads/{id}/tool-overrides` into `base`.
-priv fn apply_thread_tool_overrides(fx: FalqRuntime, thread_id: str, move base: agent.ToolSpecFilter) -> agent.ToolSpecFilter needs { std.sys.Fs } {
-    let raw = std.sync.Shared.with_mutex<store.Store, str>(fx.db) { mut s =>
+priv fn apply_thread_tool_overrides(fx: FalqRuntime, thread_id: str, move base: agent.ToolSpecFilter) -> agent.ToolSpecFilter needs { store.FalqDb, std.sys.Fs } {
+    let raw = store.run_store< str>(fx.db) { mut s =>
         (s.get_meta("thread_tool_overrides:${thread_id}") ?? .None) ?? ""
     }
     let trimmed = raw.trim()
@@ -1791,14 +1756,14 @@ priv fn apply_thread_tool_overrides(fx: FalqRuntime, thread_id: str, move base: 
 
 /// The tools that `turn_id` unlocked with `tool_load` before the server stopped in the middle of it. Its journal answers
 /// those calls when the turn goes on, without running them again.
-priv fn journaled_tool_loads(fx: FalqRuntime, turn_id: str, base: agent.ToolSpecFilter) -> Vec<str> needs { std.sys.Fs } {
-    let params: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(turn_id))]
-    let steps = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s =>
-        let found = s.db.query_params(
+priv fn journaled_tool_loads(fx: FalqRuntime, turn_id: str, base: agent.ToolSpecFilter) -> Vec<str> needs { store.FalqDb, std.sys.Fs } {
+    let params: Vec<sql.Val> = [.Text(turn_id.clone())]
+    let steps = store.run_store< Vec<str>>(fx.db) { mut _s =>
+        let found = store.db_query(
             "SELECT output_json FROM durable_steps WHERE workflow_id = ? AND output_json LIKE '%tool_load%' ORDER BY step_id",
             params.view_of(),
         ) ?? return []
-        [std.text.from_utf8_lossy(b.view_of()) for row in found.rows if row.vals[0] is .Text(b)]
+        [b.clone() for row in found.items if row.vals[0] is .Text(b)]
     }
     let out: Vec<str> = []
     for step in steps {
@@ -1876,8 +1841,8 @@ priv layer NamedMcpTools: agent.McpTools needs { agent.McpTools } {
 }
 
 /// Whether the model has any use for the MCP gateway tools.
-priv fn has_mcp_servers(fx: FalqRuntime) -> bool needs { std.sys.Fs, agent.McpTools } {
-    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => !(s.list_mcp_tools() ?? []).is_empty() }
+priv fn has_mcp_servers(fx: FalqRuntime) -> bool needs { store.FalqDb, std.sys.Fs, agent.McpTools } {
+    store.run_store< bool>(fx.db) { mut s => !(s.list_mcp_tools() ?? []).is_empty() }
         || agent.McpTools.acp_servers_json() != "[]"
 }
 
@@ -1932,7 +1897,7 @@ priv layer TurnLlm(config: std.sync.Shared<std.sync.Mutex<store.Config>>, from_c
 
 /// Builds the turn's context (Tier 1 compaction + tail, Tier 2 core + brief + AGENTS.md, Tier 3 auto-preloaded recall)
 /// and drives the harness it asks for. `active` are the plugins that also hear of the turn itself.
-priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active: ActivePlugins, track: std.sync.Shared<std.sync.Mutex<TurnTrack>>) -> agent.TurnOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } fails { agent.LlmError } {
+priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active: ActivePlugins, track: std.sync.Shared<std.sync.Mutex<TurnTrack>>) -> agent.TurnOutcome needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } fails { agent.LlmError } {
     let id = job.thread_id.clone()
     let o = job.options.clone()
     let is_subagent = !o.parent_thread_id.is_empty()
@@ -2018,7 +1983,7 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active:
     // A quarter is left for the prompt, the tools and the reply. The loop itself never takes more than 100,000 tokens.
     let window = context_window_of(fx, if o.model.is_empty() { live_cfg.agent.default_model } else { o.model })
     let hist_msgs = fit_to_window(past_messages(past), window)
-    let recalled = if is_subagent { [] } else { recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, job.prompt, 5u64) }
+    let recalled = if is_subagent { [] } else { recall_memory_hybrid_with_readers(fx.db, fx.vec_cache, job.prompt, 5u64) }
     // A path on another machine names no skills here.
     let skills_cwd = if is_remote { "" } else { cwd }
     let fixed = native_prompt(fx, PromptScope { cwd: cwd.clone(), work_root: work_root.clone(), brief: brief.clone(), is_subagent: is_subagent, allowed_tools: o.allowed_tools.clone() }, active, past.core_blocks)
@@ -2077,10 +2042,10 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active:
     }
 }
 
-priv fn load_attachments(fx: FalqRuntime, ids: Vec<str>) -> Vec<agent.Attachment> needs { std.sys.Fs } {
+priv fn load_attachments(fx: FalqRuntime, ids: Vec<str>) -> Vec<agent.Attachment> needs { store.FalqDb, std.sys.Fs } {
     let out: Vec<agent.Attachment> = Vec.with_capacity(ids.len())
     for bid in ids {
-        let blob = std.sync.Shared.with_mutex<store.Store, Option<store.BlobRow>>(fx.db) { mut s => s.get_blob(bid) ?? .None }
+        let blob = store.run_store< Option<store.BlobRow>>(fx.db) { mut s => s.get_blob(bid) ?? .None }
         if blob is .Some(b) {
             out.push(agent.Attachment {
                 blob_id: b.meta.id.clone(),
@@ -2225,7 +2190,7 @@ priv fn isolated_worktree(job: agent.TurnJob, thr: Option<store.ThreadRow>, base
 
 /// Makes sure the worktree this turn works in exists, and returns its absolute path: one of its own
 /// when the turn asked for isolation, else the one its thread's `cwd` names. Empty for any other `cwd`.
-priv fn bind_turn_worktree(fx: FalqRuntime, job: agent.TurnJob, thr: Option<store.ThreadRow>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { agent.LlmError } {
+priv fn bind_turn_worktree(fx: FalqRuntime, job: agent.TurnJob, thr: Option<store.ThreadRow>) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { agent.LlmError } {
     let wt = if job.options.machine_id == WORKTREE_MACHINE {
         match isolated_worktree(job, thr, fx.base_child_env) {
             .Ok(w) => w
@@ -2246,7 +2211,7 @@ priv fn bind_turn_worktree(fx: FalqRuntime, job: agent.TurnJob, thr: Option<stor
 }
 
 /// Creates `wt` unless it is there already, reattaching the branch an earlier worktree left behind.
-priv fn create_worktree(fx: FalqRuntime, wt: TurnWorktree) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn create_worktree(fx: FalqRuntime, wt: TurnWorktree) -> Result<str, str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let path = wt.path()
     let base_env = fx.base_child_env.clone()
     try {
@@ -2285,7 +2250,7 @@ priv fn create_worktree(fx: FalqRuntime, wt: TurnWorktree) -> Result<str, str> n
 
 /// Removes the worktree a finished turn had to itself. Git refuses to drop uncommitted files or
 /// unmerged commits, and those stay; the returned note says where. Empty when nothing was left.
-priv fn release_turn_worktree(fx: FalqRuntime, job: agent.TurnJob) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } {
+priv fn release_turn_worktree(fx: FalqRuntime, job: agent.TurnJob) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, agent.AcpSessions } {
     if job.options.machine_id != WORKTREE_MACHINE {
         return ""
     }
@@ -2392,8 +2357,8 @@ priv layer MachineTools(machine_id: str, endpoint: str, jwt_secret: str, root: s
 
 /// Queues every turn a previous process left unfinished and returns how many. A turn that keeps crashing the
 /// server is failed instead. Call before serving requests.
-pub fn resume_incomplete_turns(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DurableTurnRow>>(fx.db) { mut s => s.list_incomplete_turns() ?? [] }
+pub fn resume_incomplete_turns(fx: FalqRuntime) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let rows = store.run_store< Vec<store.DurableTurnRow>>(fx.db) { mut s => s.list_incomplete_turns() ?? [] }
     let resumed: u64 = 0u64
     // Every task counts as running before the first one is settled, or a parent would be woken too early.
     for row in rows {
@@ -2405,7 +2370,7 @@ pub fn resume_incomplete_turns(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.s
     let waiting = readopt_results(fx)
     for row in rows {
         let steer: Vec<str> = []
-        let mail = std.sync.Shared.with_mutex<store.Store, Vec<store.MailRow>>(fx.db) { mut s => s.pending_workflow_mail(row.id, "steer") ?? [] }
+        let mail = store.run_store< Vec<store.MailRow>>(fx.db) { mut s => s.pending_workflow_mail(row.id, "steer") ?? [] }
         for m in mail {
             steer.push(std.json.decode<str>(m.payload_json) ?? "")
         }
@@ -2428,7 +2393,7 @@ pub fn resume_incomplete_turns(fx: FalqRuntime) -> u64 needs { std.sys.Fs, std.s
         }
         let why = "exceeded max crash recovery attempts"
         let now_ms = wall_ms()
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+        let _ = store.run_store< bool>(fx.db) { mut s =>
             let done = (try s.commit_turn(store.TurnCommit {
                 turn_id: job.turn_id.clone(),
                 phase: "max_recovery_exceeded",

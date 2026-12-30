@@ -46,9 +46,9 @@ priv fn decision_name(decision: agent.ApprovalDecision) -> str {
 }
 
 /// Whether a person allowed `tool` on this thread for the session or for good.
-priv fn is_remembered_approval(book_ref: std.sync.Shared<std.sync.Mutex<ApprovalBook>>, db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>, thread_id: str, tool: str) -> bool needs { std.sys.Fs } {
+priv fn is_remembered_approval(book_ref: std.sync.Shared<std.sync.Mutex<ApprovalBook>>, db_ref: store.Store, thread_id: str, tool: str) -> bool needs { store.FalqDb, std.sys.Fs } {
     std.sync.Shared.with_mutex<ApprovalBook, bool>(book_ref) { mut book => book.session.contains(grant_key(thread_id, tool)) }
-        || std.sync.Shared.with_mutex<store.Store, bool>(db_ref) { mut s => s.has_approval_grant(thread_id, tool) ?? false }
+        || store.run_store< bool>(db_ref) { mut s => s.has_approval_grant(thread_id, tool) ?? false }
 }
 
 /// Takes the answer to an approval, which counts once.
@@ -61,7 +61,7 @@ priv fn take_decision(book_ref: std.sync.Shared<std.sync.Mutex<ApprovalBook>>, k
 }
 
 /// Remembers what `decision` allows from here on, and leaves the whole of it for whoever asked.
-priv fn note_decision(fx: FalqRuntime, card: PendingCard, decision: agent.ApprovalDecision) needs { std.sys.Fs, std.sys.Clock } {
+priv fn note_decision(fx: FalqRuntime, card: PendingCard, decision: agent.ApprovalDecision) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let wire = std.json.decode<ApprovalCardWire>(card.payload_json) ?? ApprovalCardWire {}
     std.sync.Shared.with_mutex<ApprovalBook, ()>(fx.approvals) { mut book =>
         book.decisions.insert(card_key(card.turn_id, card.call_id), decision.clone())
@@ -69,7 +69,7 @@ priv fn note_decision(fx: FalqRuntime, card: PendingCard, decision: agent.Approv
     }
     if decision == .AcceptAlways && !wire.tool.is_empty() {
         let now_ms = wall_ms()
-        std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s => let _ = (try s.add_approval_grant(card.thread_id, wire.tool, now_ms)).is_ok() }
+        store.run_store< ()>(fx.db) { mut s => let _ = (try s.add_approval_grant(card.thread_id, wire.tool, now_ms)).is_ok() }
     }
 }
 
@@ -93,9 +93,9 @@ pub layer BookedApprovals(book_ref: std.sync.Shared<std.sync.Mutex<ApprovalBook>
 /// asked about every time, since it goes to the control below directly.
 pub layer RememberedApprovals(
     book_ref: std.sync.Shared<std.sync.Mutex<ApprovalBook>>,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     thread_id: str,
-): agent.TurnControl needs { agent.TurnControl, std.sys.Fs } {
+): agent.TurnControl needs { store.FalqDb, agent.TurnControl, std.sys.Fs } {
     fn request_confirm(call_id: str, tool: str, args_json: str) -> bool {
         is_remembered_approval(book_ref, db_ref, thread_id, tool) || agent.TurnControl.request_confirm(call_id, tool, args_json)
     }

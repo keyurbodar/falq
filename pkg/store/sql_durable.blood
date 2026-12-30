@@ -108,18 +108,16 @@ pub fn sql_batch_upsert_and_read_plugin_rows(
     res.rows(slot)?
 }
 
-/// Production file-backed atomic plugin mutation commit using Blood's official `pkg/sql`
-/// (`provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) }` + `sql.batch()`).
-/// Runs all upserts and deletes in ONE atomic SQLite transaction with zero raw `bsqlite` unpacks.
-pub fn sql_commit_plugin_mutations_file(
-    db_path: str,
+/// Atomic plugin mutation commit using the ambient persistent `FalqDb` + `DbViaFalq` + `sql.batch()`.
+/// Zero per-call SQLite opens, zero raw `bsqlite` unpacks — executes all upserts/deletes in ONE batch.
+pub fn sql_commit_plugin_mutations(
     plugin_id: str,
     muts: [ExtPluginMutation],
     now_ms: i64,
-) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Result<u64, str> needs { FalqDb } {
     if muts.is_empty() { return .Ok(0u64) }
-    let res: Result<u64, sql.Error> = try {
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+    let res: Result<u64, sql.Error> = provide { DbViaFalq } {
+        try {
             let b = sql.batch()
             for m in muts {
                 if m.op == "delete" {

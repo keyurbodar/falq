@@ -462,13 +462,9 @@ priv fn project_of_dir(dir: str, projects: [(str, str)]) -> str needs { std.sys.
 
 /// The directories to follow, each with its project: those of projects first, whose number is the second result, then
 /// the worktrees and own folders of recent threads.
-priv fn vcs_workspaces(fx: FalqRuntime, fallback_dir: str) -> (Vec<(str, str)>, u64) needs { std.sys.Fs } {
-    let rows = projects_of(fx.db, fx.readers)
-    let threads = if fx.readers is .Some(rp) && (try rp.list_threads(VCS_THREADS)) is .Ok(found) {
-        found
-    } else {
-        std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(fx.db) { mut s => s.list_threads(VCS_THREADS) ?? [] }
-    }
+priv fn vcs_workspaces(fx: FalqRuntime, fallback_dir: str) -> (Vec<(str, str)>, u64) needs { store.FalqDb, std.sys.Fs } {
+    let rows = projects_of(fx.db)
+    let threads = store.run_store< Vec<store.ThreadRow>>(fx.db) { mut s => s.list_threads(VCS_THREADS) ?? [] }
     let out: Vec<(str, str)> = []
     if !fallback_dir.is_empty() { out.push((fallback_dir.clone(), "default")) }
     for p in rows {
@@ -488,10 +484,10 @@ priv fn vcs_workspaces(fx: FalqRuntime, fallback_dir: str) -> (Vec<(str, str)>, 
 }
 
 /// Tells everybody the new state of a workspace.
-priv fn publish_vcs_status(fx: FalqRuntime, ev: VcsStatusEvent) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn publish_vcs_status(fx: FalqRuntime, ev: VcsStatusEvent) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let out = ev.clone()
-    out.pr = known_branch_pr(fx.db, fx.readers, ev.cwd, ev.status)
-    want_branch_pr(fx.db, fx.readers, fx.scm, ev.cwd, ev.status)
+    out.pr = known_branch_pr(fx.db, ev.cwd, ev.status)
+    want_branch_pr(fx.db, fx.scm, ev.cwd, ev.status)
     let payload = std.json.encode(out)
     if !ev.project_id.is_empty() { agent.publish_live(fx.hub, "workspace:${ev.project_id}", ev.r#type, payload) }
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, ev.r#type, payload)
@@ -510,7 +506,7 @@ pub fn run_vcs_watch(
     fallback_dir: str,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
-) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.os.Libc, http.SseHub, agent.LiveFanout } {
     defer {
         if move ready is .Some(r) {
             std.sync.Shared.release_atomic<bool>(move r)

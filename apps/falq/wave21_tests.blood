@@ -25,7 +25,16 @@ priv fn served_as(srv: http.TestServer, path: str) -> (str, str) needs { http.Ex
 }
 
 test "only a page that html_render made runs its scripts, whatever an upload or a request says" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let fx = FalqRuntime.from_cell(f.cell)
@@ -70,10 +79,21 @@ test "only a page that html_render made runs its scripts, whatever an upload or 
             }
         }
     }
+        }
+    }
 }
 
 test "html_render refuses what is no page, is there for every harness, and asks nobody" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let fx = test_runtime("")?
         defer { FalqRuntime.close(move fx) }
         let cell = fx.to_cell()
@@ -112,6 +132,8 @@ test "html_render refuses what is no page, is there for every harness, and asks 
             provide { EditApprovals(false, "/w") } {
                 assert agent.TurnControl.request_confirm("c", HTML_RENDER_TOOL, "{}") && !agent.TurnControl.request_confirm("c", "bash", "{}")
             }
+        }
+    }
         }
     }
 }
@@ -160,7 +182,16 @@ while IFS= read -r line; do :; done
 "##
 
 test "a probe learns the commands of Claude and Pi, a turn learns new ones, and the first page has them all" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-commands")?
@@ -185,7 +216,7 @@ test "a probe learns the commands of Claude and Pi, a turn learns new ones, and 
             let srv = http.TestServer.new()?
             // As an earlier version left it, a minute ago.
             let old = store.ProviderStatusRow { harness_id: "claude", ok: true, payload_json: "{\"version\":\"1\",\"models\":[]}", probed_at_ms: wall_ms() }
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s => try s.upsert_provider_status(old) }?
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s => try s.upsert_provider_status(old) }?
             let ask = HarnessProbeRequest { cwd: dir.clone(), max_age_ms: 60_000i64 }
             let claude = srv.call(http.TestReq.post("/api/v1/harnesses/claude/probe").json(ask).bearer(EDGE_KEY)).json<HarnessStatusReply>()?
             assert !claude.cached && claude.ok && claude.models.len() == 1u64 && claude.version == "2.0.0"
@@ -197,7 +228,7 @@ test "a probe learns the commands of Claude and Pi, a turn learns new ones, and 
             // What agents announce in the middle of a turn: one that was probed, and one that never was.
             let snap = agent.AcpSessionSnapshot { session_id: "s", mode: "ask", commands_json: "[{\"name\":\"old\"}]" }
             let probed = store.ProviderStatusRow { harness_id: "antigravity", ok: true, payload_json: std.json.encode(snap), probed_at_ms: 5i64 }
-            std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s => try s.upsert_provider_status(probed) }?
+            store.run_store< Result<(), sql.Error>>(f.db) { mut s => try s.upsert_provider_status(probed) }?
             let told = "{\"session_id\":\"s\",\"commands\":[{\"name\":\"goal\",\"description\":\"G\"}]}"
             let at = app_events(f.hub, 0u64).len()
             provide { QuietEvents } {
@@ -212,13 +243,15 @@ test "a probe learns the commands of Claude and Pi, a turn learns new ones, and 
             }
             let news = [e.data.clone() for e in app_events(f.hub, 0u64)[at..] if e.event == "harness_updated"]
             assert news.len() == 2u64 && news[0].contains("\"harness_id\":\"antigravity\"") && news[0].contains("\"name\":\"goal\"")
-            let row = std.sync.Shared.with_mutex<store.Store, Option<store.ProviderStatusRow>>(f.db) { mut s => s.get_provider_status("antigravity") ?? .None }
+            let row = store.run_store< Option<store.ProviderStatusRow>>(f.db) { mut s => s.get_provider_status("antigravity") ?? .None }
             assert row is .Some(r) && r.probed_at_ms == 5i64 && std.json.decode<agent.AcpSessionSnapshot>(r.payload_json)?.mode == "ask"
 
             let first = srv.call(http.TestReq.get("/api/v1/bootstrap").bearer(EDGE_KEY)).json<BootstrapReply>()?.harness_commands
             assert first.len() == 4u64
             assert first.get_cloned("claude") == .Some(claude.commands) && first.get_cloned("pi") == .Some(pi.commands)
             assert first.get_cloned("antigravity") == .Some([HarnessSlashCommand { name: "goal", description: "G" }]) && first.get_cloned("codex") == first.get_cloned("antigravity")
+        }
+    }
         }
     }
 }
@@ -228,7 +261,16 @@ priv fn catalog_of(srv: http.TestServer, query: str) -> http.TestRes needs { htt
 }
 
 test "the catalog has the skills of a project and of its person with their files, and Claude the commands of the project" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-catalog")?
@@ -284,6 +326,8 @@ test "the catalog has the skills of a project and of its person with their files
             let commands = srv.call(http.TestReq.get("/api/v1/bootstrap").bearer(EDGE_KEY)).json<BootstrapReply>()?.commands
             for id in ["skill:mine", "skill:gem", "skill:cod", "skill:sys", "skill:pie"] { assert commands.any({ c => c.id == id }) }
             assert read_turn_skill(fx, work, ActivePlugins {}, "slice")?.body.contains("body of slice")
+        }
+    }
         }
     }
 }
@@ -378,7 +422,16 @@ test "work in one project leaves what is cached of another" {
 priv fn marked(entries: Vec<WorkspaceEntry>) -> str { std.text.join(["${e.path}${if e.ignored { "!" } else { "" }}" for e in entries], " ") }
 
 test "one level of a directory shows and marks what git ignores, and many directories come in one answer" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-batch")?
@@ -421,6 +474,8 @@ test "one level of a directory shows and marks what git ignores, and many direct
             assert srv.call(http.TestReq.post(batch).json(WorkspaceEntriesBatchRequest { project_id: "q", paths: [""] }).bearer(EDGE_KEY)).status == 404u16
         }
     }
+        }
+    }
 }
 
 // ---- terminals and the scratch project ----
@@ -432,7 +487,16 @@ priv fn standby_dir(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState
 }
 
 test "a shell waits for the first terminal where the latest thread works, and is replaced once it is taken" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-standby")?
@@ -462,14 +526,25 @@ test "a shell waits for the first terminal where the latest thread works, and is
         assert standby_dir(f.terms) == "${root}/project"
         assert std.sync.Shared.with_mutex<agent.TerminalHubState, u64>(f.terms) { mut st => st.list().len() } == 1u64
     }
+        }
+    }
 }
 
-priv fn name_scratch(db: std.sync.Shared<std.sync.Mutex<store.Store>>, made: store.ProjectRow, name: str) -> bool needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s => (try s.upsert_project(store.ProjectRow { name: name.clone(), ..made.clone() })).is_ok() }
+priv fn name_scratch(db: store.Store, made: store.ProjectRow, name: str) -> bool needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< bool>(db) { mut s => (try s.upsert_project(store.ProjectRow { name: name.clone(), ..made.clone() })).is_ok() }
 }
 
 test "the project of threads without one is called No project, unless a person named it" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let f = EdgeFixture.open()?
         defer { f.close() }
         let td = std.r#test.TempDir.with_prefix("falq-scratch-name")?
@@ -481,11 +556,13 @@ test "the project of threads without one is called No project, unless a person n
         assert made.name == "No project"
         // From an earlier version: at the next start, and when it is asked for.
         assert name_scratch(f.db, made, "Scratch")
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s => try rename_old_scratch(mut s) }?
+        store.run_store< Result<(), sql.Error>>(f.db) { mut s => try rename_old_scratch(mut s) }?
         assert stored_project(f.db, SCRATCH_PROJECT) is .Some(p) && p.name == "No project"
         assert name_scratch(f.db, made, "Scratch") && ensure_scratch_project(fx)?.name == "No project"
         assert name_scratch(f.db, made, "Playground") && ensure_scratch_project(fx)?.name == "Playground"
-        std.sync.Shared.with_mutex<store.Store, Result<(), bsqlite.Error>>(f.db) { mut s => try rename_old_scratch(mut s) }?
+        store.run_store< Result<(), sql.Error>>(f.db) { mut s => try rename_old_scratch(mut s) }?
         assert stored_project(f.db, SCRATCH_PROJECT) is .Some(q) && q.name == "Playground"
+    }
+        }
     }
 }

@@ -255,55 +255,51 @@ priv fn guard_finish_file_write(fx: FalqRuntime, turn_id: str, key: str, written
 }
 
 /// Saves the content `key` had before this turn first touched it, or that there was no such file.
-priv fn checkpoint_file(fx: FalqRuntime, job: agent.TurnJob, key: str, before: Option<str>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn checkpoint_file(fx: FalqRuntime, job: agent.TurnJob, key: str, before: Option<str>) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     checkpoint_files(fx, job, [(key.clone(), before.clone())]).is_some()
 }
 
 /// Saves what each `(key, content)` held before this turn first touched it: all of them, or none. Undo writes a turn's
 /// checkpoints back in order, so a later snapshot of the same file would win over the first: only one is kept. Returns
 /// the ids of the new ones, or `.None` when they could not be saved.
-priv fn checkpoint_files(fx: FalqRuntime, job: agent.TurnJob, files: [(str, Option<str>)]) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Clock } {
+priv fn checkpoint_files(fx: FalqRuntime, job: agent.TurnJob, files: [(str, Option<str>)]) -> Option<Vec<str>> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_ms()
-    std.sync.Shared.with_mutex<store.Store, Option<Vec<str>>>(fx.db) { mut s =>
-        let saved = try save_new_checkpoints(mut s, job, files, now_ms)
-        if saved is .Err(_) {
-            let _ = (try s.db.exec("ROLLBACK")).is_ok()
-        }
-        saved.ok()
+    store.run_store< Option<Vec<str>>>(fx.db) { mut s =>
+        (try save_new_checkpoints(mut s, job, files, now_ms)).ok()
     }
 }
 
-priv fn save_new_checkpoints(mut s: store.Store, job: agent.TurnJob, files: [(str, Option<str>)], now_ms: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = s.db.exec("BEGIN IMMEDIATE")?
-    let held: Set<str> = Set.new()
-    for row in s.list_checkpoints(job.turn_id)? {
-        let _ = held.insert(row.path.clone())
-    }
-    let ids: Vec<str> = []
-    for (key, before) in files {
-        if !held.insert(key.clone()) {
-            continue
+priv fn save_new_checkpoints(mut s: store.Store, job: agent.TurnJob, files: [(str, Option<str>)], now_ms: i64) -> Vec<str> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    store.db_tx<Vec<str>> { _ =>
+        let held: Set<str> = Set.new()
+        for row in s.list_checkpoints(job.turn_id)? {
+            let _ = held.insert(row.path.clone())
         }
-        let id = "cp:${job.turn_id}:${key}"
-        s.record_checkpoint_full(store.NewFileCheckpointInput {
-            id: id.clone(),
-            thread_id: job.thread_id.clone(),
-            turn_id: job.turn_id.clone(),
-            path: key.clone(),
-            before_content: if before is .Some(text) { text.clone() } else { "" },
-            was_missing: before is .None,
-            created_at: now_ms,
-        })?
-        ids.push(id)
-    }
-    let _ = s.db.exec("COMMIT")?
-    ids
+        let ids: Vec<str> = []
+        for (key, before) in files {
+            if !held.insert(key.clone()) {
+                continue
+            }
+            let id = "cp:${job.turn_id}:${key}"
+            s.record_checkpoint_full(store.NewFileCheckpointInput {
+                id: id.clone(),
+                thread_id: job.thread_id.clone(),
+                turn_id: job.turn_id.clone(),
+                path: key.clone(),
+                before_content: if before is .Some(text) { text.clone() } else { "" },
+                was_missing: before is .None,
+                created_at: now_ms,
+            })?
+            ids.push(id)
+        }
+        ids
+    }?
 }
 
-priv fn drop_checkpoint(fx: FalqRuntime, id: str) needs { std.sys.Fs } {
-    let row: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(id))]
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-        (try s.db.exec_params("DELETE FROM file_checkpoints WHERE id = ?", row.view_of())).is_ok()
+priv fn drop_checkpoint(fx: FalqRuntime, id: str) needs { store.FalqDb, std.sys.Fs } {
+    let row: Vec<sql.Val> = [.Text(id.clone())]
+    let _ = store.run_store< bool>(fx.db) { mut _s =>
+        (try store.db_exec("DELETE FROM file_checkpoints WHERE id = ?", row.view_of())).is_ok()
     }
 }
 
@@ -337,7 +333,7 @@ priv fn check_not_generated(target: WriteTarget, old: str) fails { agent.ToolErr
 }
 
 /// [[check_keeps_secrets]], then saves `old` for undo.
-priv fn prepare_overwrite(fx: FalqRuntime, job: agent.TurnJob, target: WriteTarget, key: str, old: str, new_text: str) needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn prepare_overwrite(fx: FalqRuntime, job: agent.TurnJob, target: WriteTarget, key: str, old: str, new_text: str) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     check_keeps_secrets(fx, target, old, new_text)?
     if !checkpoint_file(fx, job, key, .Some(old.clone())) {
         fail tool_error(target.tool, "could not save an undo checkpoint for '${target.path}'; nothing was written")
@@ -351,7 +347,7 @@ priv fn write_guarded(
     job: agent.TurnJob,
     target: WriteTarget,
     plan: Option<str> -> Result<PlannedWrite, agent.ToolError>,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let tool = target.tool
     if target.path.is_empty() {
         fail tool_error(tool, "path is empty")
@@ -402,7 +398,7 @@ priv fn record_ai_line_attribution(
     abs_path: str,
     before: Option<str>,
     after: str,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let new_lines: Vec<str> = [ln.clone() for ln in std.text.lines(after)]
     if new_lines.is_empty() {
         return
@@ -426,18 +422,18 @@ priv fn record_ai_line_attribution(
     }
     let now_ms = wall_ms()
     let worktree = std.path.parent(abs_path) ?? ""
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
-        let params: Vec<bsqlite.OwnedVal> = [
-            .Text(std.bytes.of_str(worktree)),
-            .Text(std.bytes.of_str(abs_path)),
+    let _ = store.run_store< bool>(fx.db) { mut _s =>
+        let params: Vec<sql.Val> = [
+            .Text(worktree.clone()),
+            .Text(abs_path.clone()),
             .Int(start_line),
             .Int(end_line),
-            .Text(std.bytes.of_str("ai")),
-            .Text(std.bytes.of_str(job.thread_id)),
-            .Text(std.bytes.of_str(job.turn_id)),
+            .Text("ai"),
+            .Text(job.thread_id.clone()),
+            .Text(job.turn_id.clone()),
             .Int(now_ms),
         ]
-        (try s.db.exec_params(
+        (try store.db_exec(
             "INSERT OR REPLACE INTO review_line_attributions (worktree, file_path, line_start, line_end, author, thread_id, turn_id, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params.view_of(),
         )).is_ok()
@@ -467,7 +463,7 @@ priv fn diff_reply(fx: FalqRuntime, target: WriteTarget, before: str, after: str
     reply
 }
 
-priv fn run_write_file(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_write_file(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let target = WriteTarget { tool: a.tool.clone(), path: agent.arg_req_str(a, "path")?, allow_generated: agent.arg_bool(a, "allow_generated")? }
     let content = agent.arg_req_str(a, "content")?
     write_guarded(fx, job, target, { before =>
@@ -476,7 +472,7 @@ priv fn run_write_file(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCur
     })?
 }
 
-priv fn run_edit_file(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_edit_file(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let target = WriteTarget { tool: a.tool.clone(), path: agent.arg_req_str(a, "path")?, allow_generated: agent.arg_bool(a, "allow_generated")? }
     let old_str = agent.arg_req_str(a, "old_str")?
     let new_str = agent.arg_req_str(a, "new_str")?
@@ -491,7 +487,7 @@ priv fn plan_edit(fx: FalqRuntime, target: WriteTarget, before: Option<str>, old
     PlannedWrite { reply: diff_reply(fx, target, text, r.updated, note), text: .Some(r.updated) }
 }
 
-priv fn run_hashline_edit(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_hashline_edit(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let target = WriteTarget { tool: a.tool.clone(), path: agent.arg_req_str(a, "path")?, allow_generated: agent.arg_bool(a, "allow_generated")? }
     let raw = agent.arg_raw_json(a, "edits", "[]")?
     let edits = try {
@@ -523,7 +519,7 @@ priv fn plan_patch(fx: FalqRuntime, target: WriteTarget, old: str, patch: str) -
 }
 
 /// Applies `patch`, or merges `merge_theirs` when it is given. Either may create the file.
-priv fn run_apply_patch(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_apply_patch(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let target = WriteTarget { tool: a.tool.clone(), path: agent.arg_req_str(a, "path")?, allow_generated: agent.arg_bool(a, "allow_generated")? }
     let patch = agent.arg_str(a, "patch")?
     let merges = !agent.arg_raw_json(a, "merge_theirs", "")?.is_empty()
@@ -548,7 +544,7 @@ priv fn run_apply_patch(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCu
 
 /// `ast` with `replace_symbol`. The tool finds the symbol and writes the file itself, here under the turn's lease and
 /// after the same checks and checkpoint as any other edit.
-priv fn run_replace_symbol(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_replace_symbol(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let target = WriteTarget { tool: a.tool.clone(), path: agent.arg_req_str(a, "path")? }
     let replacement = agent.arg_req_str(a, "replacement")?
     let key = file_key(target.path)
@@ -583,7 +579,7 @@ priv struct LeasedRewrite {
 
 /// `ast` with `pattern_replace`, unless it is a dry run. One walk finds the files with a match. All of those are leased,
 /// rewritten in memory, checked like any other edit and checkpointed before the first is written, and no others are.
-priv fn run_pattern_replace(fx: FalqRuntime, job: agent.TurnJob, work_root: str, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_pattern_replace(fx: FalqRuntime, job: agent.TurnJob, work_root: str, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let req = agent.AstRequest {
         op: "pattern_replace",
         path: agent.arg_str(a, "path")?,
@@ -615,7 +611,7 @@ priv fn replace_in_leased(
     req: agent.AstRequest,
     plan: agent.PatternReplacePlan,
     mut held: Vec<LeasedFile>,
-) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+) -> Vec<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let keys: Set<str> = Set.new()
     let rewrites: Vec<LeasedRewrite> = Vec.with_capacity(plan.files.len())
     let saved: Vec<(str, Option<str>)> = Vec.with_capacity(plan.files.len())
@@ -665,7 +661,7 @@ priv fn replace_in_leased(
 
 /// `archive` with `extract` or `create`, which only ever make new files. All of them are leased, and checkpointed as
 /// absent, before the first is written, so undo removes them.
-priv fn run_archive_write(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, call: agent.ToolCall, made: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_archive_write(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor, call: agent.ToolCall, made: [str]) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     // Many files can be involved, so they go to a holder that lets go of them all at once.
     let holder = "archive:${job.turn_id}:${std.sync.next_unique_id()}"
     defer std.sync.Shared.with_mutex<durable.FileGuardState, ()>(fx.file_guard) { mut g => g.release_turn(holder) }
@@ -695,7 +691,7 @@ priv fn run_archive_write(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgs
     }
 }
 
-priv fn run_ast(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_ast(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     for path in [agent.arg_str(a, "path")?, agent.arg_str(a, "dir")?] {
         if !path.is_empty() {
@@ -710,7 +706,7 @@ priv fn run_ast(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent
     }
 }
 
-priv fn run_archive(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_archive(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let a = tool_args(call)?
     let archive = agent.arg_req_str(a, "archive_path")?
     let given = agent.arg_str(a, "target_dir")?
@@ -734,7 +730,7 @@ priv fn run_archive(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: a
 
 /// Snapshots a file for undo before something no tool can see through, such as `bash`, changes it. The reply has the
 /// Merkle root of all files this turn has checkpointed, so an equal root later means that none of them changed.
-priv fn run_checkpoint(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+priv fn run_checkpoint(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
     let path = agent.arg_req_str(a, "path")?
     let key = file_key(path)
     let text = match read_disk_text(key) {
@@ -745,20 +741,20 @@ priv fn run_checkpoint(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCur
     if !checkpoint_file(fx, job, key, .Some(text)) {
         fail tool_error(a.tool, "could not save the checkpoint")
     }
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.CheckpointRow>>(fx.db) { mut s => s.list_checkpoints(job.turn_id) ?? [] }
+    let rows = store.run_store< Vec<store.CheckpointRow>>(fx.db) { mut s => s.list_checkpoints(job.turn_id) ?? [] }
     let present = [cp.path.clone() for cp in rows if std.sys.Fs.exists(cp.path) ?? false]
     let root = agent.checkpoint_merkle_root(present.view_of())?
     "ok: rewind restores '${path}' to its first checkpoint of this turn\nmerkle_root: ${root} (${present.len()} checkpointed file(s) as they are now)"
 }
 
 /// Puts files this turn changed back to how they were before it, all of them or only `path`.
-priv fn run_rewind(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { std.sys.Fs } fails { agent.ToolError } {
+priv fn run_rewind(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCursor) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
     if store.InteractionMode.parse(job.options.interaction_mode) == .Some(.Plan) {
         fail tool_error(a.tool, "disabled in plan (read-only) mode")
     }
     let path = agent.arg_str(a, "path")?
     let only = if path.is_empty() { "" } else { file_key(path) }
-    let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.FullCheckpointRow>>(fx.db) { mut s => s.list_turn_checkpoints_full(job.turn_id) ?? [] }
+    let rows = store.run_store< Vec<store.FullCheckpointRow>>(fx.db) { mut s => s.list_turn_checkpoints_full(job.turn_id) ?? [] }
     let selected: Vec<store.FullCheckpointRow> = []
     let names: Vec<str> = []
     for cp in rows {
@@ -830,7 +826,7 @@ priv fn read_image(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) ->
 /// Refuses silent fallback to `"local"` when a turn targets a remote `machine_id`.
 priv fn enforce_local_host_boundary(job: agent.TurnJob, tool: str) fails { agent.ToolError } {
     let target_machine = job.options.machine_id.trim()
-    if !target_machine.is_empty() {
+    if !target_machine.is_empty() && target_machine != WORKTREE_MACHINE {
         if agent.assert_execution_host_matches(target_machine, "local") is .Err(msg) {
             fail tool_error(tool, msg)
         }
@@ -839,7 +835,7 @@ priv fn enforce_local_host_boundary(job: agent.TurnJob, tool: str) fails { agent
 
 /// Runs a tool that works on this machine's files, or answers `.None` for any other. Replies are not
 /// redacted yet. In a turn with a `work_root`, the tools that take several paths refuse any that leads out of it.
-priv fn run_file_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, agent.ToolRunner } fails { agent.ToolError } {
+priv fn run_file_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, call: agent.ToolCall) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, agent.ToolRunner } fails { agent.ToolError } {
     enforce_local_host_boundary(job, call.name)?
     match call.name {
         "read_file" => {
@@ -970,7 +966,7 @@ priv struct McpCallInput {
 /// Runs an MCP call with its turn on record. An MCP client asks its questions on the thread that made
 /// the call, which is how [[FalqMcpInteraction]] finds the turn to ask. On HTTP 401 / auth-required errors,
 /// publishes `mcp_sign_in_requested` and persists a `mcp_sign_in` timeline item so the sign-in card renders inline.
-priv fn call_mcp(fx: FalqRuntime, job: agent.TurnJob, req: McpCallInput) -> str needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.McpTools } fails { agent.ToolError } {
+priv fn call_mcp(fx: FalqRuntime, job: agent.TurnJob, req: McpCallInput) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout, agent.McpTools } fails { agent.ToolError } {
     let caller = std.perf.thread_id()
     std.sync.Shared.with_mutex<Map<u64, (str, str)>, ()>(fx.mcp_callers) { mut m => m.insert(caller, (job.thread_id.clone(), job.turn_id.clone())) }
     defer {
@@ -1007,7 +1003,7 @@ priv layer FalqScriptTools(
     is_remote: bool,
     work_root: str,
     active: ActivePlugins,
-): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } {
+): agent.ToolRunner needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } {
     fn execute(given: agent.ToolCall) -> str fails { agent.ToolError } {
         let call = agent.ToolCall { id: "${script_id}:${given.id}", ..given.clone() }
         let fx = FalqRuntime.from_cell(cell)
@@ -1030,18 +1026,18 @@ priv layer FalqScriptTools(
 
 /// The server's tools that scripts may call as well as the model: they need nothing from the turn but its limits. `.None`
 /// for any other tool. No reply holds a secret.
-priv fn run_shared_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools, agent.Embedder } fails { agent.ToolError } {
+priv fn run_shared_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools, agent.Embedder } fails { agent.ToolError } {
     if is_orchestrator_tool(call.name) {
         return .Some(run_orchestrator_tool(fx, job, call)?)
     }
     match call.name {
         "memory_search" => {
             let a = tool_args(call)?
-            .Some(std.json.encode(recall_memory_hybrid_with_readers(fx.db, fx.readers, fx.vec_cache, agent.arg_req_str(a, "query")?, agent.arg_u64(a, "limit", 5u64)?)))
+            .Some(std.json.encode(recall_memory_hybrid_with_readers(fx.db, fx.vec_cache, agent.arg_req_str(a, "query")?, agent.arg_u64(a, "limit", 5u64)?)))
         }
         "doc_read" => {
             let id = agent.arg_req_str(tool_args(call)?, "id")?
-            let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s => s.get_document(id) ?? .None }
+            let found = store.run_store< Option<store.DocumentRow>>(fx.db) { mut s => s.get_document(id) ?? .None }
             let .Some(doc) = found else {
                 fail tool_error(call.name, "document '${id}' not found")
             }
@@ -1055,7 +1051,7 @@ priv fn run_shared_tool(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCal
     }
 }
 
-priv fn run_script_tool(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool, work_root: str, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } fails { agent.ToolError } {
+priv fn run_script_tool(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool, work_root: str, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, agent.Embedder } fails { agent.ToolError } {
     if is_web_tool(call.name) {
         return WebTools.call(call.name, call.args_json)?
     }
@@ -1165,7 +1161,7 @@ priv fn with_stored_plugins(extensions: [agent.ExtensionManifest], stored: [agen
 }
 
 /// The [[installed_extensions]] as plugins, under the stored ones.
-priv fn installed_plugins(fx: FalqRuntime, cwd: str) -> Vec<agent.PluginManifest> needs { std.sys.Fs, std.sys.Clock } {
+priv fn installed_plugins(fx: FalqRuntime, cwd: str) -> Vec<agent.PluginManifest> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     with_stored_plugins(installed_extensions(fx, cwd).view_of(), stored_plugins(fx.db).view_of())
 }
 
@@ -1175,7 +1171,7 @@ priv fn enabled_extensions(installed: [agent.ExtensionManifest], stored: [agent.
 }
 
 /// What is switched on for work in `cwd`.
-priv fn active_plugins(fx: FalqRuntime, cwd: str) -> ActivePlugins needs { std.sys.Fs, std.sys.Clock } {
+priv fn active_plugins(fx: FalqRuntime, cwd: str) -> ActivePlugins needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let stored = stored_plugins(fx.db)
     let installed = installed_extensions(fx, cwd)
     let plugins = [p.clone() for p in with_stored_plugins(installed.view_of(), stored.view_of()) if p.enabled]
@@ -1203,12 +1199,12 @@ pub fn resolve_vault_secret_value(raw: str, op_bin: str = "op") -> str needs { s
 /// The vault secrets of plugin `plugin_id`, stored as `plugin:<id>:<name>`, as `<name>=<value>` entries for its
 /// processes. Any value formatted as `op://<vault>/<item>/<field>` is resolved via 1Password CLI when available.
 /// One that does not open is left out.
-priv fn plugin_vault_env(fx: FalqRuntime, plugin_id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+priv fn plugin_vault_env(fx: FalqRuntime, plugin_id: str) -> Vec<str> needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
     if fx.vault_key.is_empty() || plugin_id.is_empty() {
         return []
     }
     let pref = agent.plugin_vault_key(plugin_id, "")
-    let raw_pairs: Vec<(str, str)> = std.sync.Shared.with_mutex<store.Store, Vec<(str, str)>>(fx.db) { mut s =>
+    let raw_pairs: Vec<(str, str)> = store.run_store< Vec<(str, str)>>(fx.db) { mut s =>
         let pairs: Vec<(str, str)> = []
         for k in s.vault_list_prefix(pref) ?? [] {
             let short = k[pref.len()..k.len()].clone()
@@ -1231,7 +1227,7 @@ priv fn plugin_vault_env(fx: FalqRuntime, plugin_id: str) -> Vec<str> needs { st
 }
 
 /// The [[plugin_vault_env]] of `p`. Workspace-discovered plugins (`source == "workspace"`) never receive user vault secrets.
-priv fn plugin_manifest_vault_env(fx: FalqRuntime, p: agent.PluginManifest) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+priv fn plugin_manifest_vault_env(fx: FalqRuntime, p: agent.PluginManifest) -> Vec<str> needs { store.FalqDb, std.sys.Fs, std.sys.Process } {
     if p.source == "workspace" {
         return []
     }
@@ -1296,39 +1292,39 @@ pub fn compute_shell_action_cache_key(
 }
 
 /// Looks up a cached shell action output by content-addressed `key`.
-pub fn lookup_shell_action_cache(fx: FalqRuntime, key: str, now_ms: i64) -> Option<store.ActionCacheEntry> needs { std.sys.Fs } {
+pub fn lookup_shell_action_cache(fx: FalqRuntime, key: str, now_ms: i64) -> Option<store.ActionCacheEntry> needs { store.FalqDb, std.sys.Fs } {
     let clean = key.trim()
     if clean.is_empty() {
         return .None
     }
-    std.sync.Shared.with_mutex<store.Store, Option<store.ActionCacheEntry>>(fx.db) { mut s =>
+    store.run_store< Option<store.ActionCacheEntry>>(fx.db) { mut s =>
         s.action_cache_get(clean, now_ms) ?? .None
     }
 }
 
 /// Persists a deterministic shell action output into the SQLite Merkle action cache.
-pub fn store_shell_action_cache(fx: FalqRuntime, entry: store.ActionCacheEntry) -> bool needs { std.sys.Fs } {
+pub fn store_shell_action_cache(fx: FalqRuntime, entry: store.ActionCacheEntry) -> bool needs { store.FalqDb, std.sys.Fs } {
     if entry.key.trim().is_empty() {
         return false
     }
-    std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s =>
+    store.run_store< bool>(fx.db) { mut s =>
         (try s.action_cache_put(entry)).is_ok()
     }
 }
 
 /// Keeps what `lua` plugins store in the `plugin_kv` table, within the bounds of [[store.Store.plugin_kv_set]].
-pub layer StorePluginKv(db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>): agent.PluginKv needs { std.sys.Fs, std.sys.Clock } {
+pub layer StorePluginKv(db_ref: store.Store): agent.PluginKv needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     fn get(plugin_id: str, key: str) -> Option<str> {
-        std.sync.Shared.with_mutex<store.Store, Option<str>>(db_ref) { mut s => s.plugin_kv_get(plugin_id, key) ?? .None }
+        store.run_store< Option<str>>(db_ref) { mut s => s.plugin_kv_get(plugin_id, key) ?? .None }
     }
 
     fn set(plugin_id: str, key: str, value: str) -> bool {
         let now_ms = wall_ms()
-        std.sync.Shared.with_mutex<store.Store, bool>(db_ref) { mut s => s.plugin_kv_set(plugin_id, key, value, now_ms) ?? false }
+        store.run_store< bool>(db_ref) { mut s => s.plugin_kv_set(plugin_id, key, value, now_ms) ?? false }
     }
 
     fn del(plugin_id: str, key: str) -> bool {
-        std.sync.Shared.with_mutex<store.Store, bool>(db_ref) { mut s => s.plugin_kv_delete(plugin_id, key) ?? false }
+        store.run_store< bool>(db_ref) { mut s => s.plugin_kv_delete(plugin_id, key) ?? false }
     }
 }
 
@@ -1352,7 +1348,7 @@ pub layer FalqExtensionHost(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     job: agent.TurnJob,
     work_root: str,
-): agent.ExtensionHost needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): agent.ExtensionHost needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     fn call_tool(plugin_id: str, tool_name: str, args_json: str) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -1378,7 +1374,7 @@ pub layer FalqExtensionHost(
     fn doc_list(limit: i64) -> str {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRow>>(fx.db) { mut s => s.list_documents("", limit) ?? [] }
+        let rows = store.run_store< Vec<store.DocumentRow>>(fx.db) { mut s => s.list_documents("", limit) ?? [] }
         redact_json(fx, std.json.encode([DocSummary {
             id: d.id.clone(),
             project_id: d.project_id.clone(),
@@ -1393,7 +1389,7 @@ pub layer FalqExtensionHost(
     fn doc_get(id: str) -> Option<str> {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        let found = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s => s.get_document(id) ?? .None }
+        let found = store.run_store< Option<store.DocumentRow>>(fx.db) { mut s => s.get_document(id) ?? .None }
         if found is .Some(doc) { .Some(redact_json(fx, std.json.encode(doc))) } else { .None }
     }
 
@@ -1406,7 +1402,7 @@ pub layer FalqExtensionHost(
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
         let now_ms = wall_ms()
-        let saved = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s =>
+        let saved = store.run_store< Option<store.DocumentRow>>(fx.db) { mut s =>
             let held = s.get_document(id) ?? return .None
             if held is .Some(old) && overwritten_secret(fx, old.content, content) is .Some(_) {
                 return .None
@@ -1428,7 +1424,7 @@ pub layer FalqExtensionHost(
     fn thread_list(limit: i64) -> str {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
-        redact_json(fx, std.json.encode(std.sync.Shared.with_mutex<store.Store, Vec<store.ThreadRow>>(fx.db) { mut s => s.list_threads(limit) ?? [] }))
+        redact_json(fx, std.json.encode(store.run_store< Vec<store.ThreadRow>>(fx.db) { mut s => s.list_threads(limit) ?? [] }))
     }
 
     fn thread_get(id: str) -> Option<str> {
@@ -1479,7 +1475,7 @@ priv layer NativeTools(base_env: Vec<str>): agent.ToolRunner needs { std.sys.Fs,
 priv const NO_TURN: agent.TurnJob = agent.TurnJob { turn_id: "", thread_id: "", op_id: "", prompt: "" }
 
 /// Tells one plugin of an event, whatever its kind, and returns what it answered.
-priv fn dispatch_hook(fx: FalqRuntime, job: agent.TurnJob, work_root: str, p: agent.PluginManifest, event: str, payload_json: str) -> Vec<agent.HookDelivery> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+priv fn dispatch_hook(fx: FalqRuntime, job: agent.TurnJob, work_root: str, p: agent.PluginManifest, event: str, payload_json: str) -> Vec<agent.HookDelivery> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     if !agent.plugin_subscribes_hook(p, event) {
         return []
     }
@@ -1500,7 +1496,7 @@ priv fn dispatch_hook(fx: FalqRuntime, job: agent.TurnJob, work_root: str, p: ag
 }
 
 /// Tells the subscribed plugins of an event one at a time, so that each gets only its own vault secrets.
-priv fn dispatch_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], event: str, payload_json: str, job: agent.TurnJob = NO_TURN) -> agent.HookDispatchReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+priv fn dispatch_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], event: str, payload_json: str, job: agent.TurnJob = NO_TURN) -> agent.HookDispatchReport needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let deliveries: Vec<agent.HookDelivery> = []
     for p in plugins {
         for d in dispatch_hook(fx, job, "", p, event, payload_json) {
@@ -1511,7 +1507,7 @@ priv fn dispatch_hooks(fx: FalqRuntime, plugins: [agent.PluginManifest], event: 
 }
 
 /// Runs the tool `tool` of the plugin `plugin_id`, whatever its kind.
-priv fn run_plugin_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, plugins: [agent.PluginManifest], plugin_id: str, tool: str, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_plugin_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, plugins: [agent.PluginManifest], plugin_id: str, tool: str, args_json: str) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let vault_env: Vec<str> = []
     for p in plugins {
         if p.id != plugin_id {
@@ -1543,7 +1539,7 @@ priv fn check_tool_enabled(active: ActivePlugins, tool: str) fails { agent.ToolE
 /// Runs the extension tool that takes the place of the built-in tool `call` names, and returns its reply without
 /// secrets; `.None` when nothing does. Plan mode allows a built-in tool for what it does, which says nothing about the
 /// one in its place, so there it is refused like any other tool of a plugin.
-priv fn run_override(fx: FalqRuntime, job: agent.TurnJob, work_root: str, active: ActivePlugins, call: agent.ToolCall) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_override(fx: FalqRuntime, job: agent.TurnJob, work_root: str, active: ActivePlugins, call: agent.ToolCall) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let .Some(target) = active.overrides.get_cloned(call.name) else { return .None }
     let .Some((id, tool)) = agent.parse_plugin_tool_name(target) else { return .None }
     if job.options.interaction_mode == "plan" {
@@ -1570,7 +1566,7 @@ priv struct HookPayload {
 priv const HOOK_TEXT_MAX_BYTES: u64 = 8192u64
 
 /// Tells the subscribed plugins and waits for them. A hook that fails changes nothing for the turn.
-priv fn run_hooks(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, payload: HookPayload) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+priv fn run_hooks(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, payload: HookPayload) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     if !agent.has_hook(active.hook_mask, agent.extension_hook_mask(payload.event)) {
         return
     }
@@ -1608,7 +1604,7 @@ priv fn tool_payload(job: agent.TurnJob, event: str, call: agent.ToolCall) -> Ho
 /// asked once, after every hook has answered, about the arguments the tool would really run with. The turn's mode was
 /// applied to the call as the model made it, so new arguments that plan mode forbids fail here, and in an
 /// approval-required turn the human is asked again about any that differ from those they approved.
-priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, work_root: str, call: agent.ToolCall) -> agent.ToolCall needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+priv fn run_before_tool(fx: FalqRuntime, job: agent.TurnJob, active: ActivePlugins, work_root: str, call: agent.ToolCall) -> agent.ToolCall needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let next = call.clone()
     if !agent.has_hook(active.hook_mask, agent.HOOK_BEFORE_TOOL) {
         return next
@@ -1667,7 +1663,7 @@ priv const CONFIRM_POLL_MS: i64 = 50i64
 
 /// Asks a human whether `call` may run, showing them `why` and the arguments without secrets. A thread waits for one
 /// answer at a time, but may run several calls at once, so theirs are asked about one after another.
-priv fn confirm_for_plugins(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, why: str) -> bool needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn confirm_for_plugins(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall, why: str) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     while !claim_confirm(fx, job.thread_id) {
         if fx.turns.is_cancelled(job.thread_id) {
             return false
@@ -1702,7 +1698,7 @@ priv const HOOK_REPLY_MAX_BYTES: u64 = 51200u64
 
 /// Tells the `after_tool` hooks of a reply without secrets, one after another, and returns the reply to give: each hook
 /// sees what the one before it left. A hook that fails or times out changes nothing.
-priv fn run_after_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, active: ActivePlugins, call: agent.ToolCall, ok: bool, reply: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+priv fn run_after_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, active: ActivePlugins, call: agent.ToolCall, ok: bool, reply: str) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let next = reply.clone()
     if !agent.has_hook(active.hook_mask, agent.HOOK_AFTER_TOOL) {
         return next
@@ -1725,7 +1721,7 @@ priv fn run_after_tool(fx: FalqRuntime, job: agent.TurnJob, work_root: str, acti
 }
 
 /// What the `before_model` hooks add to the turn's own prompt, without secrets and cut to size; empty when none does.
-priv fn run_before_model(fx: FalqRuntime, job: agent.TurnJob, work_root: str, active: ActivePlugins) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
+priv fn run_before_model(fx: FalqRuntime, job: agent.TurnJob, work_root: str, active: ActivePlugins) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, http.SseHub, agent.LiveFanout } {
     let out = ""
     if !agent.has_hook(active.hook_mask, agent.HOOK_BEFORE_MODEL) {
         return out
@@ -1801,7 +1797,7 @@ pub layer FalqServerTools(
     work_root: str,
     active: ActivePlugins,
     tool_root: str,
-): agent.ToolRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, ToolLoadout, agent.ToolMedia, agent.Embedder } {
+): agent.ToolRunner needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, ToolLoadout, agent.ToolMedia, agent.Embedder } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         let fx = FalqRuntime.from_cell(cell)
         defer FalqRuntime.close(move fx)
@@ -1849,7 +1845,7 @@ priv fn run_server_tool(
     tool_root: str,
     active: ActivePlugins,
     call: agent.ToolCall,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, ToolLoadout, agent.ToolMedia, agent.Embedder } fails { agent.ToolError } {
+) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, agent.ToolRunner, agent.McpTools, WebTools, ToolLoadout, agent.ToolMedia, agent.Embedder } fails { agent.ToolError } {
     if run_override(fx, job, work_root, active, call)? is .Some(out) {
         return out
     }
@@ -1907,7 +1903,7 @@ priv fn run_server_tool(
     }
     if call.name == "mcp_tool_search" {
         let a = tool_args(call)?
-        let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.McpToolRow>>(fx.db) { mut s => s.list_mcp_tools() ?? [] }
+        let rows = store.run_store< Vec<store.McpToolRow>>(fx.db) { mut s => s.list_mcp_tools() ?? [] }
         let specs: Vec<agent.McpToolSpec> = Vec.with_capacity(rows.len())
         for r in rows {
             specs.push(agent.McpToolSpec {
@@ -1955,7 +1951,7 @@ priv fn run_server_tool(
             content: agent.arg_req_str(a, "content")?,
             updated_at: wall_ms(),
         }
-        let ok = std.sync.Shared.with_mutex<store.Store, bool>(fx.db) { mut s => (try s.set_core_memory(block.clone())).is_ok() }
+        let ok = store.run_store< bool>(fx.db) { mut s => (try s.set_core_memory(block.clone())).is_ok() }
         if !ok {
             fail tool_error(call.name, "failed to update core memory")
         }
@@ -1973,7 +1969,7 @@ priv fn run_server_tool(
             kind: agent.arg_str(a, "kind", "markdown")?,
         }
         let now_ms = wall_ms()
-        let saved = std.sync.Shared.with_mutex<store.Store, Option<store.DocumentRow>>(fx.db) { mut s =>
+        let saved = store.run_store< Option<store.DocumentRow>>(fx.db) { mut s =>
             (try s.upsert_document(row.clone(), now_ms)).ok()
         }
         let .Some(doc) = saved else {
@@ -1984,7 +1980,7 @@ priv fn run_server_tool(
     }
     if call.name == "doc_list" {
         let project_id = agent.arg_str(tool_args(call)?, "project_id")?
-        return std.json.encode(std.sync.Shared.with_mutex<store.Store, Vec<store.DocumentRow>>(fx.db) { mut s =>
+        return std.json.encode(store.run_store< Vec<store.DocumentRow>>(fx.db) { mut s =>
             s.list_documents(project_id, 50i64) ?? []
         })
     }
@@ -2104,27 +2100,27 @@ priv fn read_turn_skill(fx: FalqRuntime, cwd: str, active: ActivePlugins, name: 
 }
 
 pub layer SqliteStepStore(
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
-): agent.StepStore needs { std.sys.Fs, std.sys.Clock } {
+    db_ref: store.Store,
+): agent.StepStore needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     fn load_step(workflow_id: str, step_id: i64) -> Option<str> {
-        std.sync.Shared.with_mutex<store.Store, Option<str>>(db_ref) { mut s => s.get_durable_step(workflow_id, step_id) ?? .None }
+        store.run_store< Option<str>>(db_ref) { mut s => s.get_durable_step(workflow_id, step_id) ?? .None }
     }
 
     fn load_step_name(workflow_id: str, step_id: i64) -> Option<str> {
-        std.sync.Shared.with_mutex<store.Store, Option<str>>(db_ref) { mut s => durable_step_name(mut s, workflow_id, step_id) ?? .None }
+        store.run_store< Option<str>>(db_ref) { mut s => durable_step_name(mut s, workflow_id, step_id) ?? .None }
     }
 
     /// Replaces a step saved before: a run saves over one only after it stopped trusting the journal.
     fn save_step(workflow_id: str, step_id: i64, step_name: str, output_json: str) {
-        let row: Vec<bsqlite.OwnedVal> = [
-            .Text(std.bytes.of_str(workflow_id)),
+        let row: Vec<sql.Val> = [
+            .Text(workflow_id.clone()),
             .Int(step_id),
-            .Text(std.bytes.of_str(step_name)),
-            .Text(std.bytes.of_str(output_json)),
+            .Text(step_name.clone()),
+            .Text(output_json.clone()),
             .Int(wall_ms()),
         ]
-        let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref) { mut s =>
-            (try s.db.exec_params(
+        let _ = store.run_store< bool>(db_ref) { mut _s =>
+            (try store.db_exec(
                 "INSERT OR REPLACE INTO durable_steps (workflow_id, step_id, step_name, output_json, error_msg, created_at) VALUES (?, ?, ?, ?, '', ?)",
                 row.view_of(),
             )).is_ok()
@@ -2132,14 +2128,14 @@ pub layer SqliteStepStore(
     }
 }
 
-priv fn durable_step_name(mut s: store.Store, workflow_id: str, step_id: i64) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let key: Vec<bsqlite.OwnedVal> = [.Text(std.bytes.of_str(workflow_id)), .Int(step_id)]
-    let rs = s.db.query_params("SELECT step_name FROM durable_steps WHERE workflow_id = ? AND step_id = ?", key.view_of())?
-    if rs.rows.is_empty() {
+priv fn durable_step_name(mut s: store.Store, workflow_id: str, step_id: i64) -> Option<str> needs { store.FalqDb, std.sys.Fs } fails { sql.Error } {
+    let key: Vec<sql.Val> = [.Text(workflow_id.clone()), .Int(step_id)]
+    let rs = store.db_query("SELECT step_name FROM durable_steps WHERE workflow_id = ? AND step_id = ?", key.view_of())?
+    if rs.items.is_empty() {
         return .None
     }
-    match rs.rows[0].vals.view_of()[0] {
-        .Text(name) => (try std.text.from_utf8_slice(name.view_of())).ok()
+    match rs.items[0].vals.view_of()[0] {
+        .Text(name) => .Some(name.clone())
         _ => .None
     }
 }
@@ -2159,7 +2155,7 @@ pub fn run_ext_agent_tool(
     fx: FalqRuntime,
     cwd: str,
     call: agent.ToolCall,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
+) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     match call.name {
         "ext_list" => {
             let cfg = fx.current_config()
@@ -2287,7 +2283,7 @@ pub fn run_ext_agent_tool(
             let a = tool_args(call)?
             let ext_id = agent.arg_str(a, "id")?
             let limit = agent.arg_u64(a, "limit", store.EXT_UI_ERRORS_KEPT.to_u64())?.to_i64()
-            let rows = std.sync.Shared.with_mutex<store.Store, Vec<store.ExtUiError>>(fx.db) { mut s =>
+            let rows = store.run_store< Vec<store.ExtUiError>>(fx.db) { mut s =>
                 s.list_ext_ui_errors(ext_id, limit) ?? []
             }
             let w = std.json.Writer.new()

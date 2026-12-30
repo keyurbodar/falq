@@ -94,11 +94,22 @@ test "subagent hub refuses a reused task id without leaking a pool slot, and enf
 }
 
 test "routine probe reports output and exit status, times out, and cron uses the real UTC calendar" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         assert run_watch_probe("echo one", 5000u64)? == run_watch_probe("echo one", 5000u64)?
         assert run_watch_probe("echo one", 5000u64)? != run_watch_probe("echo one; exit 1", 5000u64)?
         assert (try run_watch_probe("sleep 5", 50u64)).is_err()
         assert (try run_watch_probe("rm -rf /", 50u64)).is_err()
+    }
+        }
     }
     // 2026-12-24T09:15:00Z, a Thursday.
     let t = utc_cron_time_from_ms(1798103700000u64)
@@ -107,8 +118,7 @@ test "routine probe reports output and exit status, times out, and cron uses the
     assert routine_state(failing).breaker_open && !routine_state(failing).can_fire()
 }
 
-priv fn close_db(move db: std.sync.Shared<std.sync.Mutex<store.Store>>) needs { std.sys.Fs } {
-    std.sync.Shared.release_mutex_with<store.Store>(move db) { move s => s.close() }
+priv fn close_db(move db: store.Store) needs { std.sys.Fs } {
 }
 
 priv fn close_cell(move cell: std.sync.Shared<std.sync.Mutex<TurnRuntime>>) {
@@ -116,14 +126,14 @@ priv fn close_cell(move cell: std.sync.Shared<std.sync.Mutex<TurnRuntime>>) {
 }
 
 /// Claims `turn_id` on a worker slot and records its row as running, as `execute_turn` would.
-priv fn start_running(rt: TurnRuntime, db: std.sync.Shared<std.sync.Mutex<store.Store>>, thread_id: str, turn_id: str) -> bool needs { std.sys.Fs } {
+priv fn start_running(rt: TurnRuntime, db: store.Store, thread_id: str, turn_id: str) -> bool needs { store.FalqDb, std.sys.Fs } {
     let row = store.DurableTurnRow { id: turn_id.clone(), thread_id: thread_id.clone(), op_id: "op:${turn_id}", phase: "running", prompt: "p" }
-    let inserted = std.sync.Shared.with_mutex<store.Store, bool>(db) { mut s => s.insert_durable_turn(row) ?? false }
+    let inserted = store.run_store< bool>(db) { mut s => s.insert_durable_turn(row) ?? false }
     inserted && rt.submit(job(turn_id, thread_id)) && rt.claim() is .Some(_)
 }
 
-priv fn turn_phase(db: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id: str) -> str needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, str>(db) { mut s =>
+priv fn turn_phase(db: store.Store, turn_id: str) -> str needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< str>(db) { mut s =>
         let rows = s.list_incomplete_turns() ?? []
         let phase = ""
         for r in rows {
@@ -133,7 +143,7 @@ priv fn turn_phase(db: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id: st
     }
 }
 
-priv fn await_phase(db: std.sync.Shared<std.sync.Mutex<store.Store>>, turn_id: str, phase: str) -> bool needs { std.sys.Fs } {
+priv fn await_phase(db: store.Store, turn_id: str, phase: str) -> bool needs { store.FalqDb, std.sys.Fs } {
     let pause = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move pause)
     let tries: u64 = 0u64
@@ -155,11 +165,11 @@ priv fn hub_frames(hub: std.sync.Shared<std.sync.Mutex<EventHubState>>, topic: s
 /// Runs [[ask_question]] on another thread with its own handles.
 priv fn ask_question_on_worker(
     cell: std.sync.Shared<std.sync.Mutex<TurnRuntime>>,
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     thread_id: str,
     turn_id: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let rt = std.sync.Shared.with_mutex<TurnRuntime, TurnRuntime>(cell) { mut r => r.share() }
     defer { TurnRuntime.close(move rt) }
     ask_question(rt, db, hub, thread_id, turn_id)
@@ -167,11 +177,11 @@ priv fn ask_question_on_worker(
 
 priv fn ask_question(
     rt: TurnRuntime,
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     thread_id: str,
     turn_id: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+) -> Option<str> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     provide { http.SseHub.None, LiveFanout.None, SilentEventSink, RuntimeTurnControl(rt, db, hub, thread_id, turn_id) } {
         TurnControl.request_question("q1", "Which color?", ["blue", "red"])
     }
@@ -180,11 +190,11 @@ priv fn ask_question(
 /// Runs [[ask_secret]] on another thread with its own handles.
 priv fn ask_secret_on_worker(
     cell: std.sync.Shared<std.sync.Mutex<TurnRuntime>>,
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     thread_id: str,
     turn_id: str,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let rt = std.sync.Shared.with_mutex<TurnRuntime, TurnRuntime>(cell) { mut r => r.share() }
     defer { TurnRuntime.close(move rt) }
     ask_secret(rt, db, hub, thread_id, turn_id)
@@ -192,21 +202,30 @@ priv fn ask_secret_on_worker(
 
 priv fn ask_secret(
     rt: TurnRuntime,
-    db: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     thread_id: str,
     turn_id: str,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     provide { http.SseHub.None, LiveFanout.None, SilentEventSink, RuntimeTurnControl(rt, db, hub, thread_id, turn_id) } {
         TurnControl.request_secret("k1", "API_TOKEN", "Paste your API token")
     }
 }
 
 test "ask_user parks the turn, announces the question, resumes on the answer, and replays it without blocking" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let rt = TurnRuntime.new(2u64)?
         defer { TurnRuntime.close(move rt) }
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        let db = store.Store.open_memory()?
         defer { close_db(move db) }
         let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("q-epoch")?)
         defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
@@ -236,13 +255,24 @@ test "ask_user parks the turn, announces the question, resumes on the answer, an
         assert hub_frames(hub, thread_topic("a")) == thread_seen
         assert turn_phase(db, "a1") == "running"
     }
+        }
+    }
 }
 
 test "ask_secret seals the value in the vault and only tells the turn it was saved" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let rt = TurnRuntime.new(2u64)?
         defer { TurnRuntime.close(move rt) }
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        let db = store.Store.open_memory()?
         defer { close_db(move db) }
         let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("s-epoch")?)
         defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
@@ -263,7 +293,7 @@ test "ask_secret seals the value in the vault and only tells the turn it was sav
         assert parked && saved && !again && got
         assert turn_phase(db, "s1") == "running"
 
-        let (stored, mail0, mail1) = std.sync.Shared.with_mutex<store.Store, (Option<str>, Option<str>, Option<str>)>(db) { mut s =>
+        let (stored, mail0, mail1) = store.run_store< (Option<str>, Option<str>, Option<str>)>(db) { mut s =>
             let stored: Option<str> = s.vault_get(vault_key, "API_TOKEN") ?? .None
             let mail0: Option<str> = s.replay_workflow_mail("s1", secret_topic("k1"), 0i64) ?? .None
             let mail1: Option<str> = s.replay_workflow_mail("s1", secret_topic("k1"), 1i64) ?? .None
@@ -279,10 +309,21 @@ test "ask_secret seals the value in the vault and only tells the turn it was sav
 
         assert ask_secret(rt, db, hub, "s", "s1")
     }
+        }
+    }
 }
 
 test "waiting_row reads the parked turn by id and only for the call it waits on" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let s = store.Store.open_memory()?
         defer { s.close() }
         for id in ["w1", "w2", "w3"] {
@@ -295,13 +336,24 @@ test "waiting_row reads the parked turn by id and only for the call it waits on"
         assert waiting_row(mut s, parked_call("t-w3", "w3", "")) is .None
         assert waiting_row(mut s, parked_call("t-w9", "w9", "c9")) is .None
     }
+        }
+    }
 }
 
 test "parked call events keep their JSON shape" {
-    provide { std.sys.Host, http.SseHub.None, LiveFanout.None } {
+    provide { std.sys.Host, http.SseHub.None, LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
         let rt = TurnRuntime.new(1u64)?
         defer { TurnRuntime.close(move rt) }
-        let db = std.sync.Shared.new_mutex<store.Store>(store.Store.open_memory()?)
+        let db = store.Store.open_memory()?
         defer { close_db(move db) }
         let hub = std.sync.Shared.new_mutex<EventHubState>(EventHubState.new("w-epoch")?)
         defer { std.sync.Shared.release_mutex<EventHubState>(move hub) }
@@ -333,6 +385,8 @@ test "parked call events keep their JSON shape" {
         assert approval_request_kind("bash", "{\"command\":\"git push --no-verify\"}") == "push-hooks"
         assert approval_request_kind("push_hooks", "{}") == "push-hooks"
         assert approval_request_kind("custom_tool", "{}") == ""
+    }
+        }
     }
 }
 

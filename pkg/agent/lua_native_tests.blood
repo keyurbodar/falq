@@ -569,7 +569,7 @@ test "a script reaches settings, tools, documents, threads and events through fa
               publish = function() return { ctx.publish("app:events", "ping", { n = 1 }), ctx.publish("app:events", "ping") } end,
               json = function() return falq.json.encode({ falq.json.array(), falq.json.decode("[2]")[1] }) end,
               aliases = function() return tostring(ctx.store == falq.kv and ctx == falq) .. (ctx.vault.get("K") or "") .. (falq.secret("K") or "") end,
-              many = function() for i = 1, 65 do pcall(falq.docs.list) end return "done" end,
+              many = function() for i = 1, 4097 do pcall(falq.docs.list) end return "done" end,
               few = function() for i = 1, 64 do falq.docs.list() end return "done" end,
             }
             """)?
@@ -586,7 +586,7 @@ test "a script reaches settings, tools, documents, threads and events through fa
         ] {
             assert pool.call_tool(p, "run", "{\"f\":\"${name}\"}", ["K=v"])? == want
         }
-        for (name, why) in [("positional", "table of named values"), ("many", "more than 64 times")] {
+        for (name, why) in [("positional", "table of named values"), ("many", "more than 4096 times")] {
             assert (try pool.call_tool(p, "run", "{\"f\":\"${name}\"}", [])) is .Err(e) && e.message.contains(why)
         }
         // New settings start the script again, and broken ones do not.

@@ -16,7 +16,7 @@ priv const VIEW_RENDER_BYTES: u64 = 1_048_576u64
 priv const FILES_VIEWED: str = "files-viewed"
 
 /// What [[files_viewed]] says, kept as long as other views are; `null` when GitHub does not tell.
-priv fn kept_files_viewed(fx: FalqRuntime, t: PrTarget) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn kept_files_viewed(fx: FalqRuntime, t: PrTarget) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let kept = kept_pr(fx, t, FILES_VIEWED)
     if kept is .Some(k) && wall_ms() - k.updated_at_ms <= PR_FRESH_MS { return k.payload_json.clone() }
     let files: Option<Vec<store.PrFileViewed>> = try files_viewed(fx, t)
@@ -26,14 +26,14 @@ priv fn kept_files_viewed(fx: FalqRuntime, t: PrTarget) -> str needs { std.sys.F
     json
 }
 
-priv fn keep_files_viewed(fx: FalqRuntime, t: PrTarget, json: str, at_ms: i64) needs { std.sys.Fs } {
-    std.sync.Shared.with_mutex<store.Store, ()>(fx.db) { mut s =>
+priv fn keep_files_viewed(fx: FalqRuntime, t: PrTarget, json: str, at_ms: i64) needs { store.FalqDb, std.sys.Fs } {
+    store.run_store< ()>(fx.db) { mut s =>
         let _ = (try s.put_pr_cache(store.PrCacheEntry { host: t.host.clone(), repository: t.repository.clone(), number: t.number, kind: FILES_VIEWED, payload_json: json.clone(), updated_at_ms: at_ms })).is_ok()
     }
 }
 
 /// Has the next view ask which files the person has looked at.
-priv fn doubt_files_viewed(fx: FalqRuntime, t: PrTarget) needs { std.sys.Fs } {
+priv fn doubt_files_viewed(fx: FalqRuntime, t: PrTarget) needs { store.FalqDb, std.sys.Fs } {
     if kept_pr(fx, t, FILES_VIEWED) is .Some(k) { keep_files_viewed(fx, t, k.payload_json, 0i64) }
 }
 
@@ -58,7 +58,7 @@ priv fn comments_html(v: std.json.Value) -> str {
 }
 
 /// The answer to `POST /api/v1/pull-requests/view`. GitHub is asked once for all of it, and for nothing that is kept.
-priv fn pr_view(fx: FalqRuntime, body: PullRequestViewRequest) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
+priv fn pr_view(fx: FalqRuntime, body: PullRequestViewRequest) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } fails { GhError } {
     let here = checkout_target(body.cwd)?
     let ask = JsonObj {}
     ask.str("host", here.host)
@@ -77,7 +77,7 @@ priv fn pr_view(fx: FalqRuntime, body: PullRequestViewRequest) -> str needs { st
     o.put("activity", activity)
     o.put("thread_comments", if dig(known, "reviewThreads") is .Some(threads) { std.json.encode(threads) } else { "[]" })
     o.put("files_viewed", kept_files_viewed(fx, t))
-    o.put("linked_threads", std.json.encode(std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s => s.list_pr_linked_threads(t.host, t.repository, t.number) ?? [] }))
+    o.put("linked_threads", std.json.encode(store.run_store< Vec<str>>(fx.db) { mut s => s.list_pr_linked_threads(t.host, t.repository, t.number) ?? [] }))
     o.put("rendered_comments_html", comments_html(known))
     if body.include_diff {
         // The rest is worth showing without it.
@@ -125,7 +125,7 @@ priv fn PrWatch.key(w: PrWatch) -> str { read_key(w.host, w.repository, w.number
 
 /// A client looks at the pull request: its checks are watched from now on, or for longer. The one that was looked at
 /// longest ago makes room.
-priv fn watch_checks(fx: FalqRuntime, t: PrTarget) needs { std.sys.Fs, std.sys.Clock } {
+priv fn watch_checks(fx: FalqRuntime, t: PrTarget) needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let .Some(kept) = kept_pr(fx, t, "checks") else { return }
     let key = read_key(t.host, t.repository, t.number)
     let now_ms = wall_ms()
@@ -172,7 +172,7 @@ priv fn poll_checks(fx: FalqRuntime) needs { std.sys.Clock } {
 
 /// Takes in the `checks` view GitHub gave just now, and tells clients with `pr_checks_updated` when it is `is_news` or other
 /// than what they know.
-priv fn note_checks(fx: FalqRuntime, t: PrTarget, checks: str, is_news: bool) needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn note_checks(fx: FalqRuntime, t: PrTarget, checks: str, is_news: bool) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
     let key = read_key(t.host, t.repository, t.number)
     let now_ms = wall_ms()
     let is_other = std.sync.Shared.with_mutex<ScmState, bool>(fx.scm) { mut st =>
@@ -188,7 +188,7 @@ priv fn note_checks(fx: FalqRuntime, t: PrTarget, checks: str, is_news: bool) ne
         is_other
     }
     if !is_news && !is_other { return }
-    let threads = std.sync.Shared.with_mutex<store.Store, Vec<str>>(fx.db) { mut s => s.list_pr_linked_threads(t.host, t.repository, t.number) ?? [] }
+    let threads = store.run_store< Vec<str>>(fx.db) { mut s => s.list_pr_linked_threads(t.host, t.repository, t.number) ?? [] }
     let o = JsonObj {}
     o.str("host", t.host)
     o.str("repository", t.repository)

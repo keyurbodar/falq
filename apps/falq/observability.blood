@@ -422,18 +422,18 @@ pub fn FalqTelemetry.start_tool(t: FalqTelemetry, thread_id: str, tool: str) -> 
 /// Ends a span `duration_ns` after its start: into the ring, SQLite `trace_spans`, and the export queue when there is one.
 pub fn FalqTelemetry.finish_span(
     t: FalqTelemetry,
-    db_ref: std.sync.Shared<std.sync.Mutex<store.Store>>,
+    db_ref: store.Store,
     move span: otel.Span,
     phase: str,
     error: str,
     duration_ns: u64,
-) needs { std.sys.Fs } {
+) needs { store.FalqDb, std.sys.Fs } {
     span.set_str(ATTR_PHASE, phase)
     span.set_status(if error.is_empty() { .Ok } else { .Error }, error)
     let end_ns = span.start_time_unix_nano + duration_ns
     let .Some(data) = span.finish(end_ns) else { return }
     let row = span_row(data)
-    let _ = std.sync.Shared.with_mutex<store.Store, bool>(db_ref) { mut s => (try s.insert_trace_span(row)).is_ok() }
+    let _ = store.run_store< bool>(db_ref) { mut s => (try s.insert_trace_span(row)).is_ok() }
     if t.export is .Some(e) {
         let _ = e.on_end(data.clone())
     }

@@ -113,7 +113,7 @@ pub struct LiveModelCatalog {
     /// From live provider `/models` endpoints and `config.toml`.
     pub provider_models: Vec<CatalogModel> = []
     /// Keyed by harness id, from live ACP sessions or `[harnesses.<id>]`.
-    pub harness_models: Map<str, Vec<CatalogModel>> = Map.new()
+    pub harness_models: Map<str, Vec<CatalogModel>> = std.Map.with_capacity(0u64)
     /// From OpenCode and Pi dotfiles.
     pub dotfile_models: Vec<CatalogModel> = []
     /// Bumped each time [[LiveModelCatalog.merged]] changes.
@@ -269,7 +269,7 @@ priv fn per_million(price: str) -> Option<str> {
 /// catalog id and by the bare id the provider itself is sent. The first model to claim a key keeps
 /// it. An unlisted cache rate is billed as plain input.
 pub fn pricing_from_catalog(models: [PricedModel]) -> Map<str, store.ModelPriceConfig> {
-    let out: Map<str, store.ModelPriceConfig> = Map.new()
+    let out: Map<str, store.ModelPriceConfig> = std.Map.with_capacity(0u64)
     for m in models {
         let .Some(input) = per_million(m.prompt_price) else { continue }
         let .Some(output) = per_million(m.completion_price) else { continue }

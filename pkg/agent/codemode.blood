@@ -220,7 +220,7 @@ pub fn build_codemode_catalog(specs: [ToolSpec]) -> Vec<CodemodeToolMeta> {
 /// Orders the steps into waves: each wave depends only on earlier ones. Fails on duplicate ids,
 /// unknown dependencies and cycles.
 pub fn codemode_dag_waves(steps: [CodemodeDagStep]) -> Vec<Vec<u64>> fails { ToolError } {
-    let index: Map<str, u64> = Map.new()
+    let index: Map<str, u64> = std.Map.with_capacity(0u64)
     for i in 0u64..steps.len() {
         let id = steps[i].id.clone()
         if id.is_empty() {
@@ -344,7 +344,7 @@ priv fn record_dag_step(
 /// Runs a graph of tool calls, each wave of independent steps at once.
 pub fn run_codemode_dag(steps: [CodemodeDagStep]) -> CodemodeResult needs { std.tasks.Tasks, std.sys.Clock, ToolRunner, TurnControl } fails { ToolError } {
     let waves = codemode_dag_waves(steps)?
-    let outputs: Map<str, str> = Map.new()
+    let outputs: Map<str, str> = std.Map.with_capacity(0u64)
     let calls: Vec<CodemodeCallRecord> = Vec.with_capacity(steps.len())
     let truncated = false
     for wave in waves {
@@ -524,7 +524,7 @@ priv layer CodemodeCalls(
             "store" => {
                 let key = lua_str_arg("store", args, 0u64)?
                 let value = lua_json_encode(args[1u64..])?[0u64].to_str() ?? "null"
-                let kept = std.sync.Shared.with_mutex<LuaRunState, bool>(state) { mut st => st.put(key, value) }
+                let kept = with_agent_lock<LuaRunState, bool>(state) { mut st => st.put(key, value) }
                 if !kept {
                     fail lua.Error.host(store_overflow_message())
                 }
@@ -532,12 +532,12 @@ priv layer CodemodeCalls(
             }
             "load" => {
                 let key = lua_str_arg("load", args, 0u64)?
-                let held = std.sync.Shared.with_mutex<LuaRunState, Option<str>>(state) { mut st => st.store.get_cloned(key) }
+                let held = with_agent_lock<LuaRunState, Option<str>>(state) { mut st => st.store.get_cloned(key) }
                 if held is .Some(json) { lua_json_decode([lua.Value.from_str(json)])? } else { [.Nil] }
             }
             "del" => {
                 let key = lua_str_arg("del", args, 0u64)?
-                [.Bool(std.sync.Shared.with_mutex<LuaRunState, bool>(state) { mut st => st.del(key) })]
+                [.Bool(with_agent_lock<LuaRunState, bool>(state) { mut st => st.del(key) })]
             }
             "text" => {
                 let parts: Vec<str> = []
@@ -545,12 +545,12 @@ priv layer CodemodeCalls(
                     parts.push(if v is .Nil { "nil" } else { lua_result_text(v) catch { e => fail script_error(e) } })
                 }
                 let line = std.text.join(parts, " ")
-                std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st => st.emit(line) }
+                with_agent_lock<LuaRunState, ()>(state) { mut st => st.emit(line) }
                 []
             }
             "exit" => {
                 let value = lua_json_encode(args)?[0u64].to_str() ?? "null"
-                std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st => st.exited = .Some(value) }
+                with_agent_lock<LuaRunState, ()>(state) { mut st => st.exited = .Some(value.clone()) }
                 fail stop_program("exit")
             }
             _ => fail unknown_lua_function(name)
@@ -558,7 +558,7 @@ priv layer CodemodeCalls(
     }
 
     fn print(line: str) {
-        std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st => st.emit(line) }
+        with_agent_lock<LuaRunState, ()>(state) { mut st => st.emit(line) }
     }
 }
 
@@ -590,7 +590,7 @@ priv fn run_lua_calls(
     if std.sys.Clock.now() >= deadline_ns {
         fail stop_program("program timed out after ${budget_ms} ms")
     }
-    let made = std.sync.Shared.with_mutex<LuaRunState, u64>(state) { mut st => st.calls.len() }
+    let made = with_agent_lock<LuaRunState, u64>(state) { mut st => st.calls.len() }
     if made + wanted.len() > max_tool_calls {
         fail stop_program("program made more than ${max_tool_calls} tool calls")
     }
@@ -605,7 +605,7 @@ priv fn run_lua_calls(
         batch.push(ToolCall { id: "codemode-lua-${made + batch.len() + 1u64}", name: tool.clone(), args_json: given.encode() })
     }
     let done: Vec<CallOutcome> = if batch.len() == 1u64 { [run_codemode_call(batch[0u64])] } else { run_calls_parallel(batch) }
-    std.sync.Shared.with_mutex<LuaRunState, ()>(state) { mut st =>
+    with_agent_lock<LuaRunState, ()>(state) { mut st =>
         for i in 0u64..done.len() {
             st.calls.push(CodemodeCallRecord { name: batch[i].name.clone(), status: done[i].status.clone(), duration_ms: done[i].duration_ms })
         }
@@ -661,7 +661,7 @@ pub fn run_codemode_lua(req: CodemodeLuaRequest) -> CodemodeResult needs { std.t
     let ran: Result<str, lua.Error> = provide { FalqLuaHost, CodemodeCalls(state, deadline_ns, budget_ms, req.max_tool_calls) } {
         try eval_codemode_lua(mut vm, req)
     }
-    let end = std.sync.Shared.with_mutex<LuaRunState, LuaRunState>(state) { mut st => st.clone() }
+    let end = with_agent_lock<LuaRunState, LuaRunState>(state) { mut st => st.clone() }
     let value = match ran {
         .Ok(json) => json
         .Err(e) => if end.exited is .Some(json) {

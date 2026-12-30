@@ -857,7 +857,7 @@ priv fn upsert_form_value(mut items: Vec<(str, std.json.Value)>, key: str, value
 }
 
 /// Merges a declarative panel action payload into the previous `panel_state.json`, incrementing
-/// `action_count` and preserving deterministic `form_values` order (zero `Map.new`).
+/// `action_count` and preserving deterministic `form_values` order (zero unseeded maps).
 pub fn merge_panel_action_state(
     prev_raw: str,
     action: str,

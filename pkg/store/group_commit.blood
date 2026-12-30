@@ -533,7 +533,7 @@ pub fn GroupCommitActor.pump_once(
     let err_msg = match commit_res {
         .Ok(_) => {
             if !pending_commits.is_empty() {
-                std.sync.Shared.with_mutex<LiveStoreHub, ()>(hub) { mut lh =>
+                with_store_lock<LiveStoreHub, ()>(hub) { mut lh =>
                     for (idx, rec) in pending_commits {
                         let sp = lh.record_commit(rec)
                         for s in sp {

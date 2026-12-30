@@ -169,7 +169,7 @@ pub fn run_syntax_search_in(dir: str, query: str, mode: str = "code", limit: u64
     let out: Vec<SyntaxMatch> = []
     let grammar_dirs = default_grammar_dirs()
     grammar_dirs.push("${root}/.falq/grammars")
-    let grammars: Map<str, Option<tree_sitter.Language>> = Map.new()
+    let grammars: Map<str, Option<tree_sitter.Language>> = std.Map.with_capacity(0u64)
     for f in walk_workspace_files(root, 4000u64) {
         if out.len() >= lim {
             break

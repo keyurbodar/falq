@@ -231,7 +231,7 @@ pub fn markdown_outline_capped(src: str, max_headings: u64) -> (Vec<MdHeading>, 
     // Headings whose section has not ended yet, outermost first.
     let open: Vec<u64> = []
     let used_slugs: Set<str> = Set.new()
-    let slug_counts: Map<str, u64> = Map.new()
+    let slug_counts: Map<str, u64> = std.Map.with_capacity(0u64)
     let truncated = false
     let cursor = LineCursor {}
     md.parse_events(src[fm_end..src.len()], .Gfm) { batch, mut inlines =>

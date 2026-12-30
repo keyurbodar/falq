@@ -8,7 +8,7 @@
 /// - Shadow-prepare transactions: `stage()` validates SemVer ranges, ambiguity, and cycle-freedom
 ///   on a draft generation `N+1`; `commit()` atomically swaps `N -> N+1` and revokes all handles
 ///   stamped with generation `<= N`; `rollback()` discards the draft with zero live mutation.
-/// - Zero `unsafe`, zero `.Env`, zero `Map.new` (pure `Vec` state so transitions remain deterministic).
+/// - Zero `unsafe`, zero `.Env`, zero unseeded maps (pure `Vec` state so transitions remain deterministic).
 namespace ext
 
 // ---------------------------------------------------------------------------

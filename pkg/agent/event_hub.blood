@@ -328,7 +328,7 @@ priv fn publish_event(
     event: str,
     move data_json: str,
 ) needs { std.sys.Clock, http.SseHub, LiveFanout } {
-    std.sync.Shared.with_mutex<EventHubState, ()>(hub) { mut st =>
+    with_agent_lock<EventHubState, ()>(hub) { mut st =>
         st.wall_ns = std.sys.Clock.wall().ns
         st.offer_event(topic, event, std.mem.take(mut data_json), std.sys.Clock.now())
         st.dispatch()
@@ -340,7 +340,7 @@ priv fn publish_delta(
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
     d: realtime.CoalesceInput,
 ) needs { std.sys.Clock, http.SseHub, LiveFanout } {
-    let wake = std.sync.Shared.with_mutex<EventHubState, bool>(hub) { mut st =>
+    let wake = with_agent_lock<EventHubState, bool>(hub) { mut st =>
         st.wall_ns = std.sys.Clock.wall().ns
         let changed = st.offer_delta(d, std.sys.Clock.now())
         let wake = changed || !st.outbox.is_empty()
@@ -357,7 +357,7 @@ priv fn publish_delta(
 pub fn flush_live(
     hub: std.sync.Shared<std.sync.Mutex<EventHubState>>,
 ) -> Option<u64> needs { std.sys.Clock, http.SseHub, LiveFanout } {
-    let (sent, next) = std.sync.Shared.with_mutex<EventHubState, (bool, Option<u64>)>(hub) { mut st =>
+    let (sent, next) = with_agent_lock<EventHubState, (bool, Option<u64>)>(hub) { mut st =>
         st.flush_due_at(std.sys.Clock.now())
         let sent = !st.outbox.is_empty()
         st.dispatch()
@@ -381,7 +381,7 @@ pub fn subscribe_sse(
     client_epoch: str,
     replay: bool,
 ) -> Option<str> needs { http.SseHub } {
-    std.sync.Shared.with_mutex<EventHubState, Option<str>>(hub) { mut st =>
+    with_agent_lock<EventHubState, Option<str>>(hub) { mut st =>
         // Sent before `conn` joins, so it gets these from the history below and not twice.
         st.flush_all_deltas()
         st.dispatch_sse()
@@ -521,7 +521,7 @@ priv fn publish_agent_event(
 }
 
 priv fn hub_cancelled(hub: std.sync.Shared<std.sync.Mutex<EventHubState>>, thread_id: str) -> bool {
-    std.sync.Shared.with_mutex<EventHubState, bool>(hub) { mut st => st.is_cancelled(thread_id) }
+    with_agent_lock<EventHubState, bool>(hub) { mut st => st.is_cancelled(thread_id) }
 }
 
 /// Derives the UI request kind for an approval card from the tool name and its JSON arguments.
@@ -633,14 +633,14 @@ pub layer RedactingEventSink(
         match ev {
             .ToolOutputDelta { call_id, name, chunk, is_stderr } => {
                 let stream = "${thread_id}\n${call_id}\n${is_stderr}"
-                let clean = std.sync.Shared.with_mutex<SecretScrubber, str>(scrubber) { mut s => s.scrub_chunk(stream, chunk) }
+                let clean = with_agent_lock<SecretScrubber, str>(scrubber) { mut s => s.scrub_chunk(stream, chunk) }
                 if !clean.is_empty() {
                     publish_agent_event(hub, topic, .ToolOutputDelta { call_id: call_id.clone(), name: name.clone(), chunk: clean, is_stderr: is_stderr })
                 }
             }
             .ToolFinished { call_id, name, output, blocked } => {
                 // Scrubbed whole and only then cut, so no secret is split into a piece that goes unrecognized.
-                let clean = std.sync.Shared.with_mutex<SecretScrubber, str>(scrubber) { mut s => s.scrub(output) }
+                let clean = with_agent_lock<SecretScrubber, str>(scrubber) { mut s => s.scrub(output) }
                 publish_event(hub, topic, "tool_finished", tool_finished_json(call_id, name, .Some(clean), blocked))
             }
             _ => publish_agent_event(hub, topic, ev)

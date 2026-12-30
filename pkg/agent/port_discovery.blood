@@ -122,7 +122,7 @@ priv fn attribute_server(mut server: DiscoveredServer, procs: Map<u64, ProcStat>
 /// The local TCP servers of this user's processes, by port. A server that `terminal_pids` (shell pid, terminal id)
 /// or `agent_pids` (pid, thread id) started is marked as theirs. `exclude_pid` leaves out one process, such as falq.
 pub fn scan_local_servers(terminal_pids: [(u64, str)], agent_pids: [(u64, str)], exclude_pid: u64 = 0u64) -> Vec<DiscoveredServer> needs { std.sys.Fs } {
-    let sockets: Map<u64, ListenSocket> = Map.new()
+    let sockets: Map<u64, ListenSocket> = std.Map.with_capacity(0u64)
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
         for s in parse_listen_sockets(std.sys.Fs.read_text(table) ?? "") {
             sockets.insert(s.inode, s.clone())
@@ -132,7 +132,7 @@ pub fn scan_local_servers(terminal_pids: [(u64, str)], agent_pids: [(u64, str)],
     if sockets.len() == 0u64 {
         return out
     }
-    let procs: Map<u64, ProcStat> = Map.new()
+    let procs: Map<u64, ProcStat> = std.Map.with_capacity(0u64)
     for d in std.sys.Fs.list("/proc") ?? [] {
         let pid = std.num.parse_u64(d.name) ?? continue
         if read_proc_stat(pid) is .Some(stat) {

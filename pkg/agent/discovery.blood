@@ -24,7 +24,7 @@ pub struct WorkspaceRule {
 priv struct McpDisabledWire { pub disabled: bool = false }
 
 @derive(std.Json)
-priv struct McpLayerWire { pub mcpServers: Map<str, McpDisabledWire> = Map.new() }
+priv struct McpLayerWire { pub mcpServers: Map<str, McpDisabledWire> = std.Map.with_capacity(0u64) }
 
 priv fn read_discovery_text(path: str) -> Option<str> needs { std.sys.Fs } {
     try {

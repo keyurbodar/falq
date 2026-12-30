@@ -290,7 +290,7 @@ priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fail
 /// Fails unless every member can be created under `target` without following a symlink, replacing a file or
 /// clashing with another member.
 priv fn check_extraction(target: str, members: [ArchiveMember]) needs { std.sys.Fs } fails { ToolError } {
-    let planned: Map<str, MemberKind> = Map.new()
+    let planned: Map<str, MemberKind> = std.Map.with_capacity(0u64)
     for m in members {
         if m.kind == .Link {
             fail archive_error("refused '${m.path}': links are not extracted")

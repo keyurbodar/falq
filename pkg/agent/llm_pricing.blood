@@ -264,7 +264,7 @@ pub fn cost_micro_usd_with_overrides(model: str, t: BilledTokens, unix_sec: i64,
 
 /// List cost of one request, rounded half-up to a whole micro-USD. `0` when the model is unpriced.
 pub fn cost_micro_usd(model: str, t: BilledTokens, unix_sec: i64) -> i64 {
-    cost_micro_usd_with_overrides(model, t, unix_sec, Map.new())
+    cost_micro_usd_with_overrides(model, t, unix_sec, std.Map.with_capacity(0u64))
 }
 
 /// Converts a provider-reported USD amount (a raw JSON number) to micro-USD.

@@ -294,7 +294,7 @@ pub fn McpClientState.reload_specs(mut st: McpClientState, specs: Vec<(str, McpS
 /// [[McpClientState.reload_specs]] on a shared state, closing connections after unlocking it so a slow
 /// server exit never stalls other callers.
 pub fn reload_mcp_servers(state: std.sync.Shared<std.sync.Mutex<McpClientState>>, specs: Vec<(str, McpServerSpec)>) -> (Vec<str>, Vec<str>) needs { std.sys.Process } {
-    let (to_sync, all_names, evicted) = std.sync.Shared.with_mutex<McpClientState, (Vec<str>, Vec<str>, Vec<McpLink>)>(state, { mut st => st.swap_specs(specs) })
+    let (to_sync, all_names, evicted) = with_agent_lock<McpClientState, (Vec<str>, Vec<str>, Vec<McpLink>)>(state, { mut st => st.swap_specs(specs) })
     close_mcp_links(evicted)
     (to_sync, all_names)
 }
@@ -1055,7 +1055,7 @@ priv fn with_mcp_link<R>(
         if McpInteraction.is_cancelled() {
             fail McpError { message: "cancelled while waiting for mcp server '${name}'" }
         }
-        let (lease, retired) = std.sync.Shared.with_mutex<McpClientState, (McpLease, Vec<McpLink>)>(state, { mut st =>
+        let (lease, retired) = with_agent_lock<McpClientState, (McpLease, Vec<McpLink>)>(state, { mut st =>
             (st.lease(name), std.mem.take(mut st.retired))
         })
         close_mcp_links(retired)
@@ -1071,7 +1071,7 @@ priv fn with_mcp_link<R>(
                 let live = link.clone()
                 let notifs: Vec<McpNotification> = []
                 defer {
-                    let orphan = std.sync.Shared.with_mutex<McpClientState, McpLink>(state, { mut st =>
+                    let orphan = with_agent_lock<McpClientState, McpLink>(state, { mut st =>
                         st.push_notifications(notifs.view_of())
                         st.release(held, live)
                     })
@@ -1176,7 +1176,7 @@ pub fn sync_mcp_server(
             input_schema_json: r.input_schema_json.clone(),
         })
     }
-    std.sync.Shared.with_mutex<McpClientState, ()>(state, { mut st => st.set_server_tools(name, specs.view_of()) })
+    with_agent_lock<McpClientState, ()>(state, { mut st => st.set_server_tools(name, specs.view_of()) })
     let failed = store.run_store< str>(db_ref, { mut s =>
         try {
             s.replace_mcp_tools(name, rows.view_of())?
@@ -1439,21 +1439,21 @@ priv fn mcp_tool_text(
 
 priv fn mcp_acp_json(state: std.sync.Shared<std.sync.Mutex<McpClientState>>, env_map: std.sys.EnvMap) -> str needs { SecretSource } {
     provide { std.sys.Env.Fixed(env_map.clone()) } {
-        std.sync.Shared.with_mutex<McpClientState, str>(state, { mut st =>
+        with_agent_lock<McpClientState, str>(state, { mut st =>
             st.to_acp_mcp_servers_json()
         })
     }
 }
 
 priv fn mcp_direct_tools(state: std.sync.Shared<std.sync.Mutex<McpClientState>>) -> Vec<ToolSpec> {
-    let all = std.sync.Shared.with_mutex<McpClientState, Vec<McpToolSpec>>(state, { mut st =>
+    let all = with_agent_lock<McpClientState, Vec<McpToolSpec>>(state, { mut st =>
         st.all_synced_tools()
     })
     direct_mcp_tool_specs(all.view_of(), 10u64)
 }
 
 priv fn mcp_all_resources(state: std.sync.Shared<std.sync.Mutex<McpClientState>>, env_map: std.sys.EnvMap) -> Vec<McpResource> needs { std.sys.Process, std.sys.Clock, http.Client, SecretSource } {
-    let names = std.sync.Shared.with_mutex<McpClientState, Vec<str>>(state, { mut st => st.names() })
+    let names = with_agent_lock<McpClientState, Vec<str>>(state, { mut st => st.names() })
     let out: Vec<McpResource> = []
     provide { std.sys.Env.Fixed(env_map.clone()), http.Call.FromClient } {
         for s in names {
@@ -1478,7 +1478,7 @@ priv fn mcp_resource_text(state: std.sync.Shared<std.sync.Mutex<McpClientState>>
 }
 
 priv fn mcp_all_prompts(state: std.sync.Shared<std.sync.Mutex<McpClientState>>, env_map: std.sys.EnvMap) -> Vec<McpPrompt> needs { std.sys.Process, std.sys.Clock, http.Client, SecretSource } {
-    let names = std.sync.Shared.with_mutex<McpClientState, Vec<str>>(state, { mut st => st.names() })
+    let names = with_agent_lock<McpClientState, Vec<str>>(state, { mut st => st.names() })
     let out: Vec<McpPrompt> = []
     provide { std.sys.Env.Fixed(env_map.clone()), http.Call.FromClient } {
         for s in names {

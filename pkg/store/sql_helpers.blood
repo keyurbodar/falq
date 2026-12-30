@@ -152,9 +152,15 @@ pub fn query_single_int(q: str) -> i64 needs { FalqDb } fails { sql.Error } {
 }
 
 /// Lock-free `@inline` helper that runs `f` with a local copy of `s` (ZERO mutex, ZERO allocation;
-/// preserves early `return` and `fails` inside callers migrated off `Shared.with_mutex<Store>`).
+/// preserves early `return` and `fails` inside callers migrated off mutex-guarded `Store`).
 @inline
 pub fn run_store<T>(s: Store, f: (mut Store) -> T from { f } fails E) -> T fails { E } {
     let local = s.clone()
     f(mut local)?
+}
+
+/// Centralized mutex-guard helper for `pkg/store` (single `Shared.with_mutex` call site).
+@inline
+priv fn with_store_lock<T: ?Discard + std.Portable, R: ?Discard>(cell: view std.sync.Shared<std.sync.Mutex<T>>, f: |mut T| -> R from { f } fails E) -> R fails E {
+    std.sync.Shared.with_mutex<T, R>(cell, f)?
 }

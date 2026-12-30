@@ -1,5 +1,5 @@
 /// Background shell tasks (`task-N`), `manage_task`, and in-turn `schedule` timers (`TimerCondition`).
-/// 100% Pure Blood: zero `unsafe`, zero `.Env`, zero `Map.new` (`std.SecureMap` only).
+/// 100% Pure Blood: zero `unsafe`, zero `.Env`, zero unseeded maps (`std.SecureMap` only).
 namespace agent
 
 /// Maximum rolling in-memory output kept per background task snapshot.
@@ -219,7 +219,7 @@ priv fn record_bg_chunk(
         return
     }
     append_log_file(log_path, chunk)
-    std.sync.Shared.with_mutex<BgTaskHubState, ()>(hub) { mut st =>
+    with_agent_lock<BgTaskHubState, ()>(hub) { mut st =>
         if st.tasks.index_of_str_opt(task_id) is .Some(idx) {
             st.tasks.with_value_mut(idx) { mut e =>
                 e.snapshot.recent_output = append_capped_tail(e.snapshot.recent_output, chunk, BG_RECENT_MAX_BYTES)
@@ -235,7 +235,7 @@ priv fn finish_bg_entry(
     exit_code: i64,
     finished_at_ms: i64,
 ) {
-    let sink_box = std.sync.Shared.with_mutex<BgTaskHubState, u64>(hub) { mut st =>
+    let sink_box = with_agent_lock<BgTaskHubState, u64>(hub) { mut st =>
         let taken_sink = 0u64
         if st.tasks.index_of_str_opt(task_id) is .Some(idx) {
             st.tasks.with_value_mut(idx) { mut e =>
@@ -493,7 +493,7 @@ pub fn spawn_bg_task(
         0i64
     }
 
-    let (task_id, log_path) = std.sync.Shared.with_mutex<BgTaskHubState, (str, str)>(hub) { mut st =>
+    let (task_id, log_path) = with_agent_lock<BgTaskHubState, (str, str)>(hub) { mut st =>
         st.next_seq += 1u64
         let seq = st.next_seq
         let tid = "task-${seq}"
@@ -543,7 +543,7 @@ pub fn spawn_bg_task(
         .Ok(th) => {
             match std.hot.try_box_new_shared<std.sys.Thread<()>>(move th) {
                 .Ok(tbox) => {
-                    std.sync.Shared.with_mutex<BgTaskHubState, ()>(hub) { mut st =>
+                    with_agent_lock<BgTaskHubState, ()>(hub) { mut st =>
                         if st.tasks.index_of_str_opt(task_id) is .Some(idx) {
                             st.tasks.with_value_mut(idx) { mut e => e.thread_box = tbox }
                         }
@@ -561,7 +561,7 @@ pub fn spawn_bg_task(
             std.sync.Channel.release<Vec<u8>>(move ch_back)
             std.sync.Shared.release_atomic<bool>(move kf_back)
             std.sync.Shared.release_mutex<BgTaskHubState>(move h_back)
-            let (sbox, kbox) = std.sync.Shared.with_mutex<BgTaskHubState, (u64, u64)>(hub) { mut st =>
+            let (sbox, kbox) = with_agent_lock<BgTaskHubState, (u64, u64)>(hub) { mut st =>
                 if st.tasks.remove(task_id) is .Some(removed) {
                     (removed.stdin_sink_box, removed.kill_box)
                 } else {
@@ -586,7 +586,7 @@ pub fn spawn_bg_task(
 }
 
 priv fn reap_finished_threads(hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>) {
-    let candidates: Vec<(str, u64)> = std.sync.Shared.with_mutex<BgTaskHubState, Vec<(str, u64)>>(hub) { mut st =>
+    let candidates: Vec<(str, u64)> = with_agent_lock<BgTaskHubState, Vec<(str, u64)>>(hub) { mut st =>
         let out: Vec<(str, u64)> = []
         for e in st.tasks.values_view() {
             if e.snapshot.status != "running" && e.thread_box != 0u64 {
@@ -597,7 +597,7 @@ priv fn reap_finished_threads(hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState
     }
     for (tid, tbox) in candidates {
         if try_join_finished_thread_box(tbox) {
-            std.sync.Shared.with_mutex<BgTaskHubState, ()>(hub) { mut st =>
+            with_agent_lock<BgTaskHubState, ()>(hub) { mut st =>
                 if st.tasks.index_of_str_opt(tid) is .Some(idx) {
                     st.tasks.with_value_mut(idx) { mut e =>
                         if e.thread_box == tbox {
@@ -617,7 +617,7 @@ pub fn list_bg_tasks(
 ) -> Vec<BgTaskSnapshot> {
     reap_finished_threads(hub)
     let filter_tid = thread_id.trim()
-    let pairs: Vec<(u64, BgTaskSnapshot)> = std.sync.Shared.with_mutex<BgTaskHubState, Vec<(u64, BgTaskSnapshot)>>(hub) { mut st =>
+    let pairs: Vec<(u64, BgTaskSnapshot)> = with_agent_lock<BgTaskHubState, Vec<(u64, BgTaskSnapshot)>>(hub) { mut st =>
         let out: Vec<(u64, BgTaskSnapshot)> = []
         for e in st.tasks.values_view() {
             if filter_tid.is_empty() || e.snapshot.thread_id == filter_tid {
@@ -639,7 +639,7 @@ pub fn get_bg_task_status(
     tail_bytes: u64 = BG_DEFAULT_TAIL_BYTES,
 ) -> Option<BgTaskSnapshot> needs { std.sys.Fs } {
     reap_finished_threads(hub)
-    let snap = std.sync.Shared.with_mutex<BgTaskHubState, Option<BgTaskSnapshot>>(hub) { mut st =>
+    let snap = with_agent_lock<BgTaskHubState, Option<BgTaskSnapshot>>(hub) { mut st =>
         match st.tasks.get_view_str(task_id) {
             .Some(e) => .Some(e.snapshot.clone())
             .None => .None
@@ -658,7 +658,7 @@ pub fn send_bg_task_input(
     task_id: str,
     input: str,
 ) -> Result<bool, str> {
-    let lookup = std.sync.Shared.with_mutex<BgTaskHubState, Result<u64, str>>(hub) { mut st =>
+    let lookup = with_agent_lock<BgTaskHubState, Result<u64, str>>(hub) { mut st =>
         let .Some(e) = st.tasks.get_view_str(task_id) else {
             return .Err("background task '${task_id}' not found")
         }
@@ -690,7 +690,7 @@ pub fn kill_bg_task(
     hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
     task_id: str,
 ) -> Result<BgTaskSnapshot, str> needs { std.sys.Process, std.sys.Clock } {
-    let target = std.sync.Shared.with_mutex<BgTaskHubState, Option<(u64, u64, u64, BgTaskSnapshot)>>(hub) { mut st =>
+    let target = with_agent_lock<BgTaskHubState, Option<(u64, u64, u64, BgTaskSnapshot)>>(hub) { mut st =>
         let .Some(idx) = st.tasks.index_of_str_opt(task_id) else { return .None }
         let out: (u64, u64, u64, BgTaskSnapshot) = (0u64, 0u64, 0u64, BgTaskSnapshot {
             task_id: "", thread_id: "", command: "", cwd: "", is_daemon: false, status: "",
@@ -717,7 +717,7 @@ pub fn kill_bg_task(
         terminate_process_group(pid.to_u32(), BG_KILL_GRACE_MS)
     }
     join_thread_box(tbox)
-    let (final_snap, take_kbox, take_sbox) = std.sync.Shared.with_mutex<BgTaskHubState, (BgTaskSnapshot, u64, u64)>(hub) { mut st =>
+    let (final_snap, take_kbox, take_sbox) = with_agent_lock<BgTaskHubState, (BgTaskSnapshot, u64, u64)>(hub) { mut st =>
         let snap = prev_snap.clone()
         let rk = 0u64
         let rs = 0u64
@@ -749,7 +749,7 @@ pub fn cancel_thread_bg_tasks(
     hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
     thread_id: str,
 ) needs { std.sys.Process, std.sys.Clock } {
-    let ids: Vec<str> = std.sync.Shared.with_mutex<BgTaskHubState, Vec<str>>(hub) { mut st =>
+    let ids: Vec<str> = with_agent_lock<BgTaskHubState, Vec<str>>(hub) { mut st =>
         let out: Vec<str> = []
         for e in st.tasks.values_view() {
             if e.snapshot.thread_id == thread_id && e.snapshot.status == "running" && !e.snapshot.is_daemon {
@@ -768,7 +768,7 @@ pub fn claim_due_bg_notifications(
     hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
     now_ms: i64,
 ) -> Vec<BgTaskSnapshot> {
-    std.sync.Shared.with_mutex<BgTaskHubState, Vec<BgTaskSnapshot>>(hub) { mut st =>
+    with_agent_lock<BgTaskHubState, Vec<BgTaskSnapshot>>(hub) { mut st =>
         let due: Vec<BgTaskSnapshot> = []
         let keys = st.tasks.keys()
         for k in keys {
@@ -792,7 +792,7 @@ pub fn claim_due_bg_notifications(
 
 /// Kills every running task (including daemons) and joins all background reader threads cleanly on shutdown.
 pub fn close_bg_task_hub(hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>) needs { std.sys.Process, std.sys.Clock } {
-    let all_ids: Vec<str> = std.sync.Shared.with_mutex<BgTaskHubState, Vec<str>>(hub) { mut st =>
+    let all_ids: Vec<str> = with_agent_lock<BgTaskHubState, Vec<str>>(hub) { mut st =>
         st.tasks.keys()
     }
     for tid in all_ids {
@@ -817,7 +817,7 @@ pub struct InTurnTimerRecord {
     pub cancelled: bool
 }
 
-/// Thread-safe in-turn timer hub backed by `std.SecureMap` (zero `Map.new`).
+/// Thread-safe in-turn timer hub backed by `std.SecureMap` (zero unseeded maps).
 pub struct InTurnTimerHub {
     priv next_seq: u64 = 0u64
     pub timers: std.SecureMap<str, InTurnTimerRecord>

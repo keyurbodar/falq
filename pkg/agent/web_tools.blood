@@ -481,7 +481,7 @@ pub fn WebSearchCooldowns.close(move c: WebSearchCooldowns) {
 
 /// Seconds until `provider` may be called again; `0` when it may be called now.
 pub fn WebSearchCooldowns.remaining_secs(c: WebSearchCooldowns, provider: str, now_ns: u64) -> u64 {
-    let until = std.sync.Shared.with_mutex<cache.Cache<str, u64>, u64>(c.inner) { mut t =>
+    let until = with_agent_lock<cache.Cache<str, u64>, u64>(c.inner) { mut t =>
         t.get_at(provider, now_ns) ?? 0u64
     }
     if until <= now_ns { 0u64 } else { (until - now_ns + 999_999_999u64) / 1_000_000_000u64 }
@@ -489,7 +489,7 @@ pub fn WebSearchCooldowns.remaining_secs(c: WebSearchCooldowns, provider: str, n
 
 priv fn start_search_cooldown(c: WebSearchCooldowns, provider: str, secs: u64, now_ns: u64) {
     let ttl_ns = std.num.clamp<u64>(secs, 1u64, SEARCH_COOLDOWN_MAX_SECS) * 1_000_000_000u64
-    std.sync.Shared.with_mutex<cache.Cache<str, u64>, ()>(c.inner) { mut t =>
+    with_agent_lock<cache.Cache<str, u64>, ()>(c.inner) { mut t =>
         let _ = t.put_with_ttl(provider.clone(), now_ns + ttl_ns, ttl_ns, now_ns)
     }
 }

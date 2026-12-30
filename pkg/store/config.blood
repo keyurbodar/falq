@@ -15,7 +15,7 @@ pub struct ProviderConfig {
     pub kind: str = ""
     pub base_url: str = ""
     pub api_key: str = ""
-    pub headers: Map<str, str> = Map.new()
+    pub headers: Map<str, str> = std.Map.with_capacity(0u64)
     pub session_header: str = ""
 }
 
@@ -24,7 +24,7 @@ pub struct HarnessConfig {
     pub driver: str = "acp"
     pub command: str = ""
     pub args: Vec<str> = []
-    pub env: Map<str, str> = Map.new()
+    pub env: Map<str, str> = std.Map.with_capacity(0u64)
     pub home: str = ""
     pub models: Vec<str> = []
     pub enabled: bool = true
@@ -35,7 +35,7 @@ pub struct HarnessConfig {
     /// CLI arguments added when the turn's interaction mode is `plan`.
     pub plan_mode_args: Vec<str> = []
     /// CLI arguments added for any other interaction mode, keyed by its name.
-    pub mode_args: Map<str, Vec<str>> = Map.new()
+    pub mode_args: Map<str, Vec<str>> = std.Map.with_capacity(0u64)
 }
 
 @derive(std.Json, Eq, Show)
@@ -83,7 +83,7 @@ pub struct ExtensionsConfig {
     pub paths: Vec<str> = []
     /// The ids of extensions to switch off, whatever else enables them.
     pub disabled: Vec<str> = []
-    pub per_extension: Map<str, ExtensionSettingsConfig> = Map.new()
+    pub per_extension: Map<str, ExtensionSettingsConfig> = std.Map.with_capacity(0u64)
 }
 
 /// `[ui]`, `[ui.tokens]`, and `[ui.keybindings]`: Neovim-style UI customization overrides.
@@ -91,9 +91,9 @@ pub struct ExtensionsConfig {
 pub struct UiConfig {
     pub theme: str = ""
     /// Explicit user pin when two extensions both `replace` the same token (e.g. `"chat.composer" = "vim-composer"`).
-    pub tokens: Map<str, str> = Map.new()
+    pub tokens: Map<str, str> = std.Map.with_capacity(0u64)
     /// User chord keybinding overrides (`"g n" = "core:thread.next"`).
-    pub keybindings: Map<str, str> = Map.new()
+    pub keybindings: Map<str, str> = std.Map.with_capacity(0u64)
 }
 
 /// `[storage]`: customizable SQLite retention, compression, and vacuum policy.
@@ -157,9 +157,9 @@ pub struct Config {
     pub data_dir: str = ".falq"
     pub server: ServerConfig = ServerConfig {}
     pub agent: AgentConfig = AgentConfig {}
-    pub providers: Map<str, ProviderConfig> = Map.new()
-    pub harnesses: Map<str, HarnessConfig> = Map.new()
-    pub pricing: Map<str, ModelPriceConfig> = Map.new()
+    pub providers: Map<str, ProviderConfig> = std.Map.with_capacity(0u64)
+    pub harnesses: Map<str, HarnessConfig> = std.Map.with_capacity(0u64)
+    pub pricing: Map<str, ModelPriceConfig> = std.Map.with_capacity(0u64)
     pub extensions: ExtensionsConfig = ExtensionsConfig {}
     pub ui: UiConfig = UiConfig {}
     pub storage: StorageConfig = StorageConfig {}
@@ -205,7 +205,7 @@ priv fn tbl_str_vec_or(tbl: toml.Value, key: str, move fallback: Vec<str>) -> Ve
 
 /// The `name = ["arg", ...]` entries of the table under `key`.
 priv fn tbl_str_vec_map(tbl: toml.Value, key: str) -> Map<str, Vec<str>> {
-    let out: Map<str, Vec<str>> = Map.new()
+    let out: Map<str, Vec<str>> = std.Map.with_capacity(0u64)
     if tbl.get_table(key) is .Some(mt) {
         if mt is .Table(entries) {
             for e in entries {
@@ -219,7 +219,7 @@ priv fn tbl_str_vec_map(tbl: toml.Value, key: str) -> Map<str, Vec<str>> {
 }
 
 priv fn tbl_str_map(tbl: toml.Value, key: str) -> Map<str, str> {
-    let out: Map<str, str> = Map.new()
+    let out: Map<str, str> = std.Map.with_capacity(0u64)
     if tbl.get_table(key) is .Some(mt) {
         if mt is .Table(entries) {
             for e in entries {
@@ -264,7 +264,7 @@ priv fn toml_to_json(v: toml.Value) -> std.json.Value {
 }
 
 priv fn parse_extensions(t: toml.Value) -> ExtensionsConfig {
-    let per_extension: Map<str, ExtensionSettingsConfig> = Map.new()
+    let per_extension: Map<str, ExtensionSettingsConfig> = std.Map.with_capacity(0u64)
     if t is .Table(entries) {
         for e in entries {
             if e.value is .Table(_) {
@@ -384,7 +384,7 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         AgentConfig { default_model: default_model, fallback_models: fallback_models }
     }
 
-    let providers: Map<str, ProviderConfig> = Map.new()
+    let providers: Map<str, ProviderConfig> = std.Map.with_capacity(0u64)
     if root.get_table("models") is .Some(mt) {
         if mt.get_table("providers") is .Some(pt) {
             if pt is .Table(entries) {
@@ -403,7 +403,7 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         }
     }
 
-    let harnesses: Map<str, HarnessConfig> = Map.new()
+    let harnesses: Map<str, HarnessConfig> = std.Map.with_capacity(0u64)
     if root.get_table("harnesses") is .Some(ht) {
         if ht is .Table(entries) {
             for e in entries {
@@ -428,7 +428,7 @@ pub fn Config.parse_toml(src: str) -> Config fails { toml.Error } {
         }
     }
 
-    let pricing: Map<str, ModelPriceConfig> = Map.new()
+    let pricing: Map<str, ModelPriceConfig> = std.Map.with_capacity(0u64)
     if root.get_table("pricing") is .Some(pt) {
         if pt is .Table(entries) {
             for e in entries {
@@ -539,7 +539,7 @@ pub struct ResolvedEndpoint {
     pub api_key: str
     pub model: str
     pub session_header: str = ""
-    pub headers: Map<str, str> = Map.new()
+    pub headers: Map<str, str> = std.Map.with_capacity(0u64)
 }
 
 pub fn known_provider_session_header(provider: str) -> str {

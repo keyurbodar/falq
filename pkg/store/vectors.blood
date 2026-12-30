@@ -108,7 +108,7 @@ priv fn is_indexable(vec: [f32], norm: f32, dims: u64) -> bool {
 
 /// The size most vectors have, ignoring empty ones; the first seen wins a tie.
 priv fn most_common_dims(lens: [u64]) -> u64 {
-    let counts: Map<u64, u64> = Map.new()
+    let counts: Map<u64, u64> = std.Map.with_capacity(0u64)
     let best: u64 = 0u64
     for n in lens {
         if n > 0u64 {

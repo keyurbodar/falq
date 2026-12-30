@@ -248,9 +248,9 @@ priv struct OpenCodePart {
 
 /// What one event stream must remember to read its own events. A session is forgotten when its turn ends.
 pub struct OpenCodeHttpDriver {
-    priv parts: Map<str, OpenCodePart> = Map.new()
+    priv parts: Map<str, OpenCodePart> = std.Map.with_capacity(0u64)
     /// The session of each message the user wrote, by message id. The server announces one before its text.
-    priv prompts: Map<str, str> = Map.new()
+    priv prompts: Map<str, str> = std.Map.with_capacity(0u64)
     /// The sessions whose end of turn has been reported.
     priv idle: Set<str> = Set.new()
 }

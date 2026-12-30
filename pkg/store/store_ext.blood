@@ -164,7 +164,7 @@ pub fn Store.count_ext_ui_errors_by_ext(mut s: Store) -> Map<str, i64> needs { F
 }
 
 priv fn db_count_ext_ui_errors_by_ext() -> Map<str, i64> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
-    let out: Map<str, i64> = Map.new()
+    let out: Map<str, i64> = std.Map.with_capacity(0u64)
     for r in db_query("SELECT ext_id, COUNT(*) FROM ext_ui_errors GROUP BY ext_id")?.items {
         out.insert(val_text(r.vals[0]), val_int(r.vals[1]))
     }

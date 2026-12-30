@@ -27,14 +27,21 @@ pub struct ReadStamp {
     pub hash: u64
 }
 
+priv fn file_guard_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x46u8, 0x41u8, 0x4cu8, 0x51u8, 0x47u8, 0x55u8, 0x41u8, 0x52u8,
+        0x44u8, 0x53u8, 0x49u8, 0x50u8, 0x4bu8, 0x45u8, 0x59u8, 0x31u8,
+    ])
+}
+
 pub struct FileGuardState {
     pub leases: Vec<WriteLease>
     pub read_stamps: Vec<ReadStamp>
-    pub latest_hash: Map<str, u64>
+    pub latest_hash: std.SecureMap<str, u64>
 }
 
 pub fn FileGuardState.new() -> FileGuardState {
-    FileGuardState { leases: [], read_stamps: [], latest_hash: Map.new() }
+    FileGuardState { leases: [], read_stamps: [], latest_hash: std.SecureMap.with_key(file_guard_sip_key()) }
 }
 
 priv fn FileGuardState.stamp_index(g: FileGuardState, turn_id: str, path: str) -> Option<u64> {
@@ -172,5 +179,5 @@ pub fn FileGuardState.read_stamp(g: FileGuardState, turn_id: str, path: str) -> 
 }
 
 pub fn FileGuardState.latest(g: FileGuardState, path: str) -> Option<u64> {
-    g.latest_hash.lookup(path)
+    g.latest_hash.get_cloned(path)
 }

@@ -195,7 +195,7 @@ priv const DROPPED_IMAGE_MARK: str = "\n[image dropped; read it again if it is n
 /// whose lines are read again, or an edit whose file is changed again or read whole.
 priv fn superseded_stubs(messages: [Message]) -> Vec<Option<str>> {
     // Call ids may repeat across turns, so each result takes the latest call before it.
-    let calls: Map<str, FileTouch> = Map.new()
+    let calls: Map<str, FileTouch> = std.Map.with_capacity(0u64)
     let touches: Vec<Option<FileTouch>> = Vec.with_capacity(messages.len())
     let stubs: Vec<Option<str>> = Vec.with_capacity(messages.len())
     for m in messages {

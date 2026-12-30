@@ -1800,8 +1800,8 @@ pub linear struct GitStatusCache {
 
 pub fn GitStatusCache.new() -> GitStatusCache {
     GitStatusCache {
-        diffs: std.sync.Shared.new_mutex<Map<str, CachedBranchDiff>>(Map.new()),
-        changed: std.sync.Shared.new_mutex<ChangedFileMemo>(ChangedFileMemo { lines: Map.new(), indexes: Map.new() }),
+        diffs: std.sync.Shared.new_mutex<Map<str, CachedBranchDiff>>(std.Map.with_capacity(0u64)),
+        changed: std.sync.Shared.new_mutex<ChangedFileMemo>(ChangedFileMemo { lines: std.Map.with_capacity(0u64), indexes: std.Map.with_capacity(0u64) }),
     }
 }
 
@@ -1817,12 +1817,12 @@ pub fn GitStatusCache.close(move c: GitStatusCache) {
 }
 
 priv fn GitStatusCache.known_lines(c: GitStatusCache, key: str) -> Option<(u64, u64)> {
-    std.sync.Shared.with_mutex<ChangedFileMemo, Option<(u64, u64)>>(c.changed) { mut m => m.lines.get_cloned(key) }
+    with_store_lock<ChangedFileMemo, Option<(u64, u64)>>(c.changed) { mut m => m.lines.get_cloned(key) }
 }
 
 /// Remembers what [[GitStatusCache.known_lines]] answers, and at most [[STATUS_CACHE_FILES]] of them.
 priv fn keep_lines(c: GitStatusCache, key: str, lines: (u64, u64)) {
-    std.sync.Shared.with_mutex<ChangedFileMemo, ()>(c.changed) { mut m =>
+    with_store_lock<ChangedFileMemo, ()>(c.changed) { mut m =>
         if m.lines.len() >= STATUS_CACHE_FILES && !m.lines.contains(key) { m.lines.clear() }
         m.lines.insert(key.clone(), lines)
     }
@@ -1831,23 +1831,23 @@ priv fn keep_lines(c: GitStatusCache, key: str, lines: (u64, u64)) {
 /// The object id that the index of `repo` has for each of `paths`. Reads the index only when it was written to since, or
 /// for a path not asked about before.
 priv fn GitStatusCache.index_oids(c: GitStatusCache, repo: git.Repo, paths: [str]) -> Map<str, Option<git.Oid>> needs { std.sys.Fs } fails { git.index.Error, std.sys.IoError } {
-    if paths.is_empty() { return Map.new() }
+    if paths.is_empty() { return std.Map.with_capacity(0u64) }
     // Taken before the index is read: one written in between is read again next time.
     let st: Option<std.sys.Stat> = try std.sys.Fs.stat(repo.index_path())
     let stamp = if st is .Some(s) { file_stamp(s) } else { "" }
-    let held = std.sync.Shared.with_mutex<ChangedFileMemo, Option<Map<str, Option<git.Oid>>>>(c.changed) { mut m =>
+    let held = with_store_lock<ChangedFileMemo, Option<Map<str, Option<git.Oid>>>>(c.changed) { mut m =>
         if m.indexes.get_view(repo.git_dir) is .Some(ix) && ix.stamp == stamp { .Some(ix.oids.clone()) } else { .None }
     }
-    let oids = held ?? Map.new()
+    let oids = held ?? std.Map.with_capacity(0u64)
     if paths.all({ p => oids.contains(p) }) { return oids }
     let ix = git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
     for p in paths {
         let found: Option<git.Oid> = if ix.find(p) is .Some(at) { ix.entry_oid(at) } else { .None }
         oids.insert(p.clone(), found)
     }
-    std.sync.Shared.with_mutex<ChangedFileMemo, ()>(c.changed) { mut m =>
+    with_store_lock<ChangedFileMemo, ()>(c.changed) { mut m =>
         if m.indexes.len() >= STATUS_CACHE_ENTRIES && !m.indexes.contains(repo.git_dir) { m.indexes.clear() }
-        m.indexes.insert(repo.git_dir.clone(), IndexOids { stamp: stamp, oids: oids.clone() })
+        m.indexes.insert(repo.git_dir.clone(), IndexOids { stamp: stamp.clone(), oids: oids.clone() })
     }
     oids
 }
@@ -1870,11 +1870,11 @@ priv fn LazyObjects.open(mut l: LazyObjects) needs { std.sys.Fs } fails { git.Er
 }
 
 fn GitStatusCache.find(c: GitStatusCache, key: str) -> Option<CachedBranchDiff> {
-    std.sync.Shared.with_mutex<Map<str, CachedBranchDiff>, Option<CachedBranchDiff>>(c.diffs) { mut held => held.get_cloned(key) }
+    with_store_lock<Map<str, CachedBranchDiff>, Option<CachedBranchDiff>>(c.diffs) { mut held => held.get_cloned(key) }
 }
 
 fn GitStatusCache.keep(c: GitStatusCache, key: str, diff: CachedBranchDiff) {
-    std.sync.Shared.with_mutex<Map<str, CachedBranchDiff>, ()>(c.diffs) { mut held =>
+    with_store_lock<Map<str, CachedBranchDiff>, ()>(c.diffs) { mut held =>
         if held.len() >= STATUS_CACHE_ENTRIES && !held.contains(key) { held.clear() }
         held.insert(key.clone(), diff.clone())
     }
@@ -1940,7 +1940,7 @@ priv fn relate_commits(mut objects: git.object.Store, left: git.Oid, right: git.
         return CommitRelation { base: .Some(left) }
     }
     let nodes: Vec<PaintedCommit> = []
-    let ids: Map<git.Oid, u64> = Map.new()
+    let ids: Map<git.Oid, u64> = std.Map.with_capacity(0u64)
     let queue: std.BinaryHeap<(i64, u64)> = std.BinaryHeap.new()
     // Queued commits not yet known to be shared.
     let open = 0u64
@@ -2447,7 +2447,7 @@ priv fn main_worktree(repo: git.Repo, config: [GitConfigEntry]) -> str {
 
 /// Which worktree each branch is checked out in, by full ref. Worktrees whose directory is gone are left out.
 priv fn branch_worktrees(repo: git.Repo, main_root: str) -> Map<str, str> needs { std.sys.Fs } {
-    let out: Map<str, str> = Map.new()
+    let out: Map<str, str> = std.Map.with_capacity(0u64)
     let registry = std.path.join(repo.common_dir, "worktrees")
     for d in std.sys.Fs.list(registry) ?? [] {
         let admin = std.path.join(registry, d.name)

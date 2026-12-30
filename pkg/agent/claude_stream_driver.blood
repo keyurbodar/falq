@@ -378,9 +378,9 @@ pub fn parse_claude_bidi_line(line: str) -> ClaudeInboundFrame {
 /// What one live session must remember to read its own output.
 pub struct ClaudeStreamDriver {
     /// Why the CLI refused a control request, by request id. Take entries out once handled.
-    pub refused: Map<str, str> = Map.new()
+    pub refused: Map<str, str> = std.Map.with_capacity(0u64)
     /// The names of the tool calls that have started and not finished, by id.
-    priv running: Map<str, str> = Map.new()
+    priv running: Map<str, str> = std.Map.with_capacity(0u64)
     /// The model of the newest main-thread message.
     priv model: str = ""
 }

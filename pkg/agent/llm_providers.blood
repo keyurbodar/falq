@@ -1565,7 +1565,7 @@ priv fn bytes_text(move b: std.bytes.Bytes) -> str {
 priv const OUTPUT_LIMIT_MESSAGE: str = "output limit reached before the reply was finished"
 
 /// Turns a completed stream into a reply, or reports why it is not one.
-pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64, overrides: Map<str, store.ModelPriceConfig> = Map.new()) -> LlmReply fails { LlmError } {
+pub fn StreamAcc.finish(move a: StreamAcc, model: str, unix_sec: i64, overrides: Map<str, store.ModelPriceConfig> = std.Map.with_capacity(0u64)) -> LlmReply fails { LlmError } {
     let StreamAcc { origin, id_salt: _, text, thinking, calls, reasoning, tokens, reported_cost, finish, refusal, done } = move a
     if !done {
         fail LlmError { status: 502u64, message: "unexpected eof before the provider finished its reply" }
@@ -1663,7 +1663,7 @@ pub layer ConfigFallbackLlm(
 }
 
 priv fn config_endpoints(config: std.sync.Shared<std.sync.Mutex<store.Config>>, model: str, session_id: str) -> Vec<LlmEndpoint> {
-    let cfg = std.sync.Shared.with_mutex<store.Config, store.Config>(config, { mut c => c.clone() })
+    let cfg = with_agent_lock<store.Config, store.Config>(config, { mut c => c.clone() })
     let chain: Vec<LlmEndpoint> = []
     for ep in cfg.resolve_endpoint_chain() {
         chain.push(configured_endpoint(cfg, ep, session_id))

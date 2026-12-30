@@ -30,7 +30,7 @@ pub struct TurnOptions {
     pub chain: Vec<str> = []
     pub attachment_ids: Vec<str> = []
     pub response_schema_json: str = ""
-    pub config_overrides: Map<str, str> = Map.new()
+    pub config_overrides: Map<str, str> = std.Map.with_capacity(0u64)
     /// One of the `RUNTIME_*` modes; empty means `auto`.
     pub runtime_mode: str = ""
     /// Empty leaves it to the model's configuration.
@@ -136,6 +136,12 @@ priv fn cancel_handle(h: ActiveTurnHandle) {
     notify_flag(h.wake)
 }
 
+/// Centralized mutex-guard helper for `pkg/agent` (single `Shared.with_mutex` call site).
+@inline
+priv fn with_agent_lock<T: ?Discard + std.Portable, R: ?Discard>(cell: view std.sync.Shared<std.sync.Mutex<T>>, f: |mut T| -> R from { f } fails E) -> R fails E {
+    std.sync.Shared.with_mutex<T, R>(cell, f)?
+}
+
 pub fn TurnRuntime.new(workers: u64 = TURN_WORKERS) -> TurnRuntime needs { std.sys.Random } fails { std.sys.IoError } {
     let jobs = std.SecureMap.new<str, TurnJob>()?
     let active = std.SecureMap.new<str, u64>()?
@@ -178,7 +184,7 @@ priv fn post_ready(rt: TurnRuntime) {
 
 /// Queues a turn behind any other turn on its thread. False when the queue is full or shutting down.
 pub fn TurnRuntime.submit(rt: TurnRuntime, job: TurnJob) -> bool {
-    let accepted = std.sync.Shared.with_mutex(rt.state) { mut st =>
+    let accepted = with_agent_lock(rt.state) { mut st =>
         if st.stopping || st.jobs.len() >= MAX_QUEUED_TURNS { false } else { enqueue_job(mut st, job) }
     }
     if accepted { post_ready(rt) }
@@ -187,7 +193,7 @@ pub fn TurnRuntime.submit(rt: TurnRuntime, job: TurnJob) -> bool {
 
 /// Re-queues a turn found in the database at boot. Those were accepted before, so the queue limit does not apply.
 pub fn TurnRuntime.resubmit(rt: TurnRuntime, job: TurnJob) -> bool {
-    let accepted = std.sync.Shared.with_mutex(rt.state) { mut st => enqueue_job(mut st, job) }
+    let accepted = with_agent_lock(rt.state) { mut st => enqueue_job(mut st, job) }
     if accepted { post_ready(rt) }
     accepted
 }
@@ -222,7 +228,7 @@ priv fn start_job(mut st: TurnRuntimeState, turn_id: str, on_worker: bool) -> Op
 
 /// Takes the oldest turn whose thread is idle. The caller must run it and then call [[TurnRuntime.finish]].
 pub fn TurnRuntime.claim(rt: TurnRuntime) -> Option<TurnJob> {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.stopping {
             Option<TurnJob>.None
         } else if st.queue.next_runnable() is .Some(turn_id) {
@@ -235,7 +241,7 @@ pub fn TurnRuntime.claim(rt: TurnRuntime) -> Option<TurnJob> {
 
 /// Takes one specific turn for the calling thread to run, if nothing is ahead of it.
 pub fn TurnRuntime.claim_turn(rt: TurnRuntime, turn_id: str) -> Option<TurnJob> {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         let thread_id = if st.jobs.get_view(turn_id) is .Some(j) { j.thread_id.clone() } else { "" }
         let ahead = st.queue.turns.values_view()
         let first = true
@@ -254,7 +260,7 @@ pub fn TurnRuntime.claim_turn(rt: TurnRuntime, turn_id: str) -> Option<TurnJob> 
 /// Releases the turn's thread for the next queued turn. Returns steering the model never saw, which the
 /// caller must run as a new turn. A cancelled turn drops it.
 pub fn TurnRuntime.finish(rt: TurnRuntime, thread_id: str) -> Vec<str> {
-    let left = std.sync.Shared.with_mutex(rt.state) { mut st =>
+    let left = with_agent_lock(rt.state) { mut st =>
         if st.active.remove(thread_id) is .Some(i) {
             let old = std.mem.replace(mut st.slots[i], new_handle("", [], false))
             st.free_slots.push(i)
@@ -296,7 +302,7 @@ pub fn TurnRuntime.work_available(rt: TurnRuntime, run: TurnJob -> ()) -> u64 {
 
 /// Stops claiming turns and interrupts running ones. Their rows stay incomplete, so the next boot resumes them.
 pub fn TurnRuntime.stop(rt: TurnRuntime) {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         st.stopping = true
         for i in st.active.values() {
             cancel_handle(st.slots[i])
@@ -308,7 +314,7 @@ pub fn TurnRuntime.stop(rt: TurnRuntime) {
 /// Cancels the thread's running turn and withdraws its queued ones, which are returned so the caller can
 /// settle whoever waits on them. The flag says whether a turn was running.
 pub fn TurnRuntime.cancel_thread(rt: TurnRuntime, thread_id: str) -> (bool, Vec<TurnJob>) {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         let running = false
         if st.active.get_cloned(thread_id) is .Some(i) {
             st.slots[i].aborted = true
@@ -331,7 +337,7 @@ pub fn TurnRuntime.cancel_thread(rt: TurnRuntime, thread_id: str) -> (bool, Vec<
 
 /// The thread's running turn, unless it is being cancelled.
 pub fn TurnRuntime.active_turn(rt: TurnRuntime, thread_id: str) -> Option<str> {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.active.get_cloned(thread_id) is .Some(i) {
             if st.slots[i].cancel.is_cancelled() { Option<str>.None } else { .Some(st.slots[i].turn_id.clone()) }
         } else {
@@ -343,14 +349,14 @@ pub fn TurnRuntime.active_turn(rt: TurnRuntime, thread_id: str) -> Option<str> {
 /// The turn that holds the thread, also while it is being cancelled: what a forced stop has to end when an abort was
 /// not enough. To ask whether the thread takes new work, use [[TurnRuntime.active_turn]].
 pub fn TurnRuntime.running_turn(rt: TurnRuntime, thread_id: str) -> Option<str> {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.active.get_cloned(thread_id) is .Some(i) { Option<str>.Some(st.slots[i].turn_id.clone()) } else { .None }
     }
 }
 
 /// Hands a message to a running turn. False when that turn already ended.
 pub fn TurnRuntime.steer(rt: TurnRuntime, thread_id: str, turn_id: str, text: str) -> bool {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.active.get_cloned(thread_id) is .Some(i) {
             if st.slots[i].turn_id != turn_id || st.slots[i].cancel.is_cancelled() {
                 false
@@ -365,20 +371,20 @@ pub fn TurnRuntime.steer(rt: TurnRuntime, thread_id: str, turn_id: str, text: st
 }
 
 pub fn TurnRuntime.take_steer(rt: TurnRuntime, thread_id: str) -> Vec<str> {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.active.get_cloned(thread_id) is .Some(i) { std.mem.take(mut st.slots[i].steer) } else { [] }
     }
 }
 
 pub fn TurnRuntime.is_cancelled(rt: TurnRuntime, thread_id: str) -> bool {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.active.get_cloned(thread_id) is .Some(i) { st.slots[i].cancel.is_cancelled() } else { false }
     }
 }
 
 /// True when shutdown, not a user, is ending the thread's turn.
 pub fn TurnRuntime.is_interrupted(rt: TurnRuntime, thread_id: str) -> bool {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.active.get_cloned(thread_id) is .Some(i) {
             st.slots[i].cancel.is_cancelled() && !st.slots[i].aborted
         } else {
@@ -389,7 +395,7 @@ pub fn TurnRuntime.is_interrupted(rt: TurnRuntime, thread_id: str) -> bool {
 
 /// Wakes a turn blocked on mail. Write the mail first.
 pub fn TurnRuntime.wake(rt: TurnRuntime, thread_id: str) {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.active.get_cloned(thread_id) is .Some(i) { notify_flag(st.slots[i].wake) }
     }
 }
@@ -397,7 +403,7 @@ pub fn TurnRuntime.wake(rt: TurnRuntime, thread_id: str) {
 /// A fresh flag for the turn's next wait. Arm it, then look for mail, then wait: mail that lands in between
 /// sets this flag, so no wakeup is lost. `.None` once the turn is cancelled.
 pub fn TurnRuntime.arm_wake(rt: TurnRuntime, thread_id: str) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         let slot = st.active.get_cloned(thread_id)
         if slot is .Some(i) && !st.slots[i].cancel.is_cancelled() {
             std.sync.Shared.release<std.sync.WaitFlag>(std.mem.replace(mut st.slots[i].wake, new_flag()))
@@ -410,7 +416,7 @@ pub fn TurnRuntime.arm_wake(rt: TurnRuntime, thread_id: str) -> Option<std.sync.
 
 /// The flag set when the thread's running turn is cancelled. Pass it to [[cancel_scope_on]].
 pub fn TurnRuntime.abort_signal(rt: TurnRuntime, thread_id: str) -> std.sync.Shared<std.sync.WaitFlag> {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.active.get_cloned(thread_id) is .Some(i) { st.slots[i].abort.share() } else { new_flag() }
     }
 }
@@ -423,7 +429,7 @@ pub fn cancel_scope_on(abort: std.sync.Shared<std.sync.WaitFlag>, scope_tok: std
 
 /// How many times this run already asked about `call_id`. Providers may reuse a call id within one turn.
 priv fn next_confirm_ordinal(rt: TurnRuntime, thread_id: str, call_id: str) -> i64 {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.active.get_cloned(thread_id) is .Some(i) {
             let seen: i64 = 0i64
             for id in st.slots[i].confirm_ids {
@@ -440,7 +446,7 @@ priv fn next_confirm_ordinal(rt: TurnRuntime, thread_id: str, call_id: str) -> i
 /// Registers that `thread_id` will block on `target`'s reply. Returns why it must not: the wait would
 /// deadlock two threads on each other, or no worker is left to produce the reply.
 pub fn TurnRuntime.begin_reply_wait(rt: TurnRuntime, thread_id: str, target: str) -> Option<str> {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         let slot = st.active.get_cloned(thread_id)
         let on_worker = if slot is .Some(i) { st.slots[i].on_worker } else { false }
         let cursor = target.clone()
@@ -466,7 +472,7 @@ pub fn TurnRuntime.begin_reply_wait(rt: TurnRuntime, thread_id: str, target: str
 }
 
 pub fn TurnRuntime.end_reply_wait(rt: TurnRuntime, thread_id: str) {
-    std.sync.Shared.with_mutex(rt.state) { mut st =>
+    with_agent_lock(rt.state) { mut st =>
         if st.active.get_cloned(thread_id) is .Some(i) { st.slots[i].awaiting_thread = "" }
     }
 }

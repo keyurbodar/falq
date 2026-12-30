@@ -12,11 +12,11 @@ pub struct LlmEndpoint {
     /// `.None` detects the wire format from `base_url`.
     pub provider: Option<LlmProvider> = .None
     /// Optional `[pricing.<model>]` overrides from `config.toml`.
-    pub pricing_overrides: Map<str, store.ModelPriceConfig> = Map.new()
+    pub pricing_overrides: Map<str, store.ModelPriceConfig> = std.Map.with_capacity(0u64)
     /// The provider's configured `kind`, such as `openai-responses`; wins over `provider` when known.
     pub wire_kind: str = ""
     /// Sent on every request, replacing any built-in header of the same name.
-    pub headers: Map<str, str> = Map.new()
+    pub headers: Map<str, str> = std.Map.with_capacity(0u64)
     /// `low`, `medium`, `high`, `xhigh` or `max`; empty leaves the provider's default.
     pub reasoning_effort: str = ""
     /// OpenAI's cache-routing hint; empty uses `session_id`.

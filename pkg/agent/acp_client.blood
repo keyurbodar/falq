@@ -316,11 +316,11 @@ priv fn acp_handle_snapshot(handle: u64) -> Option<AcpSessionSnapshot> {
 
 pub layer AcpSessionPool(pool: std.sync.Shared<std.sync.Mutex<AcpPoolState>>): AcpSessions needs { std.sys.Process } {
     fn checkout(thread_id: str, harness: str) -> Option<u64> {
-        std.sync.Shared.with_mutex<AcpPoolState, Option<u64>>(pool, { mut p => p.take(thread_id, harness) })
+        with_agent_lock<AcpPoolState, Option<u64>>(pool, { mut p => p.take(thread_id, harness) })
     }
 
     fn checkin(thread_id: str, harness: str, handle: u64) {
-        let evicted = std.sync.Shared.with_mutex<AcpPoolState, Option<u64>>(pool, { mut p =>
+        let evicted = with_agent_lock<AcpPoolState, Option<u64>>(pool, { mut p =>
             let replaced = p.take(thread_id, harness)
             p.idle.push(AcpIdle { thread_id: thread_id.clone(), harness: harness.clone(), handle: handle })
             if replaced is .Some(_) { replaced } else { p.pop_over_cap() }
@@ -332,13 +332,13 @@ pub layer AcpSessionPool(pool: std.sync.Shared<std.sync.Mutex<AcpPoolState>>): A
 
     fn close_thread(thread_id: str) {
         // Ending a process can take a while, so the pool is unlocked first.
-        for h in std.sync.Shared.with_mutex<AcpPoolState, Vec<u64>>(pool, { mut p => p.take_thread(thread_id) }) {
+        for h in with_agent_lock<AcpPoolState, Vec<u64>>(pool, { mut p => p.take_thread(thread_id) }) {
             close_acp_session(h)
         }
     }
 
     fn sweep_idle(now_ns: u64, max_idle_ns: u64) -> u64 {
-        let stale = std.sync.Shared.with_mutex<AcpPoolState, Vec<u64>>(pool, { mut p => p.take_stale(now_ns, max_idle_ns) })
+        let stale = with_agent_lock<AcpPoolState, Vec<u64>>(pool, { mut p => p.take_stale(now_ns, max_idle_ns) })
         for h in stale {
             close_acp_session(h)
         }
@@ -347,21 +347,21 @@ pub layer AcpSessionPool(pool: std.sync.Shared<std.sync.Mutex<AcpPoolState>>): A
 
     // These read under the pool's lock, so no turn can check the session out and close it meanwhile.
     fn discovered_models(thread_id: str, harness: str) -> Vec<str> {
-        std.sync.Shared.with_mutex<AcpPoolState, Vec<str>>(pool, { mut p =>
+        with_agent_lock<AcpPoolState, Vec<str>>(pool, { mut p =>
             let .Some(h) = p.find(thread_id, harness) else { return [] }
             std.hot.try_with_box<AcpSession, Vec<str>>(h, { s => s.discovered_models() }) ?? []
         })
     }
 
     fn snapshot(thread_id: str, harness: str) -> Option<AcpSessionSnapshot> {
-        std.sync.Shared.with_mutex<AcpPoolState, Option<AcpSessionSnapshot>>(pool, { mut p =>
+        with_agent_lock<AcpPoolState, Option<AcpSessionSnapshot>>(pool, { mut p =>
             let .Some(h) = p.find(thread_id, harness) else { return .None }
             acp_handle_snapshot(h)
         })
     }
 
     fn list_snapshots(thread_id: str) -> Vec<AcpSessionSnapshot> {
-        std.sync.Shared.with_mutex<AcpPoolState, Vec<AcpSessionSnapshot>>(pool, { mut p =>
+        with_agent_lock<AcpPoolState, Vec<AcpSessionSnapshot>>(pool, { mut p =>
             let out: Vec<AcpSessionSnapshot> = []
             for it in p.idle {
                 if it.thread_id == thread_id && acp_handle_snapshot(it.handle) is .Some(snap) {
@@ -395,7 +395,7 @@ pub struct AcpTurnRequest {
     /// Session mode to switch to before prompting, such as `plan` or `default`; matched against what the agent offers.
     pub interaction_mode: str = ""
     /// Session config values to apply before prompting, keyed by ACP `configId` or `category`.
-    pub config_overrides: Map<str, str> = Map.new()
+    pub config_overrides: Map<str, str> = std.Map.with_capacity(0u64)
     /// Sent as ACP `image` or `resource` content blocks after the text prompt.
     pub attachments: Vec<Attachment> = []
     /// Lets the agent read and write files under the launch `cwd` through `fs/*` requests.
@@ -1167,7 +1167,7 @@ priv fn acp_form_question(form: UserQuestionForm, note: str) -> str {
 
 /// `answer` by field name. `.None` when a form of several fields did not get an object.
 priv fn acp_form_answers(form: UserQuestionForm, answer: str) -> Option<Map<str, str>> {
-    let out: Map<str, str> = Map.new()
+    let out: Map<str, str> = std.Map.with_capacity(0u64)
     let parsed: std.json.Value = std.json.Value.parse(answer) ?? .Null
     let only = if form.fields.len() == 1u64 { form.fields[0].name.clone() } else { "" }
     if parsed is .Object { keys, values } && (only.is_empty() || parsed.get_view(only) is .Some(_)) {

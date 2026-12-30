@@ -356,11 +356,11 @@ pub struct CodexAppServerDriver {
     /// Why the newest finished turn failed, "" when it did not.
     pub last_error: str = ""
     /// The model of each thread.
-    priv models: Map<str, str> = Map.new()
+    priv models: Map<str, str> = std.Map.with_capacity(0u64)
     /// The newest total of each thread, over all its turns.
-    priv totals: Map<str, CodexTokens> = Map.new()
+    priv totals: Map<str, CodexTokens> = std.Map.with_capacity(0u64)
     /// What each unfinished turn has used.
-    priv turns: Map<str, CodexTokens> = Map.new()
+    priv turns: Map<str, CodexTokens> = std.Map.with_capacity(0u64)
 }
 
 pub fn CodexAppServerDriver.new() -> CodexAppServerDriver { CodexAppServerDriver {} }

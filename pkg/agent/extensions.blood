@@ -71,7 +71,7 @@ pub struct ExtensionManifest {
     /// Built-in tools the model must not see.
     pub disable_tools: Vec<str> = []
     /// Built-in tool name -> the tool in `tools` that takes its place.
-    pub overrides_tool: Map<str, str> = Map.new()
+    pub overrides_tool: Map<str, str> = std.Map.with_capacity(0u64)
     /// The extensions of a pack, relative to its directory.
     pub members: Vec<str> = []
     /// The full path of a directory of skills; empty when there is none.
@@ -213,7 +213,7 @@ priv fn manifest_commands(t: toml.Value, owner: str, dir: str) -> Vec<CommandInf
 }
 
 priv fn manifest_overrides(t: toml.Value, tools: [PluginToolDef], dir: str) -> Map<str, str> fails { CommandError } {
-    let out: Map<str, str> = Map.new()
+    let out: Map<str, str> = std.Map.with_capacity(0u64)
     match t.get("overrides_tool") {
         .None => {}
         .Some(.Table { entries }) => for e in entries {
@@ -679,7 +679,7 @@ pub fn discover_extensions(cwd: str, home: str, config: store.ExtensionsConfig) 
 /// `exts` with every enabled extension after those that provide what it requires: a capability in `provides`, or an id.
 /// Disabled ones provide and require nothing. Fails when nothing enabled provides a requirement, or on a cycle.
 pub fn order_extensions(exts: [ExtensionManifest]) -> Vec<ExtensionManifest> fails { CommandError } {
-    let providers: Map<str, Vec<u64>> = Map.new()
+    let providers: Map<str, Vec<u64>> = std.Map.with_capacity(0u64)
     for i in 0u64..exts.len() {
         if !exts[i].enabled {
             continue
@@ -758,7 +758,7 @@ pub struct ExtensionToolSet {
 /// its name, and also its description and parameters where the extension gives none.
 pub fn apply_extension_tool_overrides(builtin: [ToolSpec], ordered: [ExtensionManifest]) -> ExtensionToolSet {
     let specs: Vec<ToolSpec> = []
-    let routes: Map<str, str> = Map.new()
+    let routes: Map<str, str> = std.Map.with_capacity(0u64)
     let conflicts: Vec<str> = []
     for tool in builtin {
         for c in tool_conflicts(tool.name, ordered) {

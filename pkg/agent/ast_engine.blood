@@ -918,7 +918,7 @@ pub fn run_tree_query(lang: tree_sitter.Language, content: str, query: str) -> V
     for i in 0u32..tree_sitter.query_string_count(q) {
         sources.push(std.text.from_utf8_lossy(tree_sitter.query_string_value(q, tree_sitter.StringId.from_u32(i))))
     }
-    let regexes = QueryRegexes { sources: sources, compiled: Map.new(), bad: "" }
+    let regexes = QueryRegexes { sources: sources, compiled: std.Map.with_capacity(0u64), bad: "" }
     let tree = parse_source(lang, content)
     let cur = tree_sitter.query_cursor_new()
     tree_sitter.query_cursor_set_match_limit(mut cur, AST_QUERY_MATCH_LIMIT)
@@ -1683,7 +1683,7 @@ priv fn pattern_targets(req: AstRequest) -> (Vec<str>, bool) needs { std.sys.Fs 
 /// The patterns of one call, compiled for each language when a file of it first turns up.
 priv struct PatternSet {
     priv source: str
-    priv by_lang: Map<str, CodePattern> = Map.new()
+    priv by_lang: Map<str, CodePattern> = std.Map.with_capacity(0u64)
 }
 
 /// Whether `content` can hold a match at all. Most files cannot, and this is far cheaper than reading their tokens.
@@ -2171,7 +2171,7 @@ pub fn analyze_import_graph(dir: str, limit: u64 = AST_DEFAULT_GRAPH_FILES) -> I
     let files = walk_workspace_files(root, lim)
     let truncated = files.len() >= lim
     files.retain { f => !outline_language(f).is_empty() }
-    let ix = WorkspaceIndex { root: root, files: files, by_path: Map.new(), blood_packages: Map.new() }
+    let ix = WorkspaceIndex { root: root, files: files, by_path: std.Map.with_capacity(0u64), blood_packages: std.Map.with_capacity(0u64) }
     let imports: Vec<Vec<str>> = Vec.with_capacity(ix.files.len())
     for i in 0u64..ix.files.len() {
         let f = ix.files[i]

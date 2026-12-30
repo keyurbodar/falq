@@ -489,16 +489,16 @@ pub layer PluginKv.None: PluginKv {
 /// Keeps values in `kv`, for tests.
 pub layer PluginKv.InMemory(kv: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): PluginKv {
     fn get(plugin_id: str, key: str) -> Option<str> {
-        std.sync.Shared.with_mutex<Map<str, str>, Option<str>>(kv) { mut m => m.get_cloned(plugin_vault_key(plugin_id, key)) }
+        with_agent_lock<Map<str, str>, Option<str>>(kv) { mut m => m.get_cloned(plugin_vault_key(plugin_id, key)) }
     }
 
     fn set(plugin_id: str, key: str, value: str) -> bool {
-        std.sync.Shared.with_mutex<Map<str, str>, ()>(kv) { mut m => m.insert(plugin_vault_key(plugin_id, key), value.clone()) }
+        with_agent_lock<Map<str, str>, ()>(kv) { mut m => m.insert(plugin_vault_key(plugin_id, key), value.clone()) }
         true
     }
 
     fn del(plugin_id: str, key: str) -> bool {
-        std.sync.Shared.with_mutex<Map<str, str>, bool>(kv) { mut m => m.remove(plugin_vault_key(plugin_id, key)).is_some() }
+        with_agent_lock<Map<str, str>, bool>(kv) { mut m => m.remove(plugin_vault_key(plugin_id, key)).is_some() }
     }
 }
 
@@ -805,7 +805,7 @@ priv fn LuaPluginSlot.close(move slot: LuaPluginSlot) {
 pub fn LuaPluginPool.health(pool: LuaPluginPool, plugin_id: str) -> Option<LuaPluginHealth> {
     let .Some(record) = pool.find_record(plugin_id) else { return .None }
     defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
-    .Some(std.sync.Shared.with_mutex<LuaPluginRecord, LuaPluginHealth>(record) { mut rec =>
+    .Some(with_agent_lock<LuaPluginRecord, LuaPluginHealth>(record) { mut rec =>
         LuaPluginHealth {
             plugin_id: plugin_id.clone(),
             healthy: !rec.breaker_open && rec.consecutive_failures == 0u64 && rec.loaded,
@@ -821,7 +821,7 @@ pub fn LuaPluginPool.health(pool: LuaPluginPool, plugin_id: str) -> Option<LuaPl
 pub fn LuaPluginPool.reset_breaker(pool: LuaPluginPool, plugin_id: str) {
     let .Some(record) = pool.find_record(plugin_id) else { return }
     defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
-    std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec =>
+    with_agent_lock<LuaPluginRecord, ()>(record) { mut rec =>
         rec.consecutive_failures = 0u64
         rec.breaker_open = false
         rec.rpc_failures = 0u64
@@ -830,7 +830,7 @@ pub fn LuaPluginPool.reset_breaker(pool: LuaPluginPool, plugin_id: str) {
 
 /// The record of the plugin of that id used last.
 priv fn LuaPluginPool.find_record(pool: LuaPluginPool, plugin_id: str) -> Option<std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>> {
-    std.sync.Shared.with_mutex<LuaPluginSlots, Option<std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>>>(pool.plugins) { mut held =>
+    with_agent_lock<LuaPluginSlots, Option<std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>>>(pool.plugins) { mut held =>
         let best: Option<u64> = .None
         for i in 0u64..held.slots.len() {
             if held.slots[i].plugin_id == plugin_id && (best is .None || best is .Some(b) && held.slots[i].last_used > held.slots[b].last_used) {
@@ -843,7 +843,7 @@ priv fn LuaPluginPool.find_record(pool: LuaPluginPool, plugin_id: str) -> Option
 
 /// The state and the record of `plugin`, made when there are none yet.
 priv fn LuaPluginPool.open_slot(pool: LuaPluginPool, plugin: PluginManifest) -> LuaPluginParts {
-    std.sync.Shared.with_mutex<LuaPluginSlots, LuaPluginParts>(pool.plugins) { mut held =>
+    with_agent_lock<LuaPluginSlots, LuaPluginParts>(pool.plugins) { mut held =>
         held.uses += 1u64
         let oldest: u64 = 0u64
         for i in 0u64..held.slots.len() {
@@ -939,7 +939,7 @@ priv fn run_call_first(
     args: [lua.Value],
     is_hook: bool,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Random, lua.Host } fails { CommandError } {
-    std.sync.Shared.with_mutex<LuaPluginState, Option<str>>(state) { mut st =>
+    with_agent_lock<LuaPluginState, Option<str>>(state) { mut st =>
         let skipped = false
         let ran: Result<Option<str>, CommandError> = try {
             refresh_lua_plugin(mut st, plugin, is_hook && lua_plugin_record(record).breaker_open, record)?
@@ -958,16 +958,16 @@ priv fn run_call_first(
             .Ok(answer) => answer
             .Err(e) => fail e
         }
-    }
+    }?
 }
 
 priv fn lua_plugin_record(record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>) -> LuaPluginRecord {
-    std.sync.Shared.with_mutex<LuaPluginRecord, LuaPluginRecord>(record) { mut rec => rec.clone() }
+    with_agent_lock<LuaPluginRecord, LuaPluginRecord>(record) { mut rec => rec.clone() }
 }
 
 /// Counts how a hook call went, unless the breaker is open.
 priv fn record_hook_call(record: std.sync.Shared<std.sync.Mutex<LuaPluginRecord>>, ran: Result<Option<str>, CommandError>) {
-    std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec =>
+    with_agent_lock<LuaPluginRecord, ()>(record) { mut rec =>
         if !rec.breaker_open {
             match ran {
                 .Ok(_) => { rec.consecutive_failures = 0u64 }
@@ -1048,7 +1048,7 @@ priv fn refresh_lua_plugin(
             }
             .Err(why) => {
                 let first = st.last_good_chunk is .None
-                std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec =>
+                with_agent_lock<LuaPluginRecord, ()>(record) { mut rec =>
                     rec.loaded = false
                     if !first {
                         rec.last_error = why.clone()
@@ -1061,7 +1061,7 @@ priv fn refresh_lua_plugin(
             }
         }
     }
-    std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec => rec = LuaPluginRecord { loaded: true } }
+    with_agent_lock<LuaPluginRecord, ()>(record) { mut rec => rec = LuaPluginRecord { loaded: true } }
 }
 
 /// Calls the first function of `names` that the last good version defines.
@@ -1299,9 +1299,9 @@ priv fn LuaPluginPool.call_endpoint(
     let LuaPluginParts { state, record } = pool.open_slot(plugin)
     defer std.sync.Shared.release_mutex<LuaPluginState>(move state)
     defer std.sync.Shared.release_mutex<LuaPluginRecord>(move record)
-    std.sync.Shared.with_mutex<LuaPluginState, std.json.Value>(state) { mut st =>
+    with_agent_lock<LuaPluginState, std.json.Value>(state) { mut st =>
         run_endpoint(mut st, plugin, name, args, caps, vault_env, timeout_ms, record)?
-    }
+    }?
 }
 
 /// [[LuaPluginPool.call_endpoint]] once no other call of the plugin runs, so that waiting does not count as its time.
@@ -1341,7 +1341,7 @@ priv fn run_endpoint(
             answer = .Failed(message)
         }
     }
-    std.sync.Shared.with_mutex<LuaPluginRecord, ()>(record) { mut rec =>
+    with_agent_lock<LuaPluginRecord, ()>(record) { mut rec =>
         match answer {
             .Said { .. } => { rec.rpc_failures = 0u64 }
             .Missing => {}

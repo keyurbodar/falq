@@ -41,9 +41,9 @@ pub struct TurnQueue {
 
 pub fn TurnQueue.new() -> TurnQueue {
     TurnQueue {
-        turns: Map.new(),
-        op_index: Map.new(),
-        active_by_thread: Map.new(),
+        turns: std.Map.with_capacity(0u64),
+        op_index: std.Map.with_capacity(0u64),
+        active_by_thread: std.Map.with_capacity(0u64),
     }
 }
 

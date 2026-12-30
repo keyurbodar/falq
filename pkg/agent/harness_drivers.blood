@@ -221,7 +221,7 @@ priv struct ClaudeRunState {
     /// The CLI has reported the turn's result, after which it prints nothing of use.
     pub is_final: bool = false
     /// The names of the tool calls that have started and not finished, by id.
-    pub running: Map<str, str> = Map.new()
+    pub running: Map<str, str> = std.Map.with_capacity(0u64)
     /// The last [[CLAUDE_STDERR_TAIL_BYTES]] of its stderr.
     pub stderr_tail: std.bytes.Bytes = std.bytes.Bytes.new()
 }

@@ -109,7 +109,7 @@ pub struct ExtensionManifestV2 {
     pub r#requires: Vec<str> = []
     pub provides: Vec<str> = []
     pub disable_tools: Vec<str> = []
-    pub overrides_tool: Map<str, str> = Map.new()
+    pub overrides_tool: Map<str, str> = std.Map.with_capacity(0u64)
     pub members: Vec<str> = []
     pub skills_dir: str = ""
     pub mcp_config: str = ""

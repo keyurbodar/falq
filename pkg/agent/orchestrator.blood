@@ -132,7 +132,7 @@ pub fn SubagentHubState.running_children_of(st: SubagentHubState, parent_thread_
 /// The running tasks at any depth below `parent_thread_id`, those nearest to it first. A task that ended may have left
 /// running ones behind, so the search goes through ended tasks too. A task's id is the id of its thread.
 pub fn SubagentHubState.running_subtree_of(st: SubagentHubState, parent_thread_id: str) -> Vec<str> {
-    let children: Map<str, Vec<str>> = Map.new()
+    let children: Map<str, Vec<str>> = std.Map.with_capacity(0u64)
     for r in st.tasks.values_view() {
         let siblings = children.remove(r.parent_thread_id) ?? []
         siblings.push(r.task_id.clone())

@@ -180,7 +180,7 @@ pub layer ToolMedia.Scoped(store: std.sync.Shared<std.sync.Mutex<Map<str, Vec<At
         if !att.is_tool_image() {
             return
         }
-        std.sync.Shared.with_mutex<Map<str, Vec<Attachment>>, ()>(store) { mut m =>
+        with_agent_lock<Map<str, Vec<Attachment>>, ()>(store) { mut m =>
             let held = m.remove(call_id) ?? []
             held.push(att.clone())
             m.insert(call_id.clone(), held)
@@ -188,7 +188,7 @@ pub layer ToolMedia.Scoped(store: std.sync.Shared<std.sync.Mutex<Map<str, Vec<At
     }
 
     fn take(call_id: str) -> Vec<Attachment> {
-        let held = std.sync.Shared.with_mutex<Map<str, Vec<Attachment>>, Vec<Attachment>>(store) { mut m => m.remove(call_id) ?? [] }
+        let held = with_agent_lock<Map<str, Vec<Attachment>>, Vec<Attachment>>(store) { mut m => m.remove(call_id) ?? [] }
         verified_tool_images(move held)
     }
 }

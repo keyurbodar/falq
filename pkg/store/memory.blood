@@ -140,7 +140,7 @@ pub fn render_recalled_memory_prompt(hits: [HybridHit], max_chars: u64 = 2400u64
 /// Pure and lock-free: callers gather both lists first, release their locks, then fuse.
 pub fn fuse_rrf_hits(lex_rows: [ArchivalMemoryRow], vec_hits: [ScoredVector], limit: u64) -> Vec<HybridHit> {
     let lim = if limit == 0u64 { 10u64 } else { limit }
-    let merged: Map<str, HybridHit> = Map.new()
+    let merged: Map<str, HybridHit> = std.Map.with_capacity(0u64)
     for i in 0u64..lex_rows.len() {
         let r = lex_rows[i].clone()
         let add = 1.0 / (60.0 + (i + 1u64).to_f64())
@@ -424,7 +424,7 @@ priv fn db_search_archival_lexical(query: str, limit: i64) -> Vec<ArchivalMemory
 /// `bsqlite` FTS5 has no `OR`, so each term is its own `MATCH` and the rowids are tallied here.
 priv fn db_fts_candidates(terms: [str], lim: u64) -> Vec<ArchivalMemoryRow> needs { FalqDb, std.sys.Fs } fails { sql.Error } {
     let keep = std.num.max(lim.saturating_mul(3u64), 32u64)
-    let tally: Map<i64, f64> = Map.new()
+    let tally: Map<i64, f64> = std.Map.with_capacity(0u64)
     for t in terms {
         let .Some(phrase) = fts_phrase(t) else { continue }
         let params: Vec<sql.Val> = [sql_text(phrase), .Int(FTS_TERM_ROWS)]
@@ -499,7 +499,7 @@ pub fn Store.search_archival_hybrid(
     }
     sort_ranked(mut order)
     let ranked: Vec<ScoredVector> = Vec.with_capacity(sem.len())
-    let embeddings: Map<str, Vec<f32>> = Map.new()
+    let embeddings: Map<str, Vec<f32>> = std.Map.with_capacity(0u64)
     for o in order {
         ranked.push(sem[o.idx].clone())
         embeddings.insert(sem[o.idx].record.id.clone(), sem[o.idx].record.vector.clone())

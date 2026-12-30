@@ -189,36 +189,36 @@ pub fn ProcessRegistry.register(r: ProcessRegistry, pid: u32, turn_id: str, labe
         scope_unit: scope_unit.clone(),
         cgroup_path: cgroup_path.clone(),
     }
-    std.sync.Shared.with_mutex<ProcessRegistryState, ()>(r.state) { mut s => s.register(entry) }
+    with_agent_lock<ProcessRegistryState, ()>(r.state) { mut s => s.register(entry) }
 }
 
 /// See [[ProcessRegistryState.unregister]].
 pub fn ProcessRegistry.unregister(r: ProcessRegistry, pid: u32) -> bool {
-    std.sync.Shared.with_mutex<ProcessRegistryState, bool>(r.state) { mut s => s.unregister(pid) }
+    with_agent_lock<ProcessRegistryState, bool>(r.state) { mut s => s.unregister(pid) }
 }
 
 pub fn ProcessRegistry.active_count(r: ProcessRegistry) -> u64 {
-    std.sync.Shared.with_mutex<ProcessRegistryState, u64>(r.state) { mut s => s.active_count() }
+    with_agent_lock<ProcessRegistryState, u64>(r.state) { mut s => s.active_count() }
 }
 
 pub fn ProcessRegistry.active_for_turn(r: ProcessRegistry, turn_id: str) -> Vec<TrackedProcess> {
-    std.sync.Shared.with_mutex<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.active_for_turn(turn_id) }
+    with_agent_lock<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.active_for_turn(turn_id) }
 }
 
 pub fn ProcessRegistry.list_all(r: ProcessRegistry) -> Vec<TrackedProcess> {
-    std.sync.Shared.with_mutex<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.list_all() }
+    with_agent_lock<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.list_all() }
 }
 
 /// Stops tracking the processes of `turn_id` and terminates them: `SIGTERM`, then `SIGKILL` to those still
 /// present `grace_ms` later. A `grace_ms` of 0 sends `SIGTERM` only. Returns how many were signaled.
 pub fn ProcessRegistry.kill_turn(r: ProcessRegistry, turn_id: str, grace_ms: u64 = PROCESS_KILL_GRACE_MS) -> u64 needs { ProcessSignaler, std.sys.Clock } {
-    let taken = std.sync.Shared.with_mutex<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.take_turn(turn_id) }
+    let taken = with_agent_lock<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.take_turn(turn_id) }
     terminate_processes(taken, grace_ms)
 }
 
 /// [[ProcessRegistry.kill_turn]] for every turn at once, sharing one grace period.
 pub fn ProcessRegistry.kill_all(r: ProcessRegistry, grace_ms: u64 = PROCESS_KILL_GRACE_MS) -> u64 needs { ProcessSignaler, std.sys.Clock } {
-    let taken = std.sync.Shared.with_mutex<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.take_all() }
+    let taken = with_agent_lock<ProcessRegistryState, Vec<TrackedProcess>>(r.state) { mut s => s.take_all() }
     terminate_processes(taken, grace_ms)
 }
 

@@ -1048,7 +1048,7 @@ pub fn control_terminal(
     id: str,
     ctl: TermControl,
 ) -> Result<(), str> needs { pty.PtySys, std.os.Libc, NodeTunnel } {
-    let route = std.sync.Shared.with_mutex<TerminalHubState, TermRoute>(terms, { mut st => st.control(id, ctl) })
+    let route = with_agent_lock<TerminalHubState, TermRoute>(terms, { mut st => st.control(id, ctl) })
     match route {
         .Applied => .Ok(())
         .Refused { reason } => .Err(reason)
@@ -1069,7 +1069,7 @@ pub fn close_terminal(
     terms: std.sync.Shared<std.sync.Mutex<TerminalHubState>>,
     id: str,
 ) -> bool needs { pty.PtySys, std.os.Libc, NodeTunnel } {
-    let taken = std.sync.Shared.with_mutex<TerminalHubState, Option<TermEntry>>(terms, { mut st => st.take(id) })
+    let taken = with_agent_lock<TerminalHubState, Option<TermEntry>>(terms, { mut st => st.take(id) })
     let .Some(entry) = move taken else { return false }
     let route = entry.close_route()
     hang_up_entries([move entry])
@@ -1081,5 +1081,5 @@ pub fn close_terminal(
 
 /// [[TerminalHubState.close_each]] without holding the hub's lock while the shells exit.
 pub fn close_all_terminals(terms: std.sync.Shared<std.sync.Mutex<TerminalHubState>>) needs { pty.PtySys, std.os.Libc } {
-    hang_up_entries(std.sync.Shared.with_mutex<TerminalHubState, Vec<TermEntry>>(terms, { mut st => st.take_all() }))
+    hang_up_entries(with_agent_lock<TerminalHubState, Vec<TermEntry>>(terms, { mut st => st.take_all() }))
 }

@@ -256,7 +256,7 @@ pub fn set_provider_session(raw_json: str, harness_id: str, session_id: str) -> 
     let map: Map<str, str> = try {
         std.json.decode<Map<str, str>>(raw_json)?
     } catch {
-        std.json.Bad { .. } => Map.new()
+        std.json.Bad { .. } => std.Map.with_capacity(0u64)
     }
     if session_id.is_empty() {
         let _ = map.remove(harness_id)

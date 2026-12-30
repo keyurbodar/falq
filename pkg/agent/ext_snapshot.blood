@@ -121,7 +121,7 @@ pub fn ExtSnapshotStore.new() -> ExtSnapshotStore {
     let initial = CompiledExtSnapshot {
         epoch: 0u64,
         active_theme: "",
-        entries: Map.new(),
+        entries: std.Map.with_capacity(0u64),
     }
     ExtSnapshotStore {
         epoch: std.sync.Shared.new_atomic<u64>(0u64),
@@ -145,7 +145,7 @@ pub fn ExtSnapshotStore.share(st: ExtSnapshotStore) -> ExtSnapshotStore {
 
 /// Returns the latest compiled snapshot without bumping the epoch.
 pub fn ExtSnapshotStore.snapshot(st: ExtSnapshotStore) -> CompiledExtSnapshot {
-    std.sync.Shared.with_mutex<CompiledExtSnapshot, CompiledExtSnapshot>(st.snapshot, { mut snap =>
+    with_agent_lock<CompiledExtSnapshot, CompiledExtSnapshot>(st.snapshot, { mut snap =>
         snap.clone()
     })
 }
@@ -162,12 +162,12 @@ pub fn ExtSnapshotStore.publish(
     manifests: [ExtensionManifestV2],
     enabled_ids: [str],
 ) -> u64 {
-    let entries: Map<str, CompiledExtEntry> = Map.new()
+    let entries: Map<str, CompiledExtEntry> = std.Map.with_capacity(0u64)
     for m in manifests {
         let entry = compile_ext_entry(m, enabled_ids)
         entries.insert(entry.id.clone(), entry)
     }
-    let next_epoch = std.sync.Shared.with_mutex<CompiledExtSnapshot, u64>(st.snapshot, { mut snap =>
+    let next_epoch = with_agent_lock<CompiledExtSnapshot, u64>(st.snapshot, { mut snap =>
         let bumped = snap.epoch + 1u64
         snap = CompiledExtSnapshot {
             epoch: bumped,
@@ -185,7 +185,7 @@ pub fn ExtSnapshotStore.refresh_if_stale(st: ExtSnapshotStore, local_epoch: u64)
     if st.current_epoch() == local_epoch {
         return .None
     }
-    let latest = std.sync.Shared.with_mutex<CompiledExtSnapshot, CompiledExtSnapshot>(st.snapshot, { mut snap =>
+    let latest = with_agent_lock<CompiledExtSnapshot, CompiledExtSnapshot>(st.snapshot, { mut snap =>
         snap.clone()
     })
     .Some(latest)

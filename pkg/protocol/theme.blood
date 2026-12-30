@@ -6,12 +6,12 @@ pub struct ThemeSpec {
     pub id: str
     pub name: str
     pub appearance: str = "both"
-    pub light: Map<str, str> = Map.new()
-    pub dark: Map<str, str> = Map.new()
+    pub light: Map<str, str> = std.Map.with_capacity(0u64)
+    pub dark: Map<str, str> = std.Map.with_capacity(0u64)
 }
 
 priv fn extract_string_map(v: std.json.Value) -> Map<str, str> {
-    let out: Map<str, str> = Map.new()
+    let out: Map<str, str> = std.Map.with_capacity(0u64)
     if v is .Object { keys, values } {
         for i in 0u64..keys.len() {
             if values[i].as_str() is .Some(s) {
@@ -40,12 +40,12 @@ pub fn parse_theme_spec(id: str, raw_json: str) -> Option<ThemeSpec> {
     let light: Map<str, str> = if parsed.get_view("light") is .Some(l) {
         extract_string_map(l)
     } else {
-        Map.new()
+        std.Map.with_capacity(0u64)
     }
     let dark: Map<str, str> = if parsed.get_view("dark") is .Some(d) {
         extract_string_map(d)
     } else {
-        Map.new()
+        std.Map.with_capacity(0u64)
     }
     if light.is_empty() && dark.is_empty() {
         if parsed.get_view("tokens") is .Some(tok) {

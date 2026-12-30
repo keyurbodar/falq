@@ -412,7 +412,7 @@ pub fn promote_side_chat_to_thread(
     } else {
         parent.cwd.clone()
     }
-    let res = store.run_store< Result<Option<(str, u64)>, sql.Error>>(fx.db) { mut s =>
+    let res = store.run_store< Result<Option<(str, str, u64)>, sql.Error>>(fx.db) { mut s =>
         try {
             let topics = s.list_btw_topics(id)?
             let matched: Option<store.BtwTopicRow> = .None
@@ -423,6 +423,29 @@ pub fn promote_side_chat_to_thread(
                 }
             }
             let .Some(topic) = matched else {
+                // T3 Code alignment: also promote forked `is_side_chat` child threads in place.
+                if s.get_thread_lineage(side_id)? is .Some(lin)
+                    && lin.is_side_chat
+                    && (lin.parent_thread_id == id || lin.root_thread_id == id || side_id == id)
+                {
+                    if s.get_thread(side_id)? is .Some(side_thr) {
+                        let next_lin = lin.clone()
+                        next_lin.is_side_chat = false
+                        s.set_thread_lineage(next_lin)?
+                        let next_thr = side_thr.clone()
+                        if body.title is .Some(t) && !t.trim().is_empty() {
+                            next_thr.title = t.trim().clone()
+                        }
+                        if body.cwd is .Some(raw) && !raw.trim().is_empty() {
+                            next_thr.cwd = expand_home_path(raw, fx.home_dir)
+                        }
+                        next_thr.updated_at = now_ms
+                        s.upsert_thread(next_thr.clone())?
+                        let evs = s.list_events(side_id, 500i64)?
+                        publish_whole_thread(fx.hub, mut s, next_thr.clone())
+                        return .Ok(.Some((next_thr.id.clone(), next_thr.title.clone(), evs.len())))
+                    }
+                }
                 return .Ok(.None)
             }
             let turns = s.list_btw_turns(side_id)?
@@ -475,15 +498,15 @@ pub fn promote_side_chat_to_thread(
                 }
             }
             publish_whole_thread(fx.hub, mut s, row)
-            .Ok(.Some((requested_title, msg_count)))
+            .Ok(.Some((new_thread_id.clone(), requested_title, msg_count)))
         } catch {
             e => .Err(e)
         }
     }
     match res {
-        .Ok(.Some((title, count))) => SideChatPromoteReply {
+        .Ok(.Some((promoted_id, title, count))) => SideChatPromoteReply {
             ok: true,
-            thread_id: new_thread_id,
+            thread_id: promoted_id,
             title: title,
             message_count: count,
         }

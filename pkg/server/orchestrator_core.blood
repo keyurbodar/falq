@@ -1776,7 +1776,7 @@ priv fn run_read_thread(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgsCu
         try {
             let side_params: Vec<sql.Val> = [.Text(id.clone())]
             let side_rows = store.db_query(
-                "SELECT t.id, t.title, t.updated_at FROM threads t INNER JOIN thread_lineage l ON l.thread_id = t.id WHERE l.parent_thread_id = ? AND l.relationship IN ('side_chat', 'sidechat', 'btw') ORDER BY t.updated_at DESC LIMIT 20",
+                "SELECT id, title, updated_at FROM threads WHERE parent_thread_id = ? AND (is_side_chat = 1 OR relationship IN ('side_chat', 'sidechat', 'btw')) ORDER BY updated_at DESC LIMIT 20",
                 side_params.view_of(),
             )?
             let side_chats: Vec<SideChatSummary> = []

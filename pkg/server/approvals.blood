@@ -4,13 +4,17 @@ namespace server
 /// The answers on their way to the turns that wait for them, and what people allowed for as long as the server runs.
 pub struct ApprovalBook {
     /// By [[card_key]].
-    priv decisions: Map<str, agent.ApprovalDecision>
+    priv decisions: std.SecureMap<str, agent.ApprovalDecision>
     /// Tools allowed on a thread, as [[grant_key]]s.
     priv session: Set<str>
 }
 
 pub fn ApprovalBook.new() -> ApprovalBook {
-    ApprovalBook { decisions: Map.with_capacity(0u64), session: Set.new() }
+    let key = std.crypto.SipKey.from_bytes([
+        0x46u8, 0x61u8, 0x6cu8, 0x71u8, 0x41u8, 0x70u8, 0x70u8, 0x72u8,
+        0x42u8, 0x6fu8, 0x6fu8, 0x6bu8, 0x32u8, 0x30u8, 0x32u8, 0x36u8,
+    ])
+    ApprovalBook { decisions: std.SecureMap.with_key<str, agent.ApprovalDecision>(key), session: Set.new() }
 }
 
 /// Thread ids are free text, so their length keeps two pairs from meaning the same.
@@ -54,8 +58,8 @@ priv fn is_remembered_approval(book_ref: std.sync.Shared<std.sync.Mutex<Approval
 /// Takes the answer to an approval, which counts once.
 priv fn take_decision(book_ref: std.sync.Shared<std.sync.Mutex<ApprovalBook>>, key: str) -> Option<agent.ApprovalDecision> {
     lock_state<ApprovalBook, Option<agent.ApprovalDecision>>(book_ref) { mut book =>
-        let found: Option<agent.ApprovalDecision> = book.decisions.get_cloned(key)
-        if found is .Some(_) { let _ = book.decisions.remove(key) }
+        let found: Option<agent.ApprovalDecision> = book.decisions.get_cloned(key.clone())
+        if found is .Some(_) { let _ = book.decisions.remove(key.clone()) }
         found
     }
 }

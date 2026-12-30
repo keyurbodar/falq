@@ -232,17 +232,19 @@ priv fn native_launch(t: ExternalTurn, h: store.HarnessConfig, driver: NativeDri
             args.append_cloned(h.args)
             env.push("OPENCODE_SERVER_PASSWORD=${password}")
             if t.orchestrator is .Some(access) {
-                let w = std.json.Writer.new()
-                w.object() { mut root =>
-                    root.field_object("mcp") { mut servers =>
-                        servers.field_object(ORCHESTRATOR_MCP_NAME) { mut server =>
-                            server.field_str("type", "remote")
-                            server.field_str("url", access.url)
-                            server.field_object("headers") { mut hs => hs.field_str("Authorization", "Bearer ${access.token}") }
-                        }
-                    }
-                }
-                env.push("OPENCODE_CONFIG_CONTENT=${w.finish()}")
+                let server = zlp_json_obj(
+                    ["type", "url", "headers"],
+                    [
+                        .Str { value: "remote" },
+                        .Str { value: access.url.clone() },
+                        zlp_json_obj(["Authorization"], [.Str { value: "Bearer ${access.token}" }]),
+                    ],
+                )
+                let root = zlp_json_obj(
+                    ["mcp"],
+                    [zlp_json_obj([ORCHESTRATOR_MCP_NAME], [server])],
+                )
+                env.push("OPENCODE_CONFIG_CONTENT=${std.json.encode(root)}")
             }
             NativeLaunch { args: args, env: env }
         }
@@ -930,19 +932,20 @@ priv fn NativeSession.open_opencode(mut s: NativeSession) needs { std.sys.Clock,
 priv fn NativeSession.answer_opencode_question(s: NativeSession, question_id: str, payload_json: str) needs { http.Client, agent.TurnControl } fails { agent.LlmError } {
     let answers = ask_native_questions(payload_json, "opencode-${question_id}")
     let verb = if answers is .Some(_) { "reply" } else { "reject" }
-    let w = std.json.Writer.new()
-    w.object() { mut root =>
-        if answers is .Some(all) {
-            root.field_array("answers") { mut list =>
-                for (_, answer) in all { list.value<Vec<str>>([answer.clone()]) }
-            }
+    let body = if answers is .Some(all) {
+        let items: Vec<std.json.Value> = []
+        for (_, answer) in all {
+            items.push(zlp_json_list([.Str { value: answer.clone() }]))
         }
+        std.json.encode(zlp_json_obj(["answers"], [zlp_json_list(items.view_of())]))
+    } else {
+        "{}"
     }
     let basic = std.enc.base64_str(std.bytes.of_str("opencode:${s.endpoint.password}").view_of(), .Standard)
     let req = http.ClientRequest.post(agent.opencode_url(s.endpoint, ["question", question_id.clone(), verb])).with_header("authorization", "Basic ${basic}") catch {
         err => fail native_failure("the password of the opencode server is no header: ${std.text.show(err)}")
     }
-    let resp = http.Client.execute(req.with_json_body(w.finish())) catch { err => fail native_failure("transport failure: ${err.describe()}") }
+    let resp = http.Client.execute(req.with_json_body(body)) catch { err => fail native_failure("transport failure: ${err.describe()}") }
     if !resp.is_ok() { fail native_failure("opencode did not take the answer to its question") }
 }
 

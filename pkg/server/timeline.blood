@@ -405,17 +405,13 @@ priv struct ApprovalPayload {
 
 /// Builds the JSON payload for an approval card and `confirm_requested` metadata.
 priv fn approval_payload_json(p: ApprovalPayload) -> str {
-    let w = std.json.Writer.new()
-    w.object { w =>
-        w.field_str("call_id", p.call_id)
-        w.field_str("tool", p.tool)
-        w.field_str("args_json", p.args_json)
-        w.field_str("args", p.args_json)
-        if !p.request_kind.is_empty() {
-            w.field_str("request_kind", p.request_kind)
-        }
+    let keys: Vec<str> = ["call_id", "tool", "args_json", "args"]
+    let values: Vec<std.json.Value> = [.Str(p.call_id.clone()), .Str(p.tool.clone()), .Str(p.args_json.clone()), .Str(p.args_json.clone())]
+    if !p.request_kind.is_empty() {
+        keys.push("request_kind")
+        values.push(.Str(p.request_kind.clone()))
     }
-    w.finish()
+    std.json.encode(zlp_json_obj(keys.view_of(), values.view_of()))
 }
 
 /// Keeps an answered card in the timeline, so that it is still there after a reload. The content stays empty: a client that
@@ -425,33 +421,41 @@ priv fn record_answered_card(fx: FalqRuntime, card: PendingCard, outcome: CardOu
     let clean_answer = redact(fx, outcome.answer)
     let wire = std.json.decode<ApprovalCardWire>(clean_payload) ?? ApprovalCardWire {}
     let parsed = (try std.json.Value.parse(clean_payload)).ok()
-    let w = std.json.Writer.new()
-    w.object { w =>
-        w.field_str("decision", outcome.decision)
-        w.field_str("answer", clean_answer)
-        w.field_str("payload_json", clean_payload)
-        if parsed is .Some(obj) && obj.is_object() {
-            if card.kind == "approval" {
-                w.field_str("call_id", card.call_id)
-                w.field_str("tool", json_str(obj, "tool"))
-                let args_val = json_str(obj, "args")
-                let args_str = if args_val.is_empty() { json_str(obj, "args_json") } else { args_val }
-                w.field_str("args", args_str)
-                let rk = json_str(obj, "request_kind")
-                if !rk.is_empty() { w.field_str("request_kind", rk) }
-            } else if card.kind == "secret" {
-                w.field_str("key", json_str(obj, "key"))
-                w.field_str("prompt", json_str(obj, "prompt"))
-                w.field_str("url", json_str(obj, "url"))
-                w.field_str("placeholder", json_str(obj, "placeholder"))
-                w.field_str("delivery", json_str(obj, "delivery"))
-                if obj.get_view("fields") is .Some(fv) {
-                    w.key("fields")
-                    w.value<std.json.Value>(fv)
-                }
+    let keys: Vec<str> = ["decision", "answer", "payload_json"]
+    let values: Vec<std.json.Value> = [.Str(outcome.decision.clone()), .Str(clean_answer), .Str(clean_payload.clone())]
+    if parsed is .Some(obj) && obj.is_object() {
+        if card.kind == "approval" {
+            let args_val = json_str(obj, "args")
+            let args_str = if args_val.is_empty() { json_str(obj, "args_json") } else { args_val }
+            keys.push("call_id")
+            values.push(.Str(card.call_id.clone()))
+            keys.push("tool")
+            values.push(.Str(json_str(obj, "tool")))
+            keys.push("args")
+            values.push(.Str(args_str))
+            let rk = json_str(obj, "request_kind")
+            if !rk.is_empty() {
+                keys.push("request_kind")
+                values.push(.Str(rk))
+            }
+        } else if card.kind == "secret" {
+            keys.push("key")
+            values.push(.Str(json_str(obj, "key")))
+            keys.push("prompt")
+            values.push(.Str(json_str(obj, "prompt")))
+            keys.push("url")
+            values.push(.Str(json_str(obj, "url")))
+            keys.push("placeholder")
+            values.push(.Str(json_str(obj, "placeholder")))
+            keys.push("delivery")
+            values.push(.Str(json_str(obj, "delivery")))
+            if obj.get_view("fields") is .Some(fv) {
+                keys.push("fields")
+                values.push(fv.to_owned())
             }
         }
     }
+    let meta_json = std.json.encode(zlp_json_obj(keys.view_of(), values.view_of()))
     append_items(fx.db, fx.telemetry.logs, [store.TurnItemRow {
         // The same call can be asked about again, and the time tells the cards apart.
         id: "${card.turn_id}:card:${card.call_id}:${card.created_at}",
@@ -460,7 +464,7 @@ priv fn record_answered_card(fx: FalqRuntime, card: PendingCard, outcome: CardOu
         kind: card.kind.clone(),
         call_id: card.call_id.clone(),
         name: wire.tool.clone(),
-        meta_json: w.finish(),
+        meta_json: meta_json,
         created_at: wall_ms(),
     }])
 }

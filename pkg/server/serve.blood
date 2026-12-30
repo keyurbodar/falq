@@ -1186,40 +1186,73 @@ priv fn usage_summary(used: agent.TokenUsage) -> store.UsageSummary {
     }
 }
 
-/// Prints one line of `--stream-json`: an object of this `type` with the fields that `fill` adds.
-priv fn print_ask_event(kind: str, fill: (mut std.json.Writer) -> ()) needs { std.sys.Stdio } {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("type", kind)
-    fill(mut w)
-    w.end_object()
-    let _ = cli_print("${w.finish()}\n")
+@derive(std.Json)
+priv struct AskEventStepEnd {
+    @std.Json(rename: "type")
+    kind: str = "step_end"
+    step: u64
+    tool_calls: u64
+    usage: store.UsageSummary
+    cumulative: store.UsageSummary
+}
+
+@derive(std.Json)
+priv struct AskEventToolStart {
+    @std.Json(rename: "type")
+    kind: str = "tool_start"
+    call_id: str
+    name: str
+}
+
+@derive(std.Json)
+priv struct AskEventToolEnd {
+    @std.Json(rename: "type")
+    kind: str = "tool_end"
+    call_id: str
+    name: str
+    blocked: bool
+}
+
+@derive(std.Json)
+priv struct AskEventTurnStart {
+    @std.Json(rename: "type")
+    kind: str = "turn_start"
+    thread_id: str
+    model: str
+    harness: str
+}
+
+@derive(std.Json)
+priv struct AskEventTurnEnd {
+    @std.Json(rename: "type")
+    kind: str = "turn_end"
+    ok: bool
+    thread_id: str
+    turn_id: str
+    phase: str
+    harness: str
+    model: str
+    text: str
+    error: str
+    usage: store.UsageSummary
 }
 
 /// Prints the end of a model step, and keeps the turn's totals up to it.
 priv fn print_ask_step(mut done: AskProgress, step: u64, tool_calls: u64, usage: agent.TokenUsage, cumulative: agent.TokenUsage) needs { std.sys.Stdio } {
     done.steps = step
     done.used = cumulative
-    print_ask_event("step_end") { mut w =>
-        w.field_u64("step", step)
-        w.field_u64("tool_calls", tool_calls)
-        w.field("usage", usage_summary(usage))
-        w.field("cumulative", usage_summary(cumulative))
-    }
+    let _ = cli_print("${std.json.encode(AskEventStepEnd { step: step, tool_calls: tool_calls, usage: usage_summary(usage), cumulative: usage_summary(cumulative) })}\n")
 }
 
 /// Prints what the event `f` of the turn's thread says about its tools and steps.
 priv fn print_ask_progress(f: agent.LiveFrame, mut done: AskProgress) needs { std.sys.Stdio } {
     let ev = std.json.decode<AskProgressWire>(f.data) ?? return
     match f.event {
-        "tool_started" => print_ask_event("tool_start") { mut w =>
-            w.field_str("call_id", ev.call_id)
-            w.field_str("name", ev.name)
+        "tool_started" => {
+            let _ = cli_print("${std.json.encode(AskEventToolStart { call_id: ev.call_id, name: ev.name })}\n")
         }
-        "tool_finished" => print_ask_event("tool_end") { mut w =>
-            w.field_str("call_id", ev.call_id)
-            w.field_str("name", ev.name)
-            w.field_bool("blocked", ev.blocked)
+        "tool_finished" => {
+            let _ = cli_print("${std.json.encode(AskEventToolEnd { call_id: ev.call_id, name: ev.name, blocked: ev.blocked })}\n")
         }
         "step_finished" => print_ask_step(mut done, ev.step, ev.tool_calls, ev.usage, ev.cumulative)
         // The last step calls no tools, and has no event but the turn's own.
@@ -1257,11 +1290,7 @@ priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { store.FalqDb,
     }
     let harness = if sent.harness.is_empty() { row.harness.clone() } else { sent.harness.clone() }
     if a.stream_json {
-        print_ask_event("turn_start") { mut w =>
-            w.field_str("thread_id", ASK_THREAD)
-            w.field_str("model", a.model)
-            w.field_str("harness", harness)
-        }
+        let _ = cli_print("${std.json.encode(AskEventTurnStart { thread_id: ASK_THREAD, model: a.model.clone(), harness: harness.clone() })}\n")
     }
     let done = AskProgress {}
     let end = if sent.ok { follow_ask(fx, a, sent.turn_id, mut done) } else { ThreadReply { turn_id: sent.turn_id, phase: "failed", error: sent.error } }
@@ -1270,17 +1299,7 @@ priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { store.FalqDb,
     if a.stream_json {
         // A failed turn leaves its usage out of the database.
         let usage = if end.phase == "failed" && used.input_tokens < done.used.input_tokens { usage_summary(done.used) } else { used }
-        print_ask_event("turn_end") { mut w =>
-            w.field_bool("ok", ok)
-            w.field_str("thread_id", ASK_THREAD)
-            w.field_str("turn_id", end.turn_id)
-            w.field_str("phase", end.phase)
-            w.field_str("harness", harness)
-            w.field_str("model", a.model)
-            w.field_str("text", end.text)
-            w.field_str("error", end.error)
-            w.field("usage", usage)
-        }
+        let _ = cli_print("${std.json.encode(AskEventTurnEnd { ok: ok, thread_id: ASK_THREAD, turn_id: end.turn_id.clone(), phase: end.phase.clone(), harness: harness.clone(), model: a.model.clone(), text: end.text.clone(), error: end.error.clone(), usage: usage })}\n")
         return ok
     }
     let shown = if a.as_json {

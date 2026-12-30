@@ -10,25 +10,76 @@ namespace server
 
 // ---- Disjoint Wave 2A Route IDs (10010u32..10034u32) ----
 
-priv const ROUTE_WAVE2_THREAD_FEEDBACK_ANSWER: u32 = 10010u32
-priv const ROUTE_WAVE2_THREAD_HANDOFF_ADOPT: u32 = 10011u32
-priv const ROUTE_WAVE2_THREAD_MCP_APP_CONTEXT: u32 = 10012u32
-priv const ROUTE_WAVE2_THREAD_ISSUES_LINK: u32 = 10013u32
-priv const ROUTE_WAVE2_THREAD_ISSUES_UNLINK: u32 = 10014u32
-priv const ROUTE_WAVE2_THREAD_TOOL_OVERRIDES: u32 = 10015u32
-priv const ROUTE_WAVE2_THREAD_AUTO_SETTLE: u32 = 10016u32
-priv const ROUTE_WAVE2_THREAD_SESSION_DETACH: u32 = 10017u32
-priv const ROUTE_WAVE2_MCP_DISCOVERED: u32 = 10018u32
-priv const ROUTE_WAVE2_MCP_ICONS: u32 = 10019u32
-priv const ROUTE_WAVE2_WEBHOOK_DELIVERIES: u32 = 10020u32
-priv const ROUTE_WAVE2_WEBHOOK_DELIVERY_GET: u32 = 10021u32
-priv const ROUTE_WAVE2_WEBHOOK_ROTATE_TOKEN: u32 = 10022u32
-priv const ROUTE_WAVE2_WORKTREES_LAYOUT_APPROVE: u32 = 10023u32
-priv const ROUTE_WAVE2_HARNESSES_UPSERT: u32 = 10024u32
-priv const ROUTE_WAVE2_HARNESSES_DELETE: u32 = 10025u32
-priv const ROUTE_WAVE2_MCP_SERVER_PATCH: u32 = 10026u32
-priv const ROUTE_WAVE2_MCP_SERVER_DELETE: u32 = 10027u32
-priv const ROUTE_WAVE2_MCP_SERVER_RESTART: u32 = 10028u32
+priv enum ThreadExtRoute {
+    ThreadFeedbackAnswer,
+    ThreadHandoffAdopt,
+    ThreadMcpAppContext,
+    ThreadIssuesLink,
+    ThreadIssuesUnlink,
+    ThreadToolOverrides,
+    ThreadAutoSettle,
+    ThreadSessionDetach,
+    McpDiscovered,
+    McpIcons,
+    WebhookDeliveries,
+    WebhookDeliveryGet,
+    WebhookRotateToken,
+    WorktreesLayoutApprove,
+    HarnessesUpsert,
+    HarnessesDelete,
+    McpServerPatch,
+    McpServerDelete,
+    McpServerRestart,
+}
+
+pub fn ThreadExtRoute.id(r: ThreadExtRoute) -> u32 {
+    match r {
+        .ThreadFeedbackAnswer => 10010u32
+        .ThreadHandoffAdopt => 10011u32
+        .ThreadMcpAppContext => 10012u32
+        .ThreadIssuesLink => 10013u32
+        .ThreadIssuesUnlink => 10014u32
+        .ThreadToolOverrides => 10015u32
+        .ThreadAutoSettle => 10016u32
+        .ThreadSessionDetach => 10017u32
+        .McpDiscovered => 10018u32
+        .McpIcons => 10019u32
+        .WebhookDeliveries => 10020u32
+        .WebhookDeliveryGet => 10021u32
+        .WebhookRotateToken => 10022u32
+        .WorktreesLayoutApprove => 10023u32
+        .HarnessesUpsert => 10024u32
+        .HarnessesDelete => 10025u32
+        .McpServerPatch => 10026u32
+        .McpServerDelete => 10027u32
+        .McpServerRestart => 10028u32
+    }
+}
+
+pub fn ThreadExtRoute.from_id(id: u32) -> Option<ThreadExtRoute> {
+    match id {
+        10010u32 => .Some(.ThreadFeedbackAnswer)
+        10011u32 => .Some(.ThreadHandoffAdopt)
+        10012u32 => .Some(.ThreadMcpAppContext)
+        10013u32 => .Some(.ThreadIssuesLink)
+        10014u32 => .Some(.ThreadIssuesUnlink)
+        10015u32 => .Some(.ThreadToolOverrides)
+        10016u32 => .Some(.ThreadAutoSettle)
+        10017u32 => .Some(.ThreadSessionDetach)
+        10018u32 => .Some(.McpDiscovered)
+        10019u32 => .Some(.McpIcons)
+        10020u32 => .Some(.WebhookDeliveries)
+        10021u32 => .Some(.WebhookDeliveryGet)
+        10022u32 => .Some(.WebhookRotateToken)
+        10023u32 => .Some(.WorktreesLayoutApprove)
+        10024u32 => .Some(.HarnessesUpsert)
+        10025u32 => .Some(.HarnessesDelete)
+        10026u32 => .Some(.McpServerPatch)
+        10027u32 => .Some(.McpServerDelete)
+        10028u32 => .Some(.McpServerRestart)
+        _ => .None
+    }
+}
 
 priv const WAVE2_MAX_META_JSON_BYTES: u64 = 65_536u64
 priv const WAVE2_CUSTOM_HARNESSES_META_KEY: str = "custom_harnesses_json"
@@ -437,14 +488,10 @@ priv fn handle_wave2_thread_feedback_answer(fx: FalqRuntime, raw_id: str, req: h
         .Err(resp) => return resp
     }
     let now_ms = wall_ms()
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("thread_id", id)
-    w.field_i64("updated_at_ms", now_ms)
-    w.key("payload")
-    w.value(body)
-    w.end_object()
-    let stored_json = w.finish()
+    let stored_json = std.json.encode(zlp_json_obj(
+        ["thread_id", "updated_at_ms", "payload"],
+        [.Str { value: id.clone() }, .Number { value: std.json.Number { text: "${now_ms}" } }, body.clone()],
+    ))
     if stored_json.len() > WAVE2_MAX_META_JSON_BYTES {
         return http.Response.error_json(413u16, "payload_too_large", "feedback answer exceeds 64 KiB limit")
     }
@@ -544,14 +591,11 @@ priv fn handle_wave2_thread_handoff_adopt(fx: FalqRuntime, raw_id: str, req: htt
                 }
             }
             s.upsert_thread(row.clone())?
-            let meta_w = std.json.Writer.new()
-            meta_w.begin_object()
-            meta_w.field_str("origin_thread_id", source_id)
-            meta_w.field_str("target_thread_id", target_id)
-            meta_w.field_i64("adopted_at_ms", now_ms)
-            meta_w.field_str("summary", summary)
-            meta_w.end_object()
-            s.set_meta("thread_handoff:${target_id}", meta_w.finish())?
+            let meta_json = std.json.encode(zlp_json_obj(
+                ["origin_thread_id", "target_thread_id", "adopted_at_ms", "summary"],
+                [.Str { value: source_id.clone() }, .Str { value: target_id.clone() }, .Number { value: std.json.Number { text: "${now_ms}" } }, .Str { value: summary.clone() }],
+            ))
+            s.set_meta("thread_handoff:${target_id}", meta_json)?
             publish_whole_thread(fx.hub, mut s, row.clone())
             row
         }
@@ -805,16 +849,15 @@ priv fn wave2_remove_session_key(raw_json: str, harness: str) -> str {
         _ => return "{}"
     }
     let .Object { keys, values } = parsed else { return "{}" }
-    let w = std.json.Writer.new()
-    w.begin_object()
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
     for i in 0u64..keys.len() {
         if keys[i] != harness {
-            w.key(keys[i])
-            w.value(values[i])
+            out_keys.push(keys[i].clone())
+            out_vals.push(values[i].clone())
         }
     }
-    w.end_object()
-    w.finish()
+    std.json.encode(zlp_json_obj(out_keys.view_of(), out_vals.view_of()))
 }
 
 priv fn handle_wave2_thread_session_detach(
@@ -1102,17 +1145,17 @@ priv fn handle_wave2_mcp_icons(fx: FalqRuntime) -> http.Response needs { store.F
         }
     }
 
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.key("icons")
-    w.begin_object()
+    let icon_keys: Vec<str> = []
+    let icon_vals: Vec<std.json.Value> = []
     for name in icons.keys_view() {
-        w.field_str(name, icons.lookup_str(name) ?? "mcp")
+        icon_keys.push(name.clone())
+        icon_vals.push(.Str(icons.lookup_str(name) ?? "mcp"))
     }
-    w.end_object()
-    w.end_object()
-    json_raw_response(200u16, w.finish())
+    let reply = zlp_json_obj(
+        ["ok", "icons"],
+        [.Bool { value: true }, zlp_json_obj(icon_keys.view_of(), icon_vals.view_of())],
+    )
+    json_raw_response(200u16, std.json.encode(reply))
 }
 
 // ---- 11. Webhook Deliveries & Secret Rotation (10020, 10021, 10022) ----
@@ -1193,19 +1236,16 @@ priv fn handle_wave2_worktrees_layout_approve(fx: FalqRuntime, req: http.Request
     let commands = wave2_str_list(body, "commands")
     let hash = wave2_str(body, "hash")
     let now_ms = wall_ms()
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("workspace_path", canonical)
-    w.field_i64("approved_at_ms", now_ms)
-    if !hash.is_empty() { w.field_str("hash", hash) }
-    w.key("commands")
-    w.begin_array()
-    for c in commands {
-        w.str(c)
+    let keys: Vec<str> = ["workspace_path", "approved_at_ms"]
+    let vals: Vec<std.json.Value> = [.Str(canonical.clone()), .Number(std.json.Number { text: "${now_ms}" })]
+    if !hash.is_empty() {
+        keys.push("hash")
+        vals.push(.Str(hash.clone()))
     }
-    w.end_array()
-    w.end_object()
-    let payload = w.finish()
+    let cmd_vals: Vec<std.json.Value> = [.Str { value: c.clone() } for c in commands]
+    keys.push("commands")
+    vals.push(zlp_json_list(cmd_vals.view_of()))
+    let payload = std.json.encode(zlp_json_obj(keys.view_of(), vals.view_of()))
     if payload.len() > WAVE2_MAX_META_JSON_BYTES {
         return http.Response.error_json(413u16, "payload_too_large", "approved layout payload exceeds 64 KiB limit")
     }
@@ -1393,46 +1433,46 @@ priv fn wave2_mcp_server_names(root: std.json.Value) -> Vec<str> {
 }
 
 priv fn wave2_write_mcp_servers_map(root: std.json.Value, name: str, replacement: Option<std.json.Value>) -> (str, bool, Vec<str>) {
-    let w = std.json.Writer.new()
-    w.begin_object()
+    let top_keys: Vec<str> = []
+    let top_vals: Vec<std.json.Value> = []
     let found = false
     let remaining: Vec<str> = []
     if root is .Object { keys, values } {
         for i in 0u64..keys.len() {
             if keys[i] != "mcpServers" {
-                w.key(keys[i])
-                w.value(values[i])
+                top_keys.push(keys[i].clone())
+                top_vals.push(values[i].clone())
             }
         }
     }
-    w.key("mcpServers")
-    w.begin_object()
+    let srv_keys: Vec<str> = []
+    let srv_vals: Vec<std.json.Value> = []
     if root.get_view("mcpServers") is .Some(.Object { keys: sks, values: svs }) {
         for i in 0u64..sks.len() {
             if sks[i] == name {
                 found = true
                 if replacement is .Some(new_val) {
-                    w.key(name)
-                    w.value(new_val)
+                    srv_keys.push(name.clone())
+                    srv_vals.push(new_val.clone())
                     remaining.push(name.clone())
                 }
             } else {
-                w.key(sks[i])
-                w.value(svs[i])
+                srv_keys.push(sks[i].clone())
+                srv_vals.push(svs[i].clone())
                 remaining.push(sks[i].clone())
             }
         }
     }
     if !found {
         if replacement is .Some(new_val) {
-            w.key(name)
-            w.value(new_val)
+            srv_keys.push(name.clone())
+            srv_vals.push(new_val.clone())
             remaining.push(name.clone())
         }
     }
-    w.end_object()
-    w.end_object()
-    (w.finish(), found, remaining)
+    top_keys.push("mcpServers")
+    top_vals.push(zlp_json_obj(srv_keys.view_of(), srv_vals.view_of()))
+    (std.json.encode(zlp_json_obj(top_keys.view_of(), top_vals.view_of())), found, remaining)
 }
 
 priv fn wave2_publish_mcp_reloaded(fx: FalqRuntime, servers: Vec<str>, synced: u64, pruned: u64) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
@@ -1521,25 +1561,25 @@ priv fn handle_wave2_mcp_server_restart(fx: FalqRuntime, raw_name: str) -> http.
 
 /// Registers all Wave 2A routes on `b` using collision-free route IDs (`10010u32..10028u32`).
 pub fn add_wave2_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Post, "/api/v1/threads/{id}/feedback-answer", ROUTE_WAVE2_THREAD_FEEDBACK_ANSWER, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/handoff/adopt", ROUTE_WAVE2_THREAD_HANDOFF_ADOPT, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/mcp-app-context", ROUTE_WAVE2_THREAD_MCP_APP_CONTEXT, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/issues/link", ROUTE_WAVE2_THREAD_ISSUES_LINK, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/issues/unlink", ROUTE_WAVE2_THREAD_ISSUES_UNLINK, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/tool-overrides", ROUTE_WAVE2_THREAD_TOOL_OVERRIDES, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/auto-settle", ROUTE_WAVE2_THREAD_AUTO_SETTLE, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/session/detach", ROUTE_WAVE2_THREAD_SESSION_DETACH, policy)?
-    b.add(.Get, "/api/v1/mcp/discovered", ROUTE_WAVE2_MCP_DISCOVERED, policy)?
-    b.add(.Get, "/api/v1/mcp/icons", ROUTE_WAVE2_MCP_ICONS, policy)?
-    b.add(.Patch, "/api/v1/mcp/servers/{name}", ROUTE_WAVE2_MCP_SERVER_PATCH, policy)?
-    b.add(.Delete, "/api/v1/mcp/servers/{name}", ROUTE_WAVE2_MCP_SERVER_DELETE, policy)?
-    b.add(.Post, "/api/v1/mcp/servers/{name}/restart", ROUTE_WAVE2_MCP_SERVER_RESTART, policy)?
-    b.add(.Get, "/api/v1/webhooks/{id}/deliveries", ROUTE_WAVE2_WEBHOOK_DELIVERIES, policy)?
-    b.add(.Get, "/api/v1/webhooks/deliveries/{delivery_id}", ROUTE_WAVE2_WEBHOOK_DELIVERY_GET, policy)?
-    b.add(.Post, "/api/v1/webhooks/{id}/rotate-token", ROUTE_WAVE2_WEBHOOK_ROTATE_TOKEN, policy)?
-    b.add(.Post, "/api/v1/worktrees/layout/approve", ROUTE_WAVE2_WORKTREES_LAYOUT_APPROVE, policy)?
-    b.add(.Post, "/api/v1/harnesses", ROUTE_WAVE2_HARNESSES_UPSERT, policy)?
-    b.add(.Delete, "/api/v1/harnesses/{id}", ROUTE_WAVE2_HARNESSES_DELETE, policy)?
+    b.add(.Post, "/api/v1/threads/{id}/feedback-answer", ThreadExtRoute.ThreadFeedbackAnswer.id(), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/handoff/adopt", ThreadExtRoute.ThreadHandoffAdopt.id(), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/mcp-app-context", ThreadExtRoute.ThreadMcpAppContext.id(), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/issues/link", ThreadExtRoute.ThreadIssuesLink.id(), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/issues/unlink", ThreadExtRoute.ThreadIssuesUnlink.id(), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/tool-overrides", ThreadExtRoute.ThreadToolOverrides.id(), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/auto-settle", ThreadExtRoute.ThreadAutoSettle.id(), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/session/detach", ThreadExtRoute.ThreadSessionDetach.id(), policy)?
+    b.add(.Get, "/api/v1/mcp/discovered", ThreadExtRoute.McpDiscovered.id(), policy)?
+    b.add(.Get, "/api/v1/mcp/icons", ThreadExtRoute.McpIcons.id(), policy)?
+    b.add(.Patch, "/api/v1/mcp/servers/{name}", ThreadExtRoute.McpServerPatch.id(), policy)?
+    b.add(.Delete, "/api/v1/mcp/servers/{name}", ThreadExtRoute.McpServerDelete.id(), policy)?
+    b.add(.Post, "/api/v1/mcp/servers/{name}/restart", ThreadExtRoute.McpServerRestart.id(), policy)?
+    b.add(.Get, "/api/v1/webhooks/{id}/deliveries", ThreadExtRoute.WebhookDeliveries.id(), policy)?
+    b.add(.Get, "/api/v1/webhooks/deliveries/{delivery_id}", ThreadExtRoute.WebhookDeliveryGet.id(), policy)?
+    b.add(.Post, "/api/v1/webhooks/{id}/rotate-token", ThreadExtRoute.WebhookRotateToken.id(), policy)?
+    b.add(.Post, "/api/v1/worktrees/layout/approve", ThreadExtRoute.WorktreesLayoutApprove.id(), policy)?
+    b.add(.Post, "/api/v1/harnesses", ThreadExtRoute.HarnessesUpsert.id(), policy)?
+    b.add(.Delete, "/api/v1/harnesses/{id}", ThreadExtRoute.HarnessesDelete.id(), policy)?
 }
 
 /// Dispatches a matched Wave 2A route, returning `.Some(response)` when `route_id` belongs to this module, or `.None` otherwise.
@@ -1548,26 +1588,26 @@ pub fn dispatch_wave2_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions } {
-    match route_id {
-        ROUTE_WAVE2_THREAD_FEEDBACK_ANSWER => .Some(handle_wave2_thread_feedback_answer(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_WAVE2_THREAD_HANDOFF_ADOPT => .Some(handle_wave2_thread_handoff_adopt(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_WAVE2_THREAD_MCP_APP_CONTEXT => .Some(handle_wave2_thread_mcp_app_context(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_WAVE2_THREAD_ISSUES_LINK => .Some(handle_wave2_thread_issues_link(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_WAVE2_THREAD_ISSUES_UNLINK => .Some(handle_wave2_thread_issues_unlink(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_WAVE2_THREAD_TOOL_OVERRIDES => .Some(handle_wave2_thread_tool_overrides(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_WAVE2_THREAD_AUTO_SETTLE => .Some(handle_wave2_thread_auto_settle(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_WAVE2_THREAD_SESSION_DETACH => .Some(handle_wave2_thread_session_detach(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_WAVE2_MCP_DISCOVERED => .Some(handle_wave2_mcp_discovered(fx))
-        ROUTE_WAVE2_MCP_ICONS => .Some(handle_wave2_mcp_icons(fx))
-        ROUTE_WAVE2_MCP_SERVER_PATCH => .Some(handle_wave2_mcp_server_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_WAVE2_MCP_SERVER_DELETE => .Some(handle_wave2_mcp_server_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_WAVE2_MCP_SERVER_RESTART => .Some(handle_wave2_mcp_server_restart(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_WAVE2_WEBHOOK_DELIVERIES => .Some(handle_wave2_webhook_deliveries(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_WAVE2_WEBHOOK_DELIVERY_GET => .Some(handle_wave2_webhook_delivery_get(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_WAVE2_WEBHOOK_ROTATE_TOKEN => .Some(handle_wave2_webhook_rotate_token(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_WAVE2_WORKTREES_LAYOUT_APPROVE => .Some(handle_wave2_worktrees_layout_approve(fx, req))
-        ROUTE_WAVE2_HARNESSES_UPSERT => .Some(handle_wave2_harnesses_upsert(fx, req))
-        ROUTE_WAVE2_HARNESSES_DELETE => .Some(handle_wave2_harnesses_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
-        _ => .None
+    let .Some(route) = ThreadExtRoute.from_id(route_id) else { return .None }
+    match route {
+        .ThreadFeedbackAnswer => .Some(handle_wave2_thread_feedback_answer(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ThreadHandoffAdopt => .Some(handle_wave2_thread_handoff_adopt(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ThreadMcpAppContext => .Some(handle_wave2_thread_mcp_app_context(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ThreadIssuesLink => .Some(handle_wave2_thread_issues_link(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ThreadIssuesUnlink => .Some(handle_wave2_thread_issues_unlink(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ThreadToolOverrides => .Some(handle_wave2_thread_tool_overrides(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ThreadAutoSettle => .Some(handle_wave2_thread_auto_settle(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ThreadSessionDetach => .Some(handle_wave2_thread_session_detach(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .McpDiscovered => .Some(handle_wave2_mcp_discovered(fx))
+        .McpIcons => .Some(handle_wave2_mcp_icons(fx))
+        .McpServerPatch => .Some(handle_wave2_mcp_server_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .McpServerDelete => .Some(handle_wave2_mcp_server_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .McpServerRestart => .Some(handle_wave2_mcp_server_restart(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .WebhookDeliveries => .Some(handle_wave2_webhook_deliveries(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .WebhookDeliveryGet => .Some(handle_wave2_webhook_delivery_get(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .WebhookRotateToken => .Some(handle_wave2_webhook_rotate_token(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .WorktreesLayoutApprove => .Some(handle_wave2_worktrees_layout_approve(fx, req))
+        .HarnessesUpsert => .Some(handle_wave2_harnesses_upsert(fx, req))
+        .HarnessesDelete => .Some(handle_wave2_harnesses_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
     }
 }

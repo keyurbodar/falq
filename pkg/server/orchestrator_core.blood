@@ -2056,18 +2056,13 @@ priv fn ask_about_mcp_call(fx: FalqRuntime, job: agent.TurnJob, call_id: str, ca
     provide { agent.RedactingEventSink(job.thread_id, fx.hub, fx.scrubber) } {
         agent.EventSink.emit(.ConfirmRequested { call_id: call_id.clone(), tool: call.name.clone(), args_json: args.clone() })
     }
-    let w = std.json.Writer.new()
-    w.object { w =>
-        w.field_str("thread_id", job.thread_id)
-        w.field_str("turn_id", job.turn_id)
-        w.field_str("call_id", call_id)
-        w.field_str("tool", call.name)
-        w.field_str("args", args)
-        if !rk.is_empty() {
-            w.field_str("request_kind", rk)
-        }
+    let keys: Vec<str> = ["thread_id", "turn_id", "call_id", "tool", "args"]
+    let values: Vec<std.json.Value> = [.Str(job.thread_id.clone()), .Str(job.turn_id.clone()), .Str(call_id.clone()), .Str(call.name.clone()), .Str(args.clone())]
+    if !rk.is_empty() {
+        keys.push("request_kind")
+        values.push(.Str(rk.clone()))
     }
-    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "approval_pending", w.finish())
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "approval_pending", std.json.encode(zlp_json_obj(keys.view_of(), values.view_of())))
 }
 
 /// [[run_orchestrator_tool]] and Falq UI/extension tools for external harnesses, behind `POST /mcp/orchestrator`.

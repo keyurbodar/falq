@@ -1004,6 +1004,34 @@ priv fn run_control_settings_patch(fx: FalqRuntime, call: agent.ToolCall) -> str
     }
 }
 
+@derive(std.Json)
+priv struct ControlOpenModeReply {
+    ok: bool = true
+    mode_id: str
+    path: str
+    device_id: str
+}
+
+@derive(std.Json)
+priv struct ControlAppModeSummary {
+    id: str
+    name: str
+    chrome: str
+    enabled: bool
+    ui_surfaces: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ControlAppStateReply {
+    active_theme: str
+    settings_json: str
+    projects_count: u64
+    threads_count: u64
+    themes: Vec<str>
+    modes: Vec<ControlAppModeSummary>
+    connected_phones: Vec<PhoneDeviceCapability>
+}
+
 priv fn run_control_open_mode(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Clock, http.SseHub, agent.LiveFanout } fails { agent.ToolError } {
     let a = tool_args(call)?
     let raw_mode = agent.arg_req_str(a, "mode_id")?.trim()
@@ -1012,14 +1040,7 @@ priv fn run_control_open_mode(fx: FalqRuntime, call: agent.ToolCall) -> str need
     let device_id = agent.arg_str(a, "device_id")?.trim()
     let ev = ModeOpenEvent { mode_id: mode_id.clone(), path: path.clone(), device_id: device_id.clone() }
     agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "mode_open", std.json.encode(ev))
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("mode_id", mode_id)
-    w.field_str("path", path)
-    w.field_str("device_id", device_id)
-    w.end_object()
-    w.finish()
+    std.json.encode(ControlOpenModeReply { mode_id: mode_id, path: path, device_id: device_id })
 }
 
 priv fn run_control_app_state(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
@@ -1030,37 +1051,31 @@ priv fn run_control_app_state(fx: FalqRuntime) -> str needs { store.FalqDb, std.
     let (proj_count, thread_count) = store.run_store< (u64, u64)>(fx.db) { mut s =>
         ((s.list_projects() ?? []).len(), (s.list_threads(5000i64) ?? []).len())
     }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("active_theme", cfg.ui.theme)
-    w.field_str("settings_json", settings_json)
-    w.field_u64("projects_count", proj_count)
-    w.field_u64("threads_count", thread_count)
-    w.field_array("themes") { mut arr =>
-        arr.str("default")
-        arr.str("material-you")
-        for e in exts {
-            if !e.theme.file.is_empty() { arr.str(e.id) }
+    let themes: Vec<str> = ["default", "material-you"]
+    let modes: Vec<ControlAppModeSummary> = []
+    for e in exts {
+        if !e.theme.file.is_empty() {
+            themes.push(e.id.clone())
+        }
+        if e.kind == "app" || e.chrome == "full" {
+            modes.push(ControlAppModeSummary {
+                id: e.id.clone(),
+                name: e.name.clone(),
+                chrome: e.chrome.clone(),
+                enabled: e.enabled,
+                ui_surfaces: e.ui_surfaces.clone(),
+            })
         }
     }
-    w.field_array("modes") { mut arr =>
-        for e in exts {
-            if e.kind == "app" || e.chrome == "full" {
-                arr.begin_object()
-                arr.field_str("id", e.id)
-                arr.field_str("name", e.name)
-                arr.field_str("chrome", e.chrome)
-                arr.field_bool("enabled", e.enabled)
-                arr.key("ui_surfaces")
-                arr.value(e.ui_surfaces)
-                arr.end_object()
-            }
-        }
-    }
-    w.key("connected_phones")
-    w.value(phones)
-    w.end_object()
-    w.finish()
+    std.json.encode(ControlAppStateReply {
+        active_theme: cfg.ui.theme,
+        settings_json: settings_json,
+        projects_count: proj_count,
+        threads_count: thread_count,
+        themes: themes,
+        modes: modes,
+        connected_phones: phones,
+    })
 }
 
 // ---- Pack 1: Scheduling ----
@@ -1967,13 +1982,11 @@ priv fn run_deferred_html_preview(fx: FalqRuntime, job: agent.TurnJob, call: age
         fail tool_error(call.name, "provide either 'html' or 'path'")
     }
     if title.is_empty() { title = "HTML Preview" }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("title", title)
-    w.field_str("html", html)
-    w.field_u64("height", height)
-    w.end_object()
-    run_html_render(fx, agent.ToolCall { id: call.id.clone(), name: HTML_RENDER_TOOL, args_json: w.finish() })?
+    let args_json = std.json.encode(zlp_json_obj(
+        ["title", "html", "height"],
+        [.Str { value: title }, .Str { value: html }, std.json.Value.from_i64(height.to_i64())],
+    ))
+    run_html_render(fx, agent.ToolCall { id: call.id.clone(), name: HTML_RENDER_TOOL, args_json: args_json })?
 }
 
 // ---- Pack 4: Docs, Memory & Admin ----
@@ -2058,27 +2071,43 @@ priv fn run_deferred_core_memory_list(fx: FalqRuntime) -> str needs { store.Falq
     "{\"ok\":true,\"blocks\":${std.json.encode(blocks)}}"
 }
 
+@derive(std.Json)
+priv struct McpServerCountRow {
+    name: str
+    tool_count: i64
+}
+
+@derive(std.Json)
+priv struct McpServersListReply {
+    ok: bool = true
+    servers: Vec<McpServerCountRow>
+}
+
 priv fn run_deferred_mcp_servers_list(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } {
     let tools = store.run_store< Vec<store.McpToolRow>>(fx.db) { mut s => s.list_mcp_tools() ?? [] }
-    let counts: Map<str, i64> = Map.with_capacity(0u64)
+    let names: Vec<str> = []
+    let counts: Vec<i64> = []
     for t in tools {
-        let prev = counts.lookup_str(t.server) ?? 0i64
-        counts.insert(t.server.clone(), prev + 1i64)
-    }
-    let w = std.json.Writer.new()
-    w.object { w =>
-        w.field_bool("ok", true)
-        w.key("servers")
-        w.array { w =>
-            for name in counts.keys_view() {
-                w.object { w =>
-                    w.field_str("name", name)
-                    w.field_i64("tool_count", counts.lookup_str(name) ?? 0i64)
-                }
+        let found: Option<u64> = .None
+        for i in 0u64..names.len() {
+            if names[i] == t.server {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => { counts[idx] = counts[idx] + 1i64 }
+            .None => {
+                names.push(t.server.clone())
+                counts.push(1i64)
             }
         }
     }
-    w.finish()
+    let servers: Vec<McpServerCountRow> = []
+    for i in 0u64..names.len() {
+        servers.push(McpServerCountRow { name: names[i].clone(), tool_count: counts[i] })
+    }
+    std.json.encode(McpServersListReply { servers: servers })
 }
 
 priv fn run_deferred_machines_list(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } {

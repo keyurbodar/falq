@@ -129,39 +129,37 @@ pub fn orchestrator_mcp_url(port: u16) -> str { "http://127.0.0.1:${port}/mcp/or
 /// is replaced, since its token belongs to an earlier turn. Text that is no JSON array counts as an empty one.
 pub fn merge_acp_orchestrator_mcp(existing_mcp_servers_json: str, url: str, token: str) -> str {
     let servers: Vec<std.json.Value> = std.json.decode<Vec<std.json.Value>>(existing_mcp_servers_json) ?? []
-    let w = std.json.Writer.new()
-    w.begin_array()
+    let out: Vec<std.json.Value> = []
     for server in servers {
         if !(server.get_view("name") is .Some(name) && name.as_str() == .Some(ORCHESTRATOR_MCP_NAME)) {
-            w.value<std.json.Value>(server)
+            out.push(server.clone())
         }
     }
-    w.begin_object()
-    w.field_str("type", "http")
-    w.field_str("name", ORCHESTRATOR_MCP_NAME)
-    w.field_str("url", url)
-    w.field_array("headers") { mut hs =>
-        hs.begin_object()
-        hs.field_str("name", "Authorization")
-        hs.field_str("value", "Bearer ${token}")
-        hs.end_object()
-    }
-    w.end_object()
-    w.end_array()
-    w.finish()
+    out.push(zlp_json_obj(
+        ["type", "name", "url", "headers"],
+        [
+            .Str { value: "http" },
+            .Str { value: ORCHESTRATOR_MCP_NAME },
+            .Str { value: url.clone() },
+            zlp_json_list([zlp_json_obj(["name", "value"], [.Str { value: "Authorization" }, .Str { value: "Bearer ${token}" }])]),
+        ],
+    ))
+    std.json.encode(out)
 }
 
 /// The `--mcp-config` of the Claude Code CLI that adds the orchestrator.
 pub fn claude_orchestrator_mcp_config_json(url: str, token: str) -> str {
-    let w = std.json.Writer.new()
-    w.object() { mut root =>
-        root.field_object("mcpServers") { mut servers =>
-            servers.field_object(ORCHESTRATOR_MCP_NAME) { mut server =>
-                server.field_str("type", "http")
-                server.field_str("url", url)
-                server.field_object("headers") { mut hs => hs.field_str("Authorization", "Bearer ${token}") }
-            }
-        }
-    }
-    w.finish()
+    let server = zlp_json_obj(
+        ["type", "url", "headers"],
+        [
+            .Str { value: "http" },
+            .Str { value: url.clone() },
+            zlp_json_obj(["Authorization"], [.Str { value: "Bearer ${token}" }]),
+        ],
+    )
+    let root = zlp_json_obj(
+        ["mcpServers"],
+        [zlp_json_obj([ORCHESTRATOR_MCP_NAME], [server])],
+    )
+    std.json.encode(root)
 }

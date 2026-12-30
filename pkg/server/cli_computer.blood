@@ -12,15 +12,69 @@ priv fn cc_pretty_json(raw: str) -> str {
     std.json.format_pretty(raw) ?? raw
 }
 
+@derive(std.Json)
+priv struct ComputerErrorReply {
+    ok: bool = false
+    error: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct ComputerToolsInfo {
+    xdotool: bool
+    wmctrl: bool
+    grim: bool
+    python3: bool
+    at_spi2: bool
+}
+
+@derive(std.Json)
+priv struct ComputerCapabilitiesReply {
+    ok: bool = true
+    platform: str = "linux"
+    headless: bool
+    display: str
+    wayland_display: str
+    tools: ComputerToolsInfo
+}
+
+@derive(std.Json)
+priv struct ComputerWindowEntry {
+    index: u64
+    raw: str
+}
+
+@derive(std.Json)
+priv struct ComputerListWindowsReply {
+    ok: bool = true
+    count: u64
+    windows: Vec<ComputerWindowEntry>
+}
+
+@derive(std.Json)
+priv struct ComputerAppStateReply {
+    ok: bool = true
+    app: str
+    total_elements: u64
+    returned_elements: u64
+    @std.Json(omit_empty)
+    screenshot_path: str = ""
+    elements: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ComputerActionReply {
+    ok: bool
+    delivery: str
+    @std.Json(omit_empty)
+    error: str = ""
+    tree_diff: Vec<str>
+}
+
 priv fn cc_emit_error(as_json: bool, code: str, message: str, exit_code: i32) -> i32 needs { std.sys.Stdio } {
     if as_json {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", false)
-        w.field_str("error", code)
-        w.field_str("message", message)
-        w.end_object()
-        let _ = cc_print("${cc_pretty_json(w.finish())}\n")
+        let raw = std.json.encode(ComputerErrorReply { error: code.clone(), message: message.clone() })
+        let _ = cc_print("${cc_pretty_json(raw)}\n")
     } else {
         std.sys.Stdio.eprintln("falq computer: ${message}")
     }
@@ -401,23 +455,19 @@ priv fn cc_run_capabilities(as_json: bool) -> i32 needs { std.sys.Env, std.sys.P
     let atspi = cc_has_atspi(python3.is_some())
 
     if as_json {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("platform", "linux")
-        w.field_bool("headless", !has_display)
-        w.field_str("display", display)
-        w.field_str("wayland_display", wayland)
-        w.key("tools")
-        w.begin_object()
-        w.field_bool("xdotool", xdotool.is_some())
-        w.field_bool("wmctrl", wmctrl.is_some())
-        w.field_bool("grim", grim.is_some())
-        w.field_bool("python3", python3.is_some())
-        w.field_bool("at_spi2", atspi)
-        w.end_object()
-        w.end_object()
-        let _ = cc_print("${cc_pretty_json(w.finish())}\n")
+        let raw = std.json.encode(ComputerCapabilitiesReply {
+            headless: !has_display,
+            display: display,
+            wayland_display: wayland,
+            tools: ComputerToolsInfo {
+                xdotool: xdotool.is_some(),
+                wmctrl: wmctrl.is_some(),
+                grim: grim.is_some(),
+                python3: python3.is_some(),
+                at_spi2: atspi,
+            },
+        })
+        let _ = cc_print("${cc_pretty_json(raw)}\n")
     } else {
         let mode = if has_display { "desktop" } else { "headless" }
         let out = "falq computer capabilities (mode=${mode})\n"
@@ -472,21 +522,12 @@ priv fn cc_run_list_windows(app_filter: str, as_json: bool) -> i32 needs { std.s
         }
     }
     if as_json {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_u64("count", matched.len())
-        w.key("windows")
-        w.begin_array()
+        let windows: Vec<ComputerWindowEntry> = []
         for i in 0u64..matched.len() {
-            w.begin_object()
-            w.field_u64("index", i)
-            w.field_str("raw", matched[i])
-            w.end_object()
+            windows.push(ComputerWindowEntry { index: i, raw: matched[i].clone() })
         }
-        w.end_array()
-        w.end_object()
-        let _ = cc_print("${cc_pretty_json(w.finish())}\n")
+        let raw = std.json.encode(ComputerListWindowsReply { count: matched.len(), windows: windows })
+        let _ = cc_print("${cc_pretty_json(raw)}\n")
     } else {
         for i in 0u64..matched.len() {
             let _ = cc_print("[${i}] ${matched[i]}\n")
@@ -562,23 +603,14 @@ priv fn cc_run_get_app_state(parsed: ComputerCliArgs) -> i32 needs { std.sys.Env
     let screenshot: Option<str> = if parsed.no_screenshot { .None } else { cc_capture_screenshot(parsed.app) }
 
     if parsed.json {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.field_str("app", parsed.app)
-        w.field_u64("total_elements", raw_lines.len())
-        w.field_u64("returned_elements", filtered.len())
-        if screenshot is .Some(sp) {
-            w.field_str("screenshot_path", sp)
-        }
-        w.key("elements")
-        w.begin_array()
-        for line in filtered {
-            w.str(line)
-        }
-        w.end_array()
-        w.end_object()
-        let _ = cc_print("${cc_pretty_json(w.finish())}\n")
+        let raw = std.json.encode(ComputerAppStateReply {
+            app: parsed.app.clone(),
+            total_elements: raw_lines.len(),
+            returned_elements: filtered.len(),
+            screenshot_path: screenshot ?? "",
+            elements: filtered,
+        })
+        let _ = cc_print("${cc_pretty_json(raw)}\n")
     } else {
         let _ = cc_print("app=${parsed.app} (${filtered.len()}/${raw_lines.len()} elements)\n")
         for line in filtered {
@@ -599,21 +631,17 @@ priv fn cc_emit_action_result(
     as_json: bool,
 ) -> i32 needs { std.sys.Stdio } {
     if as_json {
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", ok)
-        w.field_str("delivery", delivery)
-        if !error_code.is_empty() {
-            w.field_str("error", error_code)
-        }
-        w.key("tree_diff")
-        w.begin_array()
+        let diff_vec: Vec<str> = []
         for line in tree_diff {
-            w.str(line)
+            diff_vec.push(line.clone())
         }
-        w.end_array()
-        w.end_object()
-        let _ = cc_print("${cc_pretty_json(w.finish())}\n")
+        let raw = std.json.encode(ComputerActionReply {
+            ok: ok,
+            delivery: delivery.clone(),
+            error: error_code.clone(),
+            tree_diff: diff_vec,
+        })
+        let _ = cc_print("${cc_pretty_json(raw)}\n")
     } else if ok {
         let _ = cc_print("ok (delivery=${delivery}, diff_lines=${tree_diff.len()})\n")
         for line in tree_diff {

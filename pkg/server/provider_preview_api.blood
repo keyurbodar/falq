@@ -7,39 +7,109 @@ namespace server
 
 // ---- Disjoint Route IDs (`10040u32..10069u32`) ----
 
-priv const ROUTE_W3_ACP_PROVIDERS_LIST: u32 = 10040u32
-priv const ROUTE_W3_ACP_PROVIDERS_SAVE: u32 = 10041u32
-priv const ROUTE_W3_ACP_PROVIDERS_DELETE: u32 = 10042u32
-priv const ROUTE_W3_ACP_PROVIDERS_LOGOUT: u32 = 10043u32
-priv const ROUTE_W3_ACP_PROVIDERS_ACCEPT_URL_AUTH: u32 = 10044u32
-priv const ROUTE_W3_AUTH_START: u32 = 10045u32
-priv const ROUTE_W3_AUTH_RESPOND: u32 = 10046u32
-priv const ROUTE_W3_AUTH_COMPLETE: u32 = 10047u32
-priv const ROUTE_W3_AUTH_CANCEL: u32 = 10048u32
-priv const ROUTE_W3_AUTH_LOGOUT: u32 = 10049u32
-priv const ROUTE_W3_INSTALL_CANCEL: u32 = 10050u32
-priv const ROUTE_W3_INSTALL_DELETE: u32 = 10051u32
+priv enum ProviderPreviewRoute {
+    AcpProvidersList,
+    AcpProvidersSave,
+    AcpProvidersDelete,
+    AcpProvidersLogout,
+    AcpProvidersAcceptUrlAuth,
+    AuthStart,
+    AuthRespond,
+    AuthComplete,
+    AuthCancel,
+    AuthLogout,
+    InstallCancel,
+    InstallDelete,
+    GhAccess,
+    GhSigninStart,
+    GhSigninWait,
+    GhSigninCancel,
+    PreviewSessionsList,
+    PreviewSessionsCreate,
+    PreviewSessionsPatch,
+    PreviewSessionsDelete,
+    PreviewProfilesClear,
+    PreviewStatus,
+    ServerProbe,
+    ServerClientError,
+    ServerProcessesHistory,
+    ServerProcessesSignal,
+    ServerOtlpCheck,
+    ServerTelemetryTier,
+    ServerRuntimeModeLimits,
+    ServerWrappedHistory,
+}
 
-priv const ROUTE_W3_GH_ACCESS: u32 = 10052u32
-priv const ROUTE_W3_GH_SIGNIN_START: u32 = 10053u32
-priv const ROUTE_W3_GH_SIGNIN_WAIT: u32 = 10054u32
-priv const ROUTE_W3_GH_SIGNIN_CANCEL: u32 = 10055u32
+pub fn ProviderPreviewRoute.id(r: ProviderPreviewRoute) -> u32 {
+    match r {
+        .AcpProvidersList => 10040u32
+        .AcpProvidersSave => 10041u32
+        .AcpProvidersDelete => 10042u32
+        .AcpProvidersLogout => 10043u32
+        .AcpProvidersAcceptUrlAuth => 10044u32
+        .AuthStart => 10045u32
+        .AuthRespond => 10046u32
+        .AuthComplete => 10047u32
+        .AuthCancel => 10048u32
+        .AuthLogout => 10049u32
+        .InstallCancel => 10050u32
+        .InstallDelete => 10051u32
+        .GhAccess => 10052u32
+        .GhSigninStart => 10053u32
+        .GhSigninWait => 10054u32
+        .GhSigninCancel => 10055u32
+        .PreviewSessionsList => 10056u32
+        .PreviewSessionsCreate => 10057u32
+        .PreviewSessionsPatch => 10058u32
+        .PreviewSessionsDelete => 10059u32
+        .PreviewProfilesClear => 10060u32
+        .PreviewStatus => 10061u32
+        .ServerProbe => 10062u32
+        .ServerClientError => 10063u32
+        .ServerProcessesHistory => 10064u32
+        .ServerProcessesSignal => 10065u32
+        .ServerOtlpCheck => 10066u32
+        .ServerTelemetryTier => 10067u32
+        .ServerRuntimeModeLimits => 10068u32
+        .ServerWrappedHistory => 10069u32
+    }
+}
 
-priv const ROUTE_W3_PREVIEW_SESSIONS_LIST: u32 = 10056u32
-priv const ROUTE_W3_PREVIEW_SESSIONS_CREATE: u32 = 10057u32
-priv const ROUTE_W3_PREVIEW_SESSIONS_PATCH: u32 = 10058u32
-priv const ROUTE_W3_PREVIEW_SESSIONS_DELETE: u32 = 10059u32
-priv const ROUTE_W3_PREVIEW_PROFILES_CLEAR: u32 = 10060u32
-priv const ROUTE_W3_PREVIEW_STATUS: u32 = 10061u32
-
-priv const ROUTE_W3_SERVER_PROBE: u32 = 10062u32
-priv const ROUTE_W3_SERVER_CLIENT_ERROR: u32 = 10063u32
-priv const ROUTE_W3_SERVER_PROCESSES_HISTORY: u32 = 10064u32
-priv const ROUTE_W3_SERVER_PROCESSES_SIGNAL: u32 = 10065u32
-priv const ROUTE_W3_SERVER_OTLP_CHECK: u32 = 10066u32
-priv const ROUTE_W3_SERVER_TELEMETRY_TIER: u32 = 10067u32
-priv const ROUTE_W3_SERVER_RUNTIME_MODE_LIMITS: u32 = 10068u32
-priv const ROUTE_W3_SERVER_WRAPPED_HISTORY: u32 = 10069u32
+pub fn ProviderPreviewRoute.from_id(id: u32) -> Option<ProviderPreviewRoute> {
+    match id {
+        10040u32 => .Some(.AcpProvidersList)
+        10041u32 => .Some(.AcpProvidersSave)
+        10042u32 => .Some(.AcpProvidersDelete)
+        10043u32 => .Some(.AcpProvidersLogout)
+        10044u32 => .Some(.AcpProvidersAcceptUrlAuth)
+        10045u32 => .Some(.AuthStart)
+        10046u32 => .Some(.AuthRespond)
+        10047u32 => .Some(.AuthComplete)
+        10048u32 => .Some(.AuthCancel)
+        10049u32 => .Some(.AuthLogout)
+        10050u32 => .Some(.InstallCancel)
+        10051u32 => .Some(.InstallDelete)
+        10052u32 => .Some(.GhAccess)
+        10053u32 => .Some(.GhSigninStart)
+        10054u32 => .Some(.GhSigninWait)
+        10055u32 => .Some(.GhSigninCancel)
+        10056u32 => .Some(.PreviewSessionsList)
+        10057u32 => .Some(.PreviewSessionsCreate)
+        10058u32 => .Some(.PreviewSessionsPatch)
+        10059u32 => .Some(.PreviewSessionsDelete)
+        10060u32 => .Some(.PreviewProfilesClear)
+        10061u32 => .Some(.PreviewStatus)
+        10062u32 => .Some(.ServerProbe)
+        10063u32 => .Some(.ServerClientError)
+        10064u32 => .Some(.ServerProcessesHistory)
+        10065u32 => .Some(.ServerProcessesSignal)
+        10066u32 => .Some(.ServerOtlpCheck)
+        10067u32 => .Some(.ServerTelemetryTier)
+        10068u32 => .Some(.ServerRuntimeModeLimits)
+        10069u32 => .Some(.ServerWrappedHistory)
+        _ => .None
+    }
+}
 
 // ---- Meta Keys & Constants ----
 
@@ -1425,13 +1495,8 @@ priv fn handle_w3_preview_status(
     if w3_set_meta(fx, W3_META_PREVIEW_PROFILES, encoded) is .Err(e) {
         return http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("action", "status")
-    w.key("status")
-    w.value(body)
-    w.end_object()
-    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "preview_event", w.finish())
+    let ev = zlp_json_obj(["action", "status"], [.Str { value: "status" }, body])
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "preview_event", std.json.encode(ev))
     http.Response.json(200u16, Wave3PreviewStatusReply { ok: true, recorded: true })
 }
 
@@ -1832,43 +1897,43 @@ priv fn handle_w3_server_wrapped_history(
 /// Registers Wave 3B routes on `b` using disjoint route IDs (`10040u32..10069u32`).
 pub fn add_wave3_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
     // 1. ACP Registry & Provider Auth (10040..10051)
-    b.add(.Get, "/api/v1/acp-registry/providers", ROUTE_W3_ACP_PROVIDERS_LIST, policy)?
-    b.add(.Post, "/api/v1/acp-registry/providers", ROUTE_W3_ACP_PROVIDERS_SAVE, policy)?
-    b.add(.Delete, "/api/v1/acp-registry/providers/{id}", ROUTE_W3_ACP_PROVIDERS_DELETE, policy)?
-    b.add(.Post, "/api/v1/acp-registry/providers/{id}/logout", ROUTE_W3_ACP_PROVIDERS_LOGOUT, policy)?
-    b.add(.Post, "/api/v1/acp-registry/providers/{id}/accept-url-auth", ROUTE_W3_ACP_PROVIDERS_ACCEPT_URL_AUTH, policy)?
-    b.add(.Post, "/api/v1/providers/auth/start", ROUTE_W3_AUTH_START, policy)?
-    b.add(.Post, "/api/v1/providers/auth/respond", ROUTE_W3_AUTH_RESPOND, policy)?
-    b.add(.Post, "/api/v1/providers/auth/complete", ROUTE_W3_AUTH_COMPLETE, policy)?
-    b.add(.Post, "/api/v1/providers/auth/cancel", ROUTE_W3_AUTH_CANCEL, policy)?
-    b.add(.Post, "/api/v1/providers/auth/logout", ROUTE_W3_AUTH_LOGOUT, policy)?
-    b.add(.Post, "/api/v1/providers/install/cancel", ROUTE_W3_INSTALL_CANCEL, policy)?
-    b.add(.Delete, "/api/v1/providers/install/{id}", ROUTE_W3_INSTALL_DELETE, policy)?
+    b.add(.Get, "/api/v1/acp-registry/providers", ProviderPreviewRoute.AcpProvidersList.id(), policy)?
+    b.add(.Post, "/api/v1/acp-registry/providers", ProviderPreviewRoute.AcpProvidersSave.id(), policy)?
+    b.add(.Delete, "/api/v1/acp-registry/providers/{id}", ProviderPreviewRoute.AcpProvidersDelete.id(), policy)?
+    b.add(.Post, "/api/v1/acp-registry/providers/{id}/logout", ProviderPreviewRoute.AcpProvidersLogout.id(), policy)?
+    b.add(.Post, "/api/v1/acp-registry/providers/{id}/accept-url-auth", ProviderPreviewRoute.AcpProvidersAcceptUrlAuth.id(), policy)?
+    b.add(.Post, "/api/v1/providers/auth/start", ProviderPreviewRoute.AuthStart.id(), policy)?
+    b.add(.Post, "/api/v1/providers/auth/respond", ProviderPreviewRoute.AuthRespond.id(), policy)?
+    b.add(.Post, "/api/v1/providers/auth/complete", ProviderPreviewRoute.AuthComplete.id(), policy)?
+    b.add(.Post, "/api/v1/providers/auth/cancel", ProviderPreviewRoute.AuthCancel.id(), policy)?
+    b.add(.Post, "/api/v1/providers/auth/logout", ProviderPreviewRoute.AuthLogout.id(), policy)?
+    b.add(.Post, "/api/v1/providers/install/cancel", ProviderPreviewRoute.InstallCancel.id(), policy)?
+    b.add(.Delete, "/api/v1/providers/install/{id}", ProviderPreviewRoute.InstallDelete.id(), policy)?
 
     // 2. Pure GitHub Source Control Auth (10052..10055)
-    b.add(.Get, "/api/v1/source-control/github/access", ROUTE_W3_GH_ACCESS, policy)?
-    b.add(.Post, "/api/v1/source-control/github/signin/start", ROUTE_W3_GH_SIGNIN_START, policy)?
-    b.add(.Post, "/api/v1/source-control/github/signin/wait", ROUTE_W3_GH_SIGNIN_WAIT, policy)?
-    b.add(.Post, "/api/v1/source-control/github/signin/cancel", ROUTE_W3_GH_SIGNIN_CANCEL, policy)?
+    b.add(.Get, "/api/v1/source-control/github/access", ProviderPreviewRoute.GhAccess.id(), policy)?
+    b.add(.Post, "/api/v1/source-control/github/signin/start", ProviderPreviewRoute.GhSigninStart.id(), policy)?
+    b.add(.Post, "/api/v1/source-control/github/signin/wait", ProviderPreviewRoute.GhSigninWait.id(), policy)?
+    b.add(.Post, "/api/v1/source-control/github/signin/cancel", ProviderPreviewRoute.GhSigninCancel.id(), policy)?
 
     // 3. Preview Browser Sessions (10056..10061)
-    b.add(.Get, "/api/v1/preview/sessions", ROUTE_W3_PREVIEW_SESSIONS_LIST, policy)?
-    b.add(.Post, "/api/v1/preview/sessions", ROUTE_W3_PREVIEW_SESSIONS_CREATE, policy)?
-    b.add(.Patch, "/api/v1/preview/sessions/{id}", ROUTE_W3_PREVIEW_SESSIONS_PATCH, policy)?
-    b.add(.Delete, "/api/v1/preview/sessions/{id}", ROUTE_W3_PREVIEW_SESSIONS_DELETE, policy)?
+    b.add(.Get, "/api/v1/preview/sessions", ProviderPreviewRoute.PreviewSessionsList.id(), policy)?
+    b.add(.Post, "/api/v1/preview/sessions", ProviderPreviewRoute.PreviewSessionsCreate.id(), policy)?
+    b.add(.Patch, "/api/v1/preview/sessions/{id}", ProviderPreviewRoute.PreviewSessionsPatch.id(), policy)?
+    b.add(.Delete, "/api/v1/preview/sessions/{id}", ProviderPreviewRoute.PreviewSessionsDelete.id(), policy)?
     b.add(.Post, "/api/v1/preview/sessions/{id}/action", 10099u32, policy)?
-    b.add(.Post, "/api/v1/preview/profiles/clear", ROUTE_W3_PREVIEW_PROFILES_CLEAR, policy)?
-    b.add(.Post, "/api/v1/preview/status", ROUTE_W3_PREVIEW_STATUS, policy)?
+    b.add(.Post, "/api/v1/preview/profiles/clear", ProviderPreviewRoute.PreviewProfilesClear.id(), policy)?
+    b.add(.Post, "/api/v1/preview/status", ProviderPreviewRoute.PreviewStatus.id(), policy)?
 
     // 4. Server, Process & Observability Diagnostics (10062..10069)
-    b.add(.Get, "/api/v1/server/probe", ROUTE_W3_SERVER_PROBE, policy)?
-    b.add(.Post, "/api/v1/server/client-error", ROUTE_W3_SERVER_CLIENT_ERROR, policy)?
-    b.add(.Get, "/api/v1/server/processes/history", ROUTE_W3_SERVER_PROCESSES_HISTORY, policy)?
-    b.add(.Post, "/api/v1/server/processes/signal", ROUTE_W3_SERVER_PROCESSES_SIGNAL, policy)?
-    b.add(.Post, "/api/v1/server/otlp/check", ROUTE_W3_SERVER_OTLP_CHECK, policy)?
-    b.add(.Post, "/api/v1/server/telemetry-tier", ROUTE_W3_SERVER_TELEMETRY_TIER, policy)?
-    b.add(.Get, "/api/v1/server/runtime-mode-limits", ROUTE_W3_SERVER_RUNTIME_MODE_LIMITS, policy)?
-    b.add(.Get, "/api/v1/server/wrapped-history", ROUTE_W3_SERVER_WRAPPED_HISTORY, policy)?
+    b.add(.Get, "/api/v1/server/probe", ProviderPreviewRoute.ServerProbe.id(), policy)?
+    b.add(.Post, "/api/v1/server/client-error", ProviderPreviewRoute.ServerClientError.id(), policy)?
+    b.add(.Get, "/api/v1/server/processes/history", ProviderPreviewRoute.ServerProcessesHistory.id(), policy)?
+    b.add(.Post, "/api/v1/server/processes/signal", ProviderPreviewRoute.ServerProcessesSignal.id(), policy)?
+    b.add(.Post, "/api/v1/server/otlp/check", ProviderPreviewRoute.ServerOtlpCheck.id(), policy)?
+    b.add(.Post, "/api/v1/server/telemetry-tier", ProviderPreviewRoute.ServerTelemetryTier.id(), policy)?
+    b.add(.Get, "/api/v1/server/runtime-mode-limits", ProviderPreviewRoute.ServerRuntimeModeLimits.id(), policy)?
+    b.add(.Get, "/api/v1/server/wrapped-history", ProviderPreviewRoute.ServerWrappedHistory.id(), policy)?
 }
 
 /// Dispatches a matched Wave 3B route, returning `.Some(response)` when `route_id` belongs to this module, or `.None` otherwise.
@@ -1877,48 +1942,50 @@ pub fn dispatch_wave3_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
-    if route_id >= ROUTE_W3_PREVIEW_SESSIONS_LIST && route_id <= ROUTE_W3_PREVIEW_STATUS {
+    if route_id >= ProviderPreviewRoute.PreviewSessionsList.id() && route_id <= ProviderPreviewRoute.PreviewStatus.id() {
         if !check_builtin_module_enabled(fx, "preview") {
             return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'preview' is disabled"))
         }
     }
-    if route_id == ROUTE_W3_SERVER_OTLP_CHECK || route_id == ROUTE_W3_SERVER_TELEMETRY_TIER {
+    if route_id == ProviderPreviewRoute.ServerOtlpCheck.id() || route_id == ProviderPreviewRoute.ServerTelemetryTier.id() {
         if !check_builtin_module_enabled(fx, "telemetry") {
             return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'telemetry' is disabled"))
         }
     }
-    match route_id {
-        ROUTE_W3_ACP_PROVIDERS_LIST => .Some(handle_w3_acp_providers_list(fx))
-        ROUTE_W3_ACP_PROVIDERS_SAVE => .Some(handle_w3_acp_providers_save(fx, req))
-        ROUTE_W3_ACP_PROVIDERS_DELETE => .Some(handle_w3_acp_providers_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_W3_ACP_PROVIDERS_LOGOUT => .Some(handle_w3_acp_providers_logout(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_W3_ACP_PROVIDERS_ACCEPT_URL_AUTH => .Some(handle_w3_acp_providers_accept_url_auth(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_W3_AUTH_START => .Some(handle_w3_auth_start(fx, req))
-        ROUTE_W3_AUTH_RESPOND => .Some(handle_w3_auth_respond(fx, req))
-        ROUTE_W3_AUTH_COMPLETE => .Some(handle_w3_auth_complete(fx, req))
-        ROUTE_W3_AUTH_CANCEL => .Some(handle_w3_auth_cancel(fx, req))
-        ROUTE_W3_AUTH_LOGOUT => .Some(handle_w3_auth_logout(fx, req))
-        ROUTE_W3_INSTALL_CANCEL => .Some(handle_w3_install_cancel(fx, req))
-        ROUTE_W3_INSTALL_DELETE => .Some(handle_w3_install_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_W3_GH_ACCESS => .Some(handle_w3_gh_access(fx))
-        ROUTE_W3_GH_SIGNIN_START => .Some(handle_w3_gh_signin_start(fx, req))
-        ROUTE_W3_GH_SIGNIN_WAIT => .Some(handle_w3_gh_signin_wait(fx, req))
-        ROUTE_W3_GH_SIGNIN_CANCEL => .Some(handle_w3_gh_signin_cancel(fx, req))
-        ROUTE_W3_PREVIEW_SESSIONS_LIST => .Some(handle_w3_preview_sessions_list(fx))
-        ROUTE_W3_PREVIEW_SESSIONS_CREATE => .Some(handle_w3_preview_sessions_create(fx, req))
-        ROUTE_W3_PREVIEW_SESSIONS_PATCH => .Some(handle_w3_preview_sessions_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_W3_PREVIEW_SESSIONS_DELETE => .Some(handle_w3_preview_sessions_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
-        10099u32 => .Some(handle_w3_preview_session_action(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_W3_PREVIEW_PROFILES_CLEAR => .Some(handle_w3_preview_profiles_clear(fx))
-        ROUTE_W3_PREVIEW_STATUS => .Some(handle_w3_preview_status(fx, req))
-        ROUTE_W3_SERVER_PROBE => .Some(handle_w3_server_probe())
-        ROUTE_W3_SERVER_CLIENT_ERROR => .Some(handle_w3_server_client_error(fx, req))
-        ROUTE_W3_SERVER_PROCESSES_HISTORY => .Some(handle_w3_server_processes_history(fx))
-        ROUTE_W3_SERVER_PROCESSES_SIGNAL => .Some(handle_w3_server_processes_signal(fx, req))
-        ROUTE_W3_SERVER_OTLP_CHECK => .Some(handle_w3_server_otlp_check(req))
-        ROUTE_W3_SERVER_TELEMETRY_TIER => .Some(handle_w3_server_telemetry_tier(fx, req))
-        ROUTE_W3_SERVER_RUNTIME_MODE_LIMITS => .Some(handle_w3_server_runtime_mode_limits(fx))
-        ROUTE_W3_SERVER_WRAPPED_HISTORY => .Some(handle_w3_server_wrapped_history(fx))
-        _ => .None
+    if route_id == 10099u32 {
+        return .Some(handle_w3_preview_session_action(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+    }
+    let .Some(route) = ProviderPreviewRoute.from_id(route_id) else { return .None }
+    match route {
+        .AcpProvidersList => .Some(handle_w3_acp_providers_list(fx))
+        .AcpProvidersSave => .Some(handle_w3_acp_providers_save(fx, req))
+        .AcpProvidersDelete => .Some(handle_w3_acp_providers_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .AcpProvidersLogout => .Some(handle_w3_acp_providers_logout(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .AcpProvidersAcceptUrlAuth => .Some(handle_w3_acp_providers_accept_url_auth(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .AuthStart => .Some(handle_w3_auth_start(fx, req))
+        .AuthRespond => .Some(handle_w3_auth_respond(fx, req))
+        .AuthComplete => .Some(handle_w3_auth_complete(fx, req))
+        .AuthCancel => .Some(handle_w3_auth_cancel(fx, req))
+        .AuthLogout => .Some(handle_w3_auth_logout(fx, req))
+        .InstallCancel => .Some(handle_w3_install_cancel(fx, req))
+        .InstallDelete => .Some(handle_w3_install_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .GhAccess => .Some(handle_w3_gh_access(fx))
+        .GhSigninStart => .Some(handle_w3_gh_signin_start(fx, req))
+        .GhSigninWait => .Some(handle_w3_gh_signin_wait(fx, req))
+        .GhSigninCancel => .Some(handle_w3_gh_signin_cancel(fx, req))
+        .PreviewSessionsList => .Some(handle_w3_preview_sessions_list(fx))
+        .PreviewSessionsCreate => .Some(handle_w3_preview_sessions_create(fx, req))
+        .PreviewSessionsPatch => .Some(handle_w3_preview_sessions_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .PreviewSessionsDelete => .Some(handle_w3_preview_sessions_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .PreviewProfilesClear => .Some(handle_w3_preview_profiles_clear(fx))
+        .PreviewStatus => .Some(handle_w3_preview_status(fx, req))
+        .ServerProbe => .Some(handle_w3_server_probe())
+        .ServerClientError => .Some(handle_w3_server_client_error(fx, req))
+        .ServerProcessesHistory => .Some(handle_w3_server_processes_history(fx))
+        .ServerProcessesSignal => .Some(handle_w3_server_processes_signal(fx, req))
+        .ServerOtlpCheck => .Some(handle_w3_server_otlp_check(req))
+        .ServerTelemetryTier => .Some(handle_w3_server_telemetry_tier(fx, req))
+        .ServerRuntimeModeLimits => .Some(handle_w3_server_runtime_mode_limits(fx))
+        .ServerWrappedHistory => .Some(handle_w3_server_wrapped_history(fx))
     }
 }

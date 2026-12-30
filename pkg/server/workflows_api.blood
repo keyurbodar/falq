@@ -262,6 +262,267 @@ priv fn wf_is_durable_step_kind(kind: str) -> bool {
     k == "step" || k == "wait" || k == "agent" || k == "ask" || k == "sleep" || k == "queue" || k == "subworkflow"
 }
 
+@derive(std.Json)
+priv struct WfProgressStepWire {
+    name: str
+    kind: str
+    status: str
+    @std.Json(rename: "startedAt")
+    started_at: str
+}
+
+@derive(std.Json)
+priv struct WfProgressWire {
+    done: i64
+    failed: i64
+    step: Option<WfProgressStepWire> = .None
+}
+
+@derive(std.Json)
+priv struct WfRunWire {
+    @std.Json(rename: "runId")
+    run_id_camel: str
+    run_id: str
+    id: str
+    workflow: str
+    name: str
+    version: i64
+    title: str
+    status: str
+    detail: Option<str> = .None
+    result: std.json.Value = .Null
+    pauses: i64
+    retired: bool
+    @std.Json(rename: "resumesAt")
+    resumes_at: Option<str> = .None
+    @std.Json(rename: "parentRunId")
+    parent_run_id: Option<str> = .None
+    @std.Json(rename: "parentStep")
+    parent_step: Option<str> = .None
+    @std.Json(omit_empty)
+    tags: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    subject: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    progress: Option<WfProgressWire> = .None
+    @std.Json(rename: "startedAt")
+    started_at: str
+    @std.Json(rename: "updatedAt")
+    updated_at: str
+    @std.Json(rename: "endedAt")
+    ended_at: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct WfStepWire {
+    name: str
+    kind: str
+    status: str
+    attempts: i64
+    detail: Option<str> = .None
+    @std.Json(rename: "threadId")
+    thread_id: Option<str> = .None
+    @std.Json(rename: "environmentId")
+    environment_id: Option<str> = .None
+    result: std.json.Value = .Null
+    said: Option<str> = .None
+    @std.Json(rename: "startedAt")
+    started_at: str
+    @std.Json(rename: "endedAt")
+    ended_at: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct WfQuestionThreadWire {
+    @std.Json(rename: "threadId")
+    thread_id: str
+    @std.Json(rename: "environmentId")
+    environment_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct WfQuestionWire {
+    @std.Json(rename: "runId")
+    run_id_camel: str
+    run_id: str
+    name: str
+    token: str
+    kind: str
+    request: std.json.Value = .Null
+    @std.Json(rename: "askedAt")
+    asked_at: str
+    thread: Option<WfQuestionThreadWire> = .None
+}
+
+@derive(std.Json)
+priv struct WfRunDetailReply {
+    ok: bool = true
+    run: WfRunWire
+    steps: Vec<WfStepWire>
+    questions: Vec<WfQuestionWire>
+    children: Vec<WfRunWire>
+    references: Vec<std.json.Value> = []
+}
+
+@derive(std.Json)
+priv struct WfDefSummaryWire {
+    name: str
+    version: i64
+    triggers: Vec<str>
+}
+
+@derive(std.Json)
+priv struct WfListCountsWire {
+    total: i64
+    running: i64
+    waiting: i64
+    completed: i64
+    failed: i64
+    @std.Json(rename: "needsYou")
+    needs_you_camel: i64
+    needs_you: i64
+    active: i64
+}
+
+@derive(std.Json)
+priv struct WfDefinitionMetaWire {
+    revision: i64 = 1i64
+    problem: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct WfListReply {
+    ok: bool = true
+    workflows: Vec<std.json.Value>
+    runs: Vec<WfRunWire>
+    questions: Vec<WfQuestionWire>
+    counts: WfListCountsWire
+    definition: WfDefinitionMetaWire = WfDefinitionMetaWire {}
+}
+
+@derive(std.Json)
+priv struct WfRunsListReply {
+    ok: bool = true
+    runs: Vec<WfRunWire>
+    questions: Vec<WfQuestionWire>
+}
+
+@derive(std.Json)
+priv struct WfSignalAnswerPayload {
+    choice: str
+    answer: str
+    @std.Json(omit_empty)
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct WfConditionStateWire {
+    exit_code: i64
+    condition_met: bool
+    output: str
+}
+
+priv fn wf_parse_json_or_null(raw: str) -> std.json.Value {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Null }
+    (try std.json.Value.parse(trimmed)).ok() ?? .Null
+}
+
+priv fn wf_to_run_wire(r: store.WfRunRow, steps: [store.WfStepRow]) -> WfRunWire {
+    let tags_val = wf_parse_json_or_null(r.tags_json)
+    let tags_opt: Option<std.json.Value> = if tags_val.is_array() { .Some(tags_val) } else { .None }
+    let subj_val = wf_parse_json_or_null(r.subject_json)
+    let subj_opt: Option<std.json.Value> = if subj_val.is_object() { .Some(subj_val) } else { .None }
+    let progress_opt: Option<WfProgressWire> = if !steps.is_empty() {
+        let done = 0i64
+        let failed = 0i64
+        let active_idx: Option<u64> = .None
+        for i in 0u64..steps.len() {
+            if steps[i].status == "completed" {
+                done += 1i64
+            } else if steps[i].status == "failed" {
+                failed += 1i64
+                active_idx = .Some(i)
+            } else if steps[i].status == "running" {
+                active_idx = .Some(i)
+            }
+        }
+        let step_wire: Option<WfProgressStepWire> = if active_idx is .Some(idx) {
+            let cur = steps[idx]
+            .Some(WfProgressStepWire {
+                name: cur.step_name.clone(),
+                kind: cur.kind.clone(),
+                status: cur.status.clone(),
+                started_at: if cur.started_at_ms > 0i64 { workflows.format_iso_ms(cur.started_at_ms) } else { workflows.format_iso_ms(r.started_at_ms) },
+            })
+        } else {
+            .None
+        }
+        .Some(WfProgressWire { done: done, failed: failed, step: step_wire })
+    } else {
+        .None
+    }
+    WfRunWire {
+        run_id_camel: r.run_id.clone(),
+        run_id: r.run_id.clone(),
+        id: r.run_id.clone(),
+        workflow: r.workflow.clone(),
+        name: r.workflow.clone(),
+        version: r.version,
+        title: if r.title.is_empty() { r.workflow.clone() } else { r.title.clone() },
+        status: r.status.clone(),
+        detail: if r.detail.is_empty() { .None } else { .Some(r.detail.clone()) },
+        result: wf_parse_json_or_null(r.result_json),
+        pauses: r.pauses,
+        retired: r.retired,
+        resumes_at: if r.resumes_at_ms > 0i64 { .Some(workflows.format_iso_ms(r.resumes_at_ms)) } else { .None },
+        parent_run_id: if r.parent_run_id.is_empty() { .None } else { .Some(r.parent_run_id.clone()) },
+        parent_step: if r.parent_step.is_empty() { .None } else { .Some(r.parent_step.clone()) },
+        tags: tags_opt,
+        subject: subj_opt,
+        progress: progress_opt,
+        started_at: workflows.format_iso_ms(r.started_at_ms),
+        updated_at: workflows.format_iso_ms(r.updated_at_ms),
+        ended_at: if r.ended_at_ms > 0i64 { .Some(workflows.format_iso_ms(r.ended_at_ms)) } else { .None },
+    }
+}
+
+priv fn wf_to_step_wire(s: store.WfStepRow) -> WfStepWire {
+    WfStepWire {
+        name: s.step_name.clone(),
+        kind: s.kind.clone(),
+        status: s.status.clone(),
+        attempts: s.attempts,
+        detail: if s.detail.is_empty() { .None } else { .Some(s.detail.clone()) },
+        thread_id: if s.thread_id.is_empty() { .None } else { .Some(s.thread_id.clone()) },
+        environment_id: if s.environment_id.is_empty() { .None } else { .Some(s.environment_id.clone()) },
+        result: wf_parse_json_or_null(s.result_json),
+        said: if s.said.is_empty() { .None } else { .Some(s.said.clone()) },
+        started_at: workflows.format_iso_ms(s.started_at_ms),
+        ended_at: if s.ended_at_ms > 0i64 { .Some(workflows.format_iso_ms(s.ended_at_ms)) } else { .None },
+    }
+}
+
+priv fn wf_to_question_wire(q: store.WfDeferredRow) -> WfQuestionWire {
+    WfQuestionWire {
+        run_id_camel: q.run_id.clone(),
+        run_id: q.run_id.clone(),
+        name: q.deferred_name.clone(),
+        token: q.token.clone(),
+        kind: q.kind.clone(),
+        request: wf_parse_json_or_null(q.request_json),
+        asked_at: workflows.format_iso_ms(q.asked_at_ms),
+        thread: if q.thread_id.is_empty() {
+            .None
+        } else {
+            .Some(WfQuestionThreadWire {
+                thread_id: q.thread_id.clone(),
+                environment_id: if q.environment_id.is_empty() { .None } else { .Some(q.environment_id.clone()) },
+            })
+        },
+    }
+}
+
 priv fn wf_build_run_detail_json(fx: FalqRuntime, run: store.WfRunRow) -> str needs { store.FalqDb, std.sys.Fs } {
     let (steps, questions, children) = store.run_store< (Vec<store.WfStepRow>, Vec<store.WfDeferredRow>, Vec<store.WfRunRow>)>(fx.db) { mut s =>
         let st = (try s.wf_list_steps(run.run_id)).ok() ?? []
@@ -275,34 +536,15 @@ priv fn wf_build_run_detail_json(fx: FalqRuntime, run: store.WfRunRow) -> str ne
         let ch = (try s.wf_list_child_runs(run.run_id)).ok() ?? []
         (st, run_q, ch)
     }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.key("run")
-    wf_write_run_json(mut w, run, steps.view_of())
-    w.key("steps")
-    w.begin_array()
-    for st in steps {
-        wf_write_step_json(mut w, st)
-    }
-    w.end_array()
-    w.key("questions")
-    w.begin_array()
-    for q in questions {
-        wf_write_question_json(mut w, q)
-    }
-    w.end_array()
-    w.key("children")
-    w.begin_array()
-    for c in children {
-        wf_write_run_json(mut w, c, [])
-    }
-    w.end_array()
-    w.key("references")
-    w.begin_array()
-    w.end_array()
-    w.end_object()
-    w.finish()
+    let step_wires: Vec<WfStepWire> = [wf_to_step_wire(st) for st in steps]
+    let question_wires: Vec<WfQuestionWire> = [wf_to_question_wire(q) for q in questions]
+    let child_wires: Vec<WfRunWire> = [wf_to_run_wire(c, []) for c in children]
+    std.json.encode(WfRunDetailReply {
+        run: wf_to_run_wire(run, steps.view_of()),
+        steps: step_wires,
+        questions: question_wires,
+        children: child_wires,
+    })
 }
 
 priv fn wf_load_def_spec_by_name(
@@ -479,58 +721,44 @@ pub fn handle_workflows_list(
         }
     }
 
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.key("workflows")
+    let wf_vals: Vec<std.json.Value> = []
     if !legacy_rows.is_empty() {
-        w.value(legacy_rows)
-    } else {
-        w.begin_array()
-        for sp in def_specs {
-            w.begin_object()
-            w.field_str("name", sp.name)
-            w.field_i64("version", sp.version)
-            w.key("triggers")
-            w.value(sp.triggers)
-            w.end_object()
+        for lr in legacy_rows {
+            if (try std.json.Value.parse(std.json.encode(lr))) is .Ok(v) {
+                wf_vals.push(v)
+            }
         }
-        w.end_array()
+    } else {
+        for sp in def_specs {
+            let summary = WfDefSummaryWire { name: sp.name.clone(), version: sp.version, triggers: sp.triggers.clone() }
+            if (try std.json.Value.parse(std.json.encode(summary))) is .Ok(v) {
+                wf_vals.push(v)
+            }
+        }
     }
-    w.key("runs")
-    w.begin_array()
+    let run_wires: Vec<WfRunWire> = []
     for r in durable_runs {
         let st = store.run_store< Vec<store.WfStepRow>>(fx.db) { mut s =>
             (try s.wf_list_steps(r.run_id)).ok() ?? []
         }
-        wf_write_run_json(mut w, r, st.view_of())
+        run_wires.push(wf_to_run_wire(r, st.view_of()))
     }
-    w.end_array()
-    w.key("questions")
-    w.begin_array()
-    for q in open_questions {
-        wf_write_question_json(mut w, q)
-    }
-    w.end_array()
-    w.key("counts")
-    w.begin_object()
-    w.field_i64("total", total)
-    w.field_i64("running", running)
-    w.field_i64("waiting", waiting)
-    w.field_i64("completed", completed)
-    w.field_i64("failed", failed)
-    w.field_i64("needsYou", needs_you)
-    w.field_i64("needs_you", needs_you)
-    w.field_i64("active", active)
-    w.end_object()
-    w.key("definition")
-    w.begin_object()
-    w.field_i64("revision", 1i64)
-    w.key("problem")
-    w.null()
-    w.end_object()
-    w.end_object()
-    wf_raw_json_response(200u16, w.finish())
+    let question_wires: Vec<WfQuestionWire> = [wf_to_question_wire(q) for q in open_questions]
+    wf_raw_json_response(200u16, std.json.encode(WfListReply {
+        workflows: wf_vals,
+        runs: run_wires,
+        questions: question_wires,
+        counts: WfListCountsWire {
+            total: total,
+            running: running,
+            waiting: waiting,
+            completed: completed,
+            failed: failed,
+            needs_you_camel: needs_you,
+            needs_you: needs_you,
+            active: active,
+        },
+    }))
 }
 
 /// `GET /api/v1/workflows/counts`: returns aggregate workflow status counts across durable `wf_runs` and legacy rows.
@@ -867,17 +1095,10 @@ pub fn handle_workflows_answer(
             }
             .None => "ok"
         }
-        let aw = std.json.Writer.new()
-        aw.begin_object()
-        aw.field_str("choice", choice)
-        aw.field_str("answer", choice)
-        if !reason.is_empty() {
-            aw.field_str("reason", reason)
-        }
-        aw.end_object()
+        let exit_json = std.json.encode(WfSignalAnswerPayload { choice: choice.clone(), answer: choice, reason: reason })
         return match wf_resolve_signal_and_advance(fx, clean_id, def_name, WfSignalResolution {
             exit_status: exit_status,
-            exit_json: aw.finish(),
+            exit_json: exit_json,
         }) {
             .Ok(run) => wf_raw_json_response(200u16, wf_build_run_detail_json(fx, run))
             .Err(msg) => http.Response.error_json(409u16, "workflow_answer_error", msg)
@@ -1173,13 +1394,11 @@ priv fn evaluate_stateful_routine_and_record(
     let failed = exit_code != 0i64 && std.text.ascii_lower_str(input.condition_op.trim()) != "exit_nonzero"
     let status = if failed { "failed" } else if condition_met { "matched" } else { "ok" }
 
-    let sw = std.json.Writer.new()
-    sw.begin_object()
-    sw.field_i64("exit_code", exit_code)
-    sw.field_bool("condition_met", condition_met)
-    sw.field_str("output", stdout_text.trim())
-    sw.end_object()
-    let next_state_json = sw.finish()
+    let next_state_json = std.json.encode(WfConditionStateWire {
+        exit_code: exit_code,
+        condition_met: condition_met,
+        output: stdout_text.trim(),
+    })
 
     let summary = if failed {
         if !stderr_text.trim().is_empty() { stderr_text.trim() } else { "condition command exited with code ${exit_code}" }
@@ -1709,28 +1928,20 @@ pub fn handle_workflows_about_post(
             matched_runs.push(r.clone())
         }
     }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.key("runs")
-    w.begin_array()
+    let run_wires: Vec<WfRunWire> = []
     for r in matched_runs {
         let st = store.run_store< Vec<store.WfStepRow>>(fx.db) { mut s =>
             (try s.wf_list_steps(r.run_id)).ok() ?? []
         }
-        wf_write_run_json(mut w, r, st.view_of())
+        run_wires.push(wf_to_run_wire(r, st.view_of()))
     }
-    w.end_array()
-    w.key("questions")
-    w.begin_array()
+    let question_wires: Vec<WfQuestionWire> = []
     for q in questions {
         if !has_filter || matched_ids.contains(q.run_id) {
-            wf_write_question_json(mut w, q)
+            question_wires.push(wf_to_question_wire(q))
         }
     }
-    w.end_array()
-    w.end_object()
-    wf_raw_json_response(200u16, w.finish())
+    wf_raw_json_response(200u16, std.json.encode(WfRunsListReply { runs: run_wires, questions: question_wires }))
 }
 
 /// `GET /api/v1/workflows/definitions`: scans `<data_dir>/workflows` and optional `?cwd=.../.falq/workflows`,

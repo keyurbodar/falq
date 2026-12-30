@@ -9,35 +9,100 @@
 ///    `<20 ms` hot reload), and sub-millisecond native Blood `pkg/lua` Code Mode with credit-window DoS protection.
 namespace server
 
-priv const ROUTE_LIVE_STATS: u32 = 10100u32
-priv const ROUTE_LIVE_VIEWS_POST: u32 = 10101u32
-priv const ROUTE_LIVE_VIEWS_DELETE: u32 = 10102u32
-priv const ROUTE_LIVE_CATCHUP: u32 = 10103u32
+priv enum LiveExtRoute {
+    LiveStats,
+    LiveViewsPost,
+    LiveViewsDelete,
+    LiveCatchup,
+    DurableTasksPost,
+    DurableTasksGet,
+    DurableTaskSignal,
+    DurableTasksTick,
+    ExtModulesGet,
+    ExtModuleToggle,
+    ExtPluginSchema,
+    ExtPluginTableList,
+    ExtPluginTableUpsert,
+    ExtPluginTableDelete,
+    ExtPluginPrefsGet,
+    ExtPluginPrefsPatch,
+    ExtPluginHotReload,
+    ExtPluginAction,
+    ExtCodemodeLua,
+    ExtHostHealth,
+    ExtSourcesGet,
+    ExtSourcesInstall,
+    ExtSourcesUpdate,
+    ExtSourcesDocs,
+    ExtServicesUse,
+    ExtPluginCall,
+    ExtServicesList,
+}
 
-priv const ROUTE_DURABLE_TASKS_POST: u32 = 10104u32
-priv const ROUTE_DURABLE_TASKS_GET: u32 = 10105u32
-priv const ROUTE_DURABLE_TASK_SIGNAL: u32 = 10106u32
-priv const ROUTE_DURABLE_TASKS_TICK: u32 = 10107u32
+pub fn LiveExtRoute.id(r: LiveExtRoute) -> u32 {
+    match r {
+        .LiveStats => 10100u32
+        .LiveViewsPost => 10101u32
+        .LiveViewsDelete => 10102u32
+        .LiveCatchup => 10103u32
+        .DurableTasksPost => 10104u32
+        .DurableTasksGet => 10105u32
+        .DurableTaskSignal => 10106u32
+        .DurableTasksTick => 10107u32
+        .ExtModulesGet => 10108u32
+        .ExtModuleToggle => 10109u32
+        .ExtPluginSchema => 10110u32
+        .ExtPluginTableList => 10111u32
+        .ExtPluginTableUpsert => 10112u32
+        .ExtPluginTableDelete => 10113u32
+        .ExtPluginPrefsGet => 10114u32
+        .ExtPluginPrefsPatch => 10115u32
+        .ExtPluginHotReload => 10116u32
+        .ExtPluginAction => 10117u32
+        .ExtCodemodeLua => 10118u32
+        .ExtHostHealth => 10119u32
+        .ExtSourcesGet => 10120u32
+        .ExtSourcesInstall => 10121u32
+        .ExtSourcesUpdate => 10122u32
+        .ExtSourcesDocs => 10123u32
+        .ExtServicesUse => 10124u32
+        .ExtPluginCall => 10125u32
+        .ExtServicesList => 10126u32
+    }
+}
 
-priv const ROUTE_EXT_MODULES_GET: u32 = 10108u32
-priv const ROUTE_EXT_MODULE_TOGGLE: u32 = 10109u32
-priv const ROUTE_EXT_PLUGIN_SCHEMA: u32 = 10110u32
-priv const ROUTE_EXT_PLUGIN_TABLE_LIST: u32 = 10111u32
-priv const ROUTE_EXT_PLUGIN_TABLE_UPSERT: u32 = 10112u32
-priv const ROUTE_EXT_PLUGIN_TABLE_DELETE: u32 = 10113u32
-priv const ROUTE_EXT_PLUGIN_PREFS_GET: u32 = 10114u32
-priv const ROUTE_EXT_PLUGIN_PREFS_PATCH: u32 = 10115u32
-priv const ROUTE_EXT_PLUGIN_HOT_RELOAD: u32 = 10116u32
-priv const ROUTE_EXT_PLUGIN_ACTION: u32 = 10117u32
-priv const ROUTE_EXT_CODEMODE_LUA: u32 = 10118u32
-priv const ROUTE_EXT_HOST_HEALTH: u32 = 10119u32
-priv const ROUTE_EXT_SOURCES_GET: u32 = 10120u32
-priv const ROUTE_EXT_SOURCES_INSTALL: u32 = 10121u32
-priv const ROUTE_EXT_SOURCES_UPDATE: u32 = 10122u32
-priv const ROUTE_EXT_SOURCES_DOCS: u32 = 10123u32
-priv const ROUTE_EXT_SERVICES_USE: u32 = 10124u32
-priv const ROUTE_EXT_PLUGIN_CALL: u32 = 10125u32
-priv const ROUTE_EXT_SERVICES_LIST: u32 = 10126u32
+pub fn LiveExtRoute.from_id(id: u32) -> Option<LiveExtRoute> {
+    match id {
+        10100u32 => .Some(.LiveStats)
+        10101u32 => .Some(.LiveViewsPost)
+        10102u32 => .Some(.LiveViewsDelete)
+        10103u32 => .Some(.LiveCatchup)
+        10104u32 => .Some(.DurableTasksPost)
+        10105u32 => .Some(.DurableTasksGet)
+        10106u32 => .Some(.DurableTaskSignal)
+        10107u32 => .Some(.DurableTasksTick)
+        10108u32 => .Some(.ExtModulesGet)
+        10109u32 => .Some(.ExtModuleToggle)
+        10110u32 => .Some(.ExtPluginSchema)
+        10111u32 => .Some(.ExtPluginTableList)
+        10112u32 => .Some(.ExtPluginTableUpsert)
+        10113u32 => .Some(.ExtPluginTableDelete)
+        10114u32 => .Some(.ExtPluginPrefsGet)
+        10115u32 => .Some(.ExtPluginPrefsPatch)
+        10116u32 => .Some(.ExtPluginHotReload)
+        10117u32 => .Some(.ExtPluginAction)
+        10118u32 => .Some(.ExtCodemodeLua)
+        10119u32 => .Some(.ExtHostHealth)
+        10120u32 => .Some(.ExtSourcesGet)
+        10121u32 => .Some(.ExtSourcesInstall)
+        10122u32 => .Some(.ExtSourcesUpdate)
+        10123u32 => .Some(.ExtSourcesDocs)
+        10124u32 => .Some(.ExtServicesUse)
+        10125u32 => .Some(.ExtPluginCall)
+        10126u32 => .Some(.ExtServicesList)
+        _ => .None
+    }
+}
 
 priv const EXT_SOURCES_META_KEY: str = "ext_sources_json"
 priv const EXT_SERVICE_CHOICES_META_KEY: str = "ext_service_choices_json"
@@ -1055,12 +1120,11 @@ priv fn handle_ext_plugin_hot_reload(fx: FalqRuntime, raw_plugin: str, req: http
         .Ok(p) => p
         .Err(why) => return http.Response.error_json(403u16, "untrusted_plugin_path", why)
     }
-    let pw = std.json.Writer.new()
-    pw.begin_object()
-    pw.field_str("plugin_id", pid)
-    pw.field_str("entry", confined_entry)
-    pw.end_object()
-    match call_bun_plugin_host(fx, "reload_plugin", pw.finish()) {
+    let reload_payload = std.json.encode(zlp_json_obj(
+        ["plugin_id", "entry"],
+        [.Str { value: pid.clone() }, .Str { value: confined_entry }],
+    ))
+    match call_bun_plugin_host(fx, "reload_plugin", reload_payload) {
         .Err(msg) => http.Response.error_json(502u16, "bun_host_error", msg)
         .Ok(raw_reply) => {
             if (try std.json.Value.parse(raw_reply)) is .Ok(v) {
@@ -1143,13 +1207,14 @@ priv fn handle_ext_plugin_action(
     let prefs_rows = store.run_store< Vec<store.ExtPluginPrefRow>>(fx.db) { mut s =>
         s.list_ext_plugin_prefs(pid) ?? []
     }
-    let prefs_w = std.json.Writer.new()
-    prefs_w.begin_object()
+    let prefs_keys: Vec<str> = []
+    let prefs_vals: Vec<std.json.Value> = []
     for pr in prefs_rows {
-        prefs_w.key(pr.pref_key)
-        let _ = (try prefs_w.raw(pr.value_json)).is_ok()
+        let v = (try std.json.Value.parse(pr.value_json)).ok() ?? .Null
+        prefs_keys.push(pr.pref_key.clone())
+        prefs_vals.push(v)
     }
-    prefs_w.end_object()
+    let prefs_json = std.json.encode(zlp_json_obj(prefs_keys.view_of(), prefs_vals.view_of()))
 
     // Snapshot existing rows of all declared plugin tables so `ctx.table(name).rows()` and `ctx.db.get`/`patch` work live!
     let schema_opt = lock_state<ext.PluginSchemaRegistry, Option<ext.PluginSchemaDecl>>(fx.plugin_schemas) { mut r => r.get(pid) }
@@ -1161,30 +1226,26 @@ priv fn handle_ext_plugin_action(
         }
         .None => []
     }
-    let rows_w = std.json.Writer.new()
-    rows_w.begin_object()
+    let rows_keys: Vec<str> = []
+    let rows_vals: Vec<std.json.Value> = []
     if !declared_tables.is_empty() {
         store.run_store< ()>(fx.db) { mut s =>
             for tname in declared_tables {
                 let db_rows = s.list_ext_plugin_rows(pid, tname, 500i64) ?? []
-                rows_w.key(tname)
-                let _ = (try rows_w.raw(std.json.encode(db_rows))).is_ok()
+                let v = (try std.json.Value.parse(std.json.encode(db_rows))).ok() ?? .Null
+                rows_keys.push(tname.clone())
+                rows_vals.push(v)
             }
         }
     }
-    rows_w.end_object()
+    let rows_json = std.json.encode(zlp_json_obj(rows_keys.view_of(), rows_vals.view_of()))
 
-    let pw = std.json.Writer.new()
-    pw.begin_object()
-    pw.field_str("plugin_id", pid)
-    pw.field_str("action", act)
-    pw.field_str("entry", entry)
-    pw.field_str("args_json", args_json)
-    pw.field_str("prefs_json", prefs_w.finish())
-    pw.field_str("rows_json", rows_w.finish())
-    pw.end_object()
+    let invoke_payload = std.json.encode(zlp_json_obj(
+        ["plugin_id", "action", "entry", "args_json", "prefs_json", "rows_json"],
+        [.Str { value: pid.clone() }, .Str { value: act.clone() }, .Str { value: entry }, .Str { value: args_json }, .Str { value: prefs_json }, .Str { value: rows_json }],
+    ))
 
-    let raw_reply = match call_bun_plugin_host(fx, "invoke_action", pw.finish()) {
+    let raw_reply = match call_bun_plugin_host(fx, "invoke_action", invoke_payload) {
         .Ok(r) => r
         .Err(msg) => return http.Response.error_json(502u16, "bun_host_error", msg)
     }
@@ -1357,16 +1418,11 @@ priv layer FalqCodeModeDispatch(fx: FalqRuntime): ext.CodeModeDispatch needs { s
                     .Some(d) => d.entry.clone()
                     .None => ""
                 }
-                let pw = std.json.Writer.new()
-                pw.begin_object()
-                pw.field_str("plugin_id", pid)
-                pw.field_str("action", act)
-                pw.field_str("entry", entry)
-                pw.field_str("args_json", raw_args)
-                pw.field_str("prefs_json", "{}")
-                pw.field_str("rows_json", "{}")
-                pw.end_object()
-                match call_bun_plugin_host(fx, "invoke_action", pw.finish()) {
+                let invoke_payload = std.json.encode(zlp_json_obj(
+                    ["plugin_id", "action", "entry", "args_json", "prefs_json", "rows_json"],
+                    [.Str { value: pid }, .Str { value: act }, .Str { value: entry }, .Str { value: raw_args.clone() }, .Str { value: "{}" }, .Str { value: "{}" }],
+                ))
+                match call_bun_plugin_host(fx, "invoke_action", invoke_payload) {
                     .Ok(r) => r
                     .Err(e) => "{\"error\":${std.json.encode(e)}}"
                 }
@@ -1620,35 +1676,35 @@ priv fn handle_ext_sources_docs(fx: FalqRuntime, raw_id: str) -> http.Response n
 // ---- Router Registration & Dispatch ----
 
 pub fn add_live_ext_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Get, "/api/v1/live/stats", ROUTE_LIVE_STATS, policy)?
-    b.add(.Post, "/api/v1/live/views", ROUTE_LIVE_VIEWS_POST, policy)?
-    b.add(.Delete, "/api/v1/live/views/{id}", ROUTE_LIVE_VIEWS_DELETE, policy)?
-    b.add(.Get, "/api/v1/live/catchup", ROUTE_LIVE_CATCHUP, policy)?
+    b.add(.Get, "/api/v1/live/stats", LiveExtRoute.LiveStats.id(), policy)?
+    b.add(.Post, "/api/v1/live/views", LiveExtRoute.LiveViewsPost.id(), policy)?
+    b.add(.Delete, "/api/v1/live/views/{id}", LiveExtRoute.LiveViewsDelete.id(), policy)?
+    b.add(.Get, "/api/v1/live/catchup", LiveExtRoute.LiveCatchup.id(), policy)?
 
-    b.add(.Post, "/api/v1/durable/tasks", ROUTE_DURABLE_TASKS_POST, policy)?
-    b.add(.Get, "/api/v1/durable/tasks", ROUTE_DURABLE_TASKS_GET, policy)?
-    b.add(.Post, "/api/v1/durable/tasks/tick", ROUTE_DURABLE_TASKS_TICK, policy)?
-    b.add(.Post, "/api/v1/durable/tasks/{id}/signal", ROUTE_DURABLE_TASK_SIGNAL, policy)?
+    b.add(.Post, "/api/v1/durable/tasks", LiveExtRoute.DurableTasksPost.id(), policy)?
+    b.add(.Get, "/api/v1/durable/tasks", LiveExtRoute.DurableTasksGet.id(), policy)?
+    b.add(.Post, "/api/v1/durable/tasks/tick", LiveExtRoute.DurableTasksTick.id(), policy)?
+    b.add(.Post, "/api/v1/durable/tasks/{id}/signal", LiveExtRoute.DurableTaskSignal.id(), policy)?
 
-    b.add(.Get, "/api/v1/ext/modules", ROUTE_EXT_MODULES_GET, policy)?
-    b.add(.Post, "/api/v1/ext/modules/{id}/toggle", ROUTE_EXT_MODULE_TOGGLE, policy)?
-    b.add(.Get, "/api/v1/ext/plugins/host/health", ROUTE_EXT_HOST_HEALTH, policy)?
-    b.add(.Post, "/api/v1/ext/plugins/{id}/schema", ROUTE_EXT_PLUGIN_SCHEMA, policy)?
-    b.add(.Get, "/api/v1/ext/plugins/{id}/tables/{table}", ROUTE_EXT_PLUGIN_TABLE_LIST, policy)?
-    b.add(.Post, "/api/v1/ext/plugins/{id}/tables/{table}/rows", ROUTE_EXT_PLUGIN_TABLE_UPSERT, policy)?
-    b.add(.Delete, "/api/v1/ext/plugins/{id}/tables/{table}/rows/{row_id}", ROUTE_EXT_PLUGIN_TABLE_DELETE, policy)?
-    b.add(.Get, "/api/v1/ext/plugins/{id}/preferences", ROUTE_EXT_PLUGIN_PREFS_GET, policy)?
-    b.add(.Patch, "/api/v1/ext/plugins/{id}/preferences", ROUTE_EXT_PLUGIN_PREFS_PATCH, policy)?
-    b.add(.Post, "/api/v1/ext/plugins/{id}/hot-reload", ROUTE_EXT_PLUGIN_HOT_RELOAD, policy)?
-    b.add(.Post, "/api/v1/ext/plugins/{id}/action/{action}", ROUTE_EXT_PLUGIN_ACTION, policy)?
-    b.add(.Post, "/api/v1/ext/codemode/lua", ROUTE_EXT_CODEMODE_LUA, policy)?
-    b.add(.Get, "/api/v1/ext/sources", ROUTE_EXT_SOURCES_GET, policy)?
-    b.add(.Post, "/api/v1/ext/sources/install", ROUTE_EXT_SOURCES_INSTALL, policy)?
-    b.add(.Post, "/api/v1/ext/sources/{id}/update", ROUTE_EXT_SOURCES_UPDATE, policy)?
-    b.add(.Get, "/api/v1/ext/sources/{id}/docs", ROUTE_EXT_SOURCES_DOCS, policy)?
-    b.add(.Get, "/api/v1/extensions/services", ROUTE_EXT_SERVICES_LIST, policy)?
-    b.add(.Post, "/api/v1/extensions/services/use", ROUTE_EXT_SERVICES_USE, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/call/{op}", ROUTE_EXT_PLUGIN_CALL, policy)?
+    b.add(.Get, "/api/v1/ext/modules", LiveExtRoute.ExtModulesGet.id(), policy)?
+    b.add(.Post, "/api/v1/ext/modules/{id}/toggle", LiveExtRoute.ExtModuleToggle.id(), policy)?
+    b.add(.Get, "/api/v1/ext/plugins/host/health", LiveExtRoute.ExtHostHealth.id(), policy)?
+    b.add(.Post, "/api/v1/ext/plugins/{id}/schema", LiveExtRoute.ExtPluginSchema.id(), policy)?
+    b.add(.Get, "/api/v1/ext/plugins/{id}/tables/{table}", LiveExtRoute.ExtPluginTableList.id(), policy)?
+    b.add(.Post, "/api/v1/ext/plugins/{id}/tables/{table}/rows", LiveExtRoute.ExtPluginTableUpsert.id(), policy)?
+    b.add(.Delete, "/api/v1/ext/plugins/{id}/tables/{table}/rows/{row_id}", LiveExtRoute.ExtPluginTableDelete.id(), policy)?
+    b.add(.Get, "/api/v1/ext/plugins/{id}/preferences", LiveExtRoute.ExtPluginPrefsGet.id(), policy)?
+    b.add(.Patch, "/api/v1/ext/plugins/{id}/preferences", LiveExtRoute.ExtPluginPrefsPatch.id(), policy)?
+    b.add(.Post, "/api/v1/ext/plugins/{id}/hot-reload", LiveExtRoute.ExtPluginHotReload.id(), policy)?
+    b.add(.Post, "/api/v1/ext/plugins/{id}/action/{action}", LiveExtRoute.ExtPluginAction.id(), policy)?
+    b.add(.Post, "/api/v1/ext/codemode/lua", LiveExtRoute.ExtCodemodeLua.id(), policy)?
+    b.add(.Get, "/api/v1/ext/sources", LiveExtRoute.ExtSourcesGet.id(), policy)?
+    b.add(.Post, "/api/v1/ext/sources/install", LiveExtRoute.ExtSourcesInstall.id(), policy)?
+    b.add(.Post, "/api/v1/ext/sources/{id}/update", LiveExtRoute.ExtSourcesUpdate.id(), policy)?
+    b.add(.Get, "/api/v1/ext/sources/{id}/docs", LiveExtRoute.ExtSourcesDocs.id(), policy)?
+    b.add(.Get, "/api/v1/extensions/services", LiveExtRoute.ExtServicesList.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/services/use", LiveExtRoute.ExtServicesUse.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/call/{op}", LiveExtRoute.ExtPluginCall.id(), policy)?
 }
 
 @derive(std.Json, Eq, Show)
@@ -1762,58 +1818,58 @@ pub fn dispatch_live_ext_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
-    match route_id {
-        ROUTE_LIVE_STATS => .Some(handle_live_stats(fx))
-        ROUTE_LIVE_VIEWS_POST => .Some(handle_live_views_post(fx, req))
-        ROUTE_LIVE_VIEWS_DELETE => .Some(handle_live_views_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_LIVE_CATCHUP => .Some(handle_live_catchup(fx, req))
-        ROUTE_DURABLE_TASKS_POST => .Some(handle_durable_tasks_post(fx, req))
-        ROUTE_DURABLE_TASKS_GET => .Some(handle_durable_tasks_get(fx))
-        ROUTE_DURABLE_TASKS_TICK => .Some(handle_durable_tasks_tick(fx, req))
-        ROUTE_DURABLE_TASK_SIGNAL => .Some(handle_durable_task_signal(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_EXT_MODULES_GET => .Some(handle_ext_modules_get(fx))
-        ROUTE_EXT_MODULE_TOGGLE => .Some(handle_ext_module_toggle(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_EXT_HOST_HEALTH => .Some(handle_ext_host_health(fx))
-        ROUTE_EXT_PLUGIN_SCHEMA => .Some(handle_ext_plugin_schema(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_EXT_PLUGIN_TABLE_LIST => .Some(handle_ext_plugin_table_list(
+    let .Some(route) = LiveExtRoute.from_id(route_id) else { return .None }
+    match route {
+        .LiveStats => .Some(handle_live_stats(fx))
+        .LiveViewsPost => .Some(handle_live_views_post(fx, req))
+        .LiveViewsDelete => .Some(handle_live_views_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .LiveCatchup => .Some(handle_live_catchup(fx, req))
+        .DurableTasksPost => .Some(handle_durable_tasks_post(fx, req))
+        .DurableTasksGet => .Some(handle_durable_tasks_get(fx))
+        .DurableTasksTick => .Some(handle_durable_tasks_tick(fx, req))
+        .DurableTaskSignal => .Some(handle_durable_task_signal(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ExtModulesGet => .Some(handle_ext_modules_get(fx))
+        .ExtModuleToggle => .Some(handle_ext_module_toggle(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ExtHostHealth => .Some(handle_ext_host_health(fx))
+        .ExtPluginSchema => .Some(handle_ext_plugin_schema(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ExtPluginTableList => .Some(handle_ext_plugin_table_list(
             fx,
             decode_path_segment(req.param(0u64) ?? ""),
             decode_path_segment(req.param(1u64) ?? ""),
         ))
-        ROUTE_EXT_PLUGIN_TABLE_UPSERT => .Some(handle_ext_plugin_table_upsert(
+        .ExtPluginTableUpsert => .Some(handle_ext_plugin_table_upsert(
             fx,
             decode_path_segment(req.param(0u64) ?? ""),
             decode_path_segment(req.param(1u64) ?? ""),
             req,
         ))
-        ROUTE_EXT_PLUGIN_TABLE_DELETE => .Some(handle_ext_plugin_table_delete(
+        .ExtPluginTableDelete => .Some(handle_ext_plugin_table_delete(
             fx,
             decode_path_segment(req.param(0u64) ?? ""),
             decode_path_segment(req.param(1u64) ?? ""),
             decode_path_segment(req.param(2u64) ?? ""),
         ))
-        ROUTE_EXT_PLUGIN_PREFS_GET => .Some(handle_ext_plugin_prefs_get(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_EXT_PLUGIN_PREFS_PATCH => .Some(handle_ext_plugin_prefs_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_EXT_PLUGIN_HOT_RELOAD => .Some(handle_ext_plugin_hot_reload(fx, decode_path_segment(req.param(0u64) ?? ""), req))
-        ROUTE_EXT_PLUGIN_ACTION => .Some(handle_ext_plugin_action(
+        .ExtPluginPrefsGet => .Some(handle_ext_plugin_prefs_get(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .ExtPluginPrefsPatch => .Some(handle_ext_plugin_prefs_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ExtPluginHotReload => .Some(handle_ext_plugin_hot_reload(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        .ExtPluginAction => .Some(handle_ext_plugin_action(
             fx,
             decode_path_segment(req.param(0u64) ?? ""),
             decode_path_segment(req.param(1u64) ?? ""),
             req,
         ))
-        ROUTE_EXT_CODEMODE_LUA => .Some(handle_ext_codemode_lua(fx, req))
-        ROUTE_EXT_SOURCES_GET => .Some(handle_ext_sources_get(fx))
-        ROUTE_EXT_SOURCES_INSTALL => .Some(handle_ext_sources_install(fx, req))
-        ROUTE_EXT_SOURCES_UPDATE => .Some(handle_ext_sources_update(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_EXT_SOURCES_DOCS => .Some(handle_ext_sources_docs(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_EXT_SERVICES_LIST => .Some(handle_ext_services_list(fx))
-        ROUTE_EXT_SERVICES_USE => .Some(handle_ext_services_use(fx, req))
-        ROUTE_EXT_PLUGIN_CALL => .Some(handle_ext_plugin_action(
+        .ExtCodemodeLua => .Some(handle_ext_codemode_lua(fx, req))
+        .ExtSourcesGet => .Some(handle_ext_sources_get(fx))
+        .ExtSourcesInstall => .Some(handle_ext_sources_install(fx, req))
+        .ExtSourcesUpdate => .Some(handle_ext_sources_update(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .ExtSourcesDocs => .Some(handle_ext_sources_docs(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .ExtServicesList => .Some(handle_ext_services_list(fx))
+        .ExtServicesUse => .Some(handle_ext_services_use(fx, req))
+        .ExtPluginCall => .Some(handle_ext_plugin_action(
             fx,
             decode_path_segment(req.param(0u64) ?? ""),
             decode_path_segment(req.param(1u64) ?? ""),
             req,
         ))
-        _ => .None
     }
 }

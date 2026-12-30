@@ -7,12 +7,37 @@
 namespace server
 
 // Disjoint route IDs in 9835..9849 (skipping usage_limits 9840..9842 and workflow definitions 9844..9849).
-priv const ROUTE_WAVE1_GUEST_SHARES_LIST: u32 = 9835u32
-priv const ROUTE_WAVE1_GUEST_SHARES_DELETE: u32 = 9836u32
-priv const ROUTE_WAVE1_MCP_TOOLS_CALL: u32 = 9837u32
-priv const ROUTE_WAVE1_OTLP_TRACES: u32 = 9838u32
-priv const ROUTE_WAVE1_WORKTREES_LIST: u32 = 9839u32
-priv const ROUTE_WAVE1_THEME_GET: u32 = 9843u32
+priv enum CompatCoreRoute {
+    GuestSharesList,
+    GuestSharesDelete,
+    McpToolsCall,
+    OtlpTraces,
+    WorktreesList,
+    ThemeGet,
+}
+
+pub fn CompatCoreRoute.id(r: CompatCoreRoute) -> u32 {
+    match r {
+        .GuestSharesList => 9835u32
+        .GuestSharesDelete => 9836u32
+        .McpToolsCall => 9837u32
+        .OtlpTraces => 9838u32
+        .WorktreesList => 9839u32
+        .ThemeGet => 9843u32
+    }
+}
+
+pub fn CompatCoreRoute.from_id(id: u32) -> Option<CompatCoreRoute> {
+    match id {
+        9835u32 => .Some(.GuestSharesList)
+        9836u32 => .Some(.GuestSharesDelete)
+        9837u32 => .Some(.McpToolsCall)
+        9838u32 => .Some(.OtlpTraces)
+        9839u32 => .Some(.WorktreesList)
+        9843u32 => .Some(.ThemeGet)
+        _ => .None
+    }
+}
 
 priv const MAX_OTLP_BODY_BYTES: u64 = 262_144u64
 priv const MAX_OTLP_SPANS_PER_REQ: u64 = 64u64
@@ -75,25 +100,27 @@ pub struct Wave1McpContentItem {
     pub text: str = ""
 }
 
+@derive(std.Json)
+priv struct McpToolContentItem {
+    @std.Json(rename: "type")
+    kind: str = "text"
+    text: str
+}
+
+@derive(std.Json)
+priv struct McpToolCallReply {
+    ok: bool = true
+    content: Vec<McpToolContentItem>
+    is_error: bool = false
+    result: std.json.Value
+}
+
 priv fn build_mcp_call_success_response(raw_text: str) -> http.Response {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.key("content")
-    w.begin_array()
-    w.begin_object()
-    w.field_str("type", "text")
-    w.field_str("text", raw_text)
-    w.end_object()
-    w.end_array()
-    w.field_bool("is_error", false)
-    w.key("result")
-    match try std.json.Value.parse(raw_text) {
-        .Ok(v) => w.value(v)
-        .Err(_) => w.str(raw_text)
-    }
-    w.end_object()
-    json_raw_response(200u16, w.finish())
+    let result_val = (try std.json.Value.parse(raw_text)).ok() ?? .Str { value: raw_text.clone() }
+    json_raw_response(200u16, std.json.encode(McpToolCallReply {
+        content: [McpToolContentItem { text: raw_text.clone() }],
+        result: result_val,
+    }))
 }
 
 priv fn mcp_error_status(msg: str) -> u16 {
@@ -573,12 +600,12 @@ priv fn handle_wave1_theme_get(fx: FalqRuntime) -> http.Response needs { store.F
 
 /// Registers Wave 1A routes on `b` using collision-free route IDs (`9835..9839`, `9843`).
 pub fn add_wave1_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Get, "/api/v1/guest-shares", ROUTE_WAVE1_GUEST_SHARES_LIST, policy)?
-    b.add(.Delete, "/api/v1/guest-shares/{share_id}", ROUTE_WAVE1_GUEST_SHARES_DELETE, policy)?
-    b.add(.Post, "/api/v1/mcp/tools/call", ROUTE_WAVE1_MCP_TOOLS_CALL, policy)?
-    b.add(.Post, "/api/observability/v1/traces", ROUTE_WAVE1_OTLP_TRACES, policy)?
-    b.add(.Get, "/api/v1/worktrees", ROUTE_WAVE1_WORKTREES_LIST, policy)?
-    b.add(.Get, "/api/v1/theme", ROUTE_WAVE1_THEME_GET, policy)?
+    b.add(.Get, "/api/v1/guest-shares", CompatCoreRoute.GuestSharesList.id(), policy)?
+    b.add(.Delete, "/api/v1/guest-shares/{share_id}", CompatCoreRoute.GuestSharesDelete.id(), policy)?
+    b.add(.Post, "/api/v1/mcp/tools/call", CompatCoreRoute.McpToolsCall.id(), policy)?
+    b.add(.Post, "/api/observability/v1/traces", CompatCoreRoute.OtlpTraces.id(), policy)?
+    b.add(.Get, "/api/v1/worktrees", CompatCoreRoute.WorktreesList.id(), policy)?
+    b.add(.Get, "/api/v1/theme", CompatCoreRoute.ThemeGet.id(), policy)?
 }
 
 /// Dispatches a matched Wave 1A route, returning `.Some(response)` when `route_id` belongs to this module, or `.None` otherwise.
@@ -587,18 +614,18 @@ pub fn dispatch_wave1_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout, agent.McpTools } {
-    match route_id {
-        ROUTE_WAVE1_GUEST_SHARES_LIST => .Some(handle_wave1_guest_shares_list(fx))
-        ROUTE_WAVE1_GUEST_SHARES_DELETE => .Some(handle_wave1_guest_shares_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
-        ROUTE_WAVE1_MCP_TOOLS_CALL => .Some(handle_wave1_mcp_tools_call(fx, req))
-        ROUTE_WAVE1_OTLP_TRACES => {
+    let .Some(route) = CompatCoreRoute.from_id(route_id) else { return .None }
+    match route {
+        .GuestSharesList => .Some(handle_wave1_guest_shares_list(fx))
+        .GuestSharesDelete => .Some(handle_wave1_guest_shares_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        .McpToolsCall => .Some(handle_wave1_mcp_tools_call(fx, req))
+        .OtlpTraces => {
             if !check_builtin_module_enabled(fx, "telemetry") {
                 return .Some(http.Response.error_json(503u16, "module_disabled", "built-in module 'telemetry' is disabled"))
             }
             .Some(handle_wave1_otlp_traces(fx, req))
         }
-        ROUTE_WAVE1_WORKTREES_LIST => .Some(handle_wave1_worktrees_list(fx))
-        ROUTE_WAVE1_THEME_GET => .Some(handle_wave1_theme_get(fx))
-        _ => .None
+        .WorktreesList => .Some(handle_wave1_worktrees_list(fx))
+        .ThemeGet => .Some(handle_wave1_theme_get(fx))
     }
 }

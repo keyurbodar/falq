@@ -10,64 +10,193 @@ namespace server
 
 // ---- route IDs (distinct from 9901..9911 used by middleware/api_control/gateway) ----
 
-priv const ROUTE_EXT_AUTH_CREATE: u32 = 9950u32
-priv const ROUTE_EXT_AUTH_DELETE: u32 = 9951u32
-priv const ROUTE_EXT_LIST: u32 = 9952u32
-priv const ROUTE_EXT_APPLY: u32 = 9953u32
-priv const ROUTE_EXT_ENABLE: u32 = 9954u32
-priv const ROUTE_EXT_DISABLE: u32 = 9955u32
-priv const ROUTE_EXT_RESET: u32 = 9956u32
-priv const ROUTE_EXT_UI_ASSET: u32 = 9957u32
-priv const ROUTE_EXT_RPC: u32 = 9958u32
-priv const ROUTE_EXT_HTTP_GET: u32 = 9959u32
-priv const ROUTE_EXT_HTTP_POST: u32 = 9960u32
-priv const ROUTE_EXT_HTTP_PUT: u32 = 9961u32
-priv const ROUTE_EXT_HTTP_PATCH: u32 = 9962u32
-priv const ROUTE_EXT_HTTP_DELETE: u32 = 9963u32
-priv const ROUTE_EXT_HTTP_ROOT_GET: u32 = 9964u32
-priv const ROUTE_EXT_HTTP_ROOT_POST: u32 = 9965u32
-priv const ROUTE_EXT_HTTP_ROOT_PUT: u32 = 9966u32
-priv const ROUTE_EXT_HTTP_ROOT_PATCH: u32 = 9967u32
-priv const ROUTE_EXT_HTTP_ROOT_DELETE: u32 = 9968u32
-priv const ROUTE_EXT_KV_LIST: u32 = 9969u32
-priv const ROUTE_EXT_KV_GET: u32 = 9970u32
-priv const ROUTE_EXT_KV_PUT: u32 = 9971u32
-priv const ROUTE_EXT_KV_DELETE: u32 = 9972u32
-priv const ROUTE_EXT_MARKS_GET: u32 = 9973u32
-priv const ROUTE_EXT_MARKS_PUT: u32 = 9974u32
-priv const ROUTE_EXT_MARKS_DELETE: u32 = 9975u32
-priv const ROUTE_EXT_ERRORS_REPORT: u32 = 9976u32
-priv const ROUTE_EXT_ERRORS_LIST: u32 = 9977u32
-priv const ROUTE_EXT_ERRORS_CLEAR: u32 = 9978u32
-priv const ROUTE_EXT_DOCS: u32 = 9979u32
-priv const ROUTE_SYNC_THREAD_READ: u32 = 9980u32
-priv const ROUTE_SYNC_PRESENCE_POST: u32 = 9981u32
-priv const ROUTE_SYNC_PRESENCE_GET: u32 = 9982u32
-priv const ROUTE_SYNC_PAIRING_CREATE: u32 = 9983u32
-priv const ROUTE_SYNC_PAIRING_REDEEM: u32 = 9984u32
-priv const ROUTE_SYNC_PUSH_REGISTER: u32 = 9985u32
-priv const ROUTE_SYNC_PUSH_LIST: u32 = 9986u32
-priv const ROUTE_SYNC_PUSH_DELETE: u32 = 9987u32
-priv const ROUTE_EXT_LUA_UI_GET: u32 = 9988u32
-priv const ROUTE_EXT_LUA_UI_ACTION: u32 = 9989u32
-priv const ROUTE_SYNC_SYSTEM_PRESSURE: u32 = 9990u32
-priv const ROUTE_SYNC_SETTINGS_SCHEMA: u32 = 9991u32
-priv const ROUTE_SYNC_SETTINGS_PATCH: u32 = 9992u32
-priv const ROUTE_VOICE_TRANSCRIBE: u32 = 9993u32
-priv const ROUTE_VOICE_SPEAK: u32 = 9994u32
-priv const ROUTE_EXT_APP_MANIFEST: u32 = 9995u32
-priv const ROUTE_EXT_DB: u32 = 9996u32
-priv const ROUTE_PHONE_CAPABILITIES: u32 = 9997u32
-priv const ROUTE_PHONE_RPC_POLL: u32 = 9998u32
-priv const ROUTE_PHONE_RPC_REPLY: u32 = 9999u32
-priv const ROUTE_EXT_CORE_SERVICE: u32 = 10000u32
-priv const ROUTE_EXT_LOCAL_SYNC_GET: u32 = 10001u32
-priv const ROUTE_EXT_LOCAL_SYNC_POST: u32 = 10002u32
-priv const ROUTE_EXT_APP_SHELL: u32 = 10003u32
-priv const ROUTE_MOBILE_LATEST: u32 = 10004u32
-priv const ROUTE_OS_DIR_STATUS: u32 = 10085u32
-priv const ROUTE_OS_DIR_RECOVER: u32 = 10086u32
-priv const ROUTE_OS_SIDE_CHAT_PROMOTE: u32 = 10087u32
+priv enum ExtApiRoute {
+    AuthCreate,
+    AuthDelete,
+    ExtList,
+    ExtApply,
+    ExtEnable,
+    ExtDisable,
+    ExtReset,
+    ExtUiAsset,
+    ExtRpc,
+    ExtHttpGet,
+    ExtHttpPost,
+    ExtHttpPut,
+    ExtHttpPatch,
+    ExtHttpDelete,
+    ExtHttpRootGet,
+    ExtHttpRootPost,
+    ExtHttpRootPut,
+    ExtHttpRootPatch,
+    ExtHttpRootDelete,
+    ExtKvList,
+    ExtKvGet,
+    ExtKvPut,
+    ExtKvDelete,
+    ExtMarksGet,
+    ExtMarksPut,
+    ExtMarksDelete,
+    ExtErrorsReport,
+    ExtErrorsList,
+    ExtErrorsClear,
+    ExtDocs,
+    SyncThreadRead,
+    SyncPresencePost,
+    SyncPresenceGet,
+    SyncPairingCreate,
+    SyncPairingRedeem,
+    SyncPushRegister,
+    SyncPushList,
+    SyncPushDelete,
+    ExtLuaUiGet,
+    ExtLuaUiAction,
+    SyncSystemPressure,
+    SyncSettingsSchema,
+    SyncSettingsPatch,
+    VoiceTranscribe,
+    VoiceSpeak,
+    ExtAppManifest,
+    ExtDb,
+    PhoneCapabilities,
+    PhoneRpcPoll,
+    PhoneRpcReply,
+    ExtCoreService,
+    ExtLocalSyncGet,
+    ExtLocalSyncPost,
+    ExtAppShell,
+    MobileLatest,
+    OsDirStatus,
+    OsDirRecover,
+    OsSideChatPromote,
+}
+
+pub fn ExtApiRoute.id(r: ExtApiRoute) -> u32 {
+    match r {
+        .AuthCreate => 9950u32
+        .AuthDelete => 9951u32
+        .ExtList => 9952u32
+        .ExtApply => 9953u32
+        .ExtEnable => 9954u32
+        .ExtDisable => 9955u32
+        .ExtReset => 9956u32
+        .ExtUiAsset => 9957u32
+        .ExtRpc => 9958u32
+        .ExtHttpGet => 9959u32
+        .ExtHttpPost => 9960u32
+        .ExtHttpPut => 9961u32
+        .ExtHttpPatch => 9962u32
+        .ExtHttpDelete => 9963u32
+        .ExtHttpRootGet => 9964u32
+        .ExtHttpRootPost => 9965u32
+        .ExtHttpRootPut => 9966u32
+        .ExtHttpRootPatch => 9967u32
+        .ExtHttpRootDelete => 9968u32
+        .ExtKvList => 9969u32
+        .ExtKvGet => 9970u32
+        .ExtKvPut => 9971u32
+        .ExtKvDelete => 9972u32
+        .ExtMarksGet => 9973u32
+        .ExtMarksPut => 9974u32
+        .ExtMarksDelete => 9975u32
+        .ExtErrorsReport => 9976u32
+        .ExtErrorsList => 9977u32
+        .ExtErrorsClear => 9978u32
+        .ExtDocs => 9979u32
+        .SyncThreadRead => 9980u32
+        .SyncPresencePost => 9981u32
+        .SyncPresenceGet => 9982u32
+        .SyncPairingCreate => 9983u32
+        .SyncPairingRedeem => 9984u32
+        .SyncPushRegister => 9985u32
+        .SyncPushList => 9986u32
+        .SyncPushDelete => 9987u32
+        .ExtLuaUiGet => 9988u32
+        .ExtLuaUiAction => 9989u32
+        .SyncSystemPressure => 9990u32
+        .SyncSettingsSchema => 9991u32
+        .SyncSettingsPatch => 9992u32
+        .VoiceTranscribe => 9993u32
+        .VoiceSpeak => 9994u32
+        .ExtAppManifest => 9995u32
+        .ExtDb => 9996u32
+        .PhoneCapabilities => 9997u32
+        .PhoneRpcPoll => 9998u32
+        .PhoneRpcReply => 9999u32
+        .ExtCoreService => 10000u32
+        .ExtLocalSyncGet => 10001u32
+        .ExtLocalSyncPost => 10002u32
+        .ExtAppShell => 10003u32
+        .MobileLatest => 10004u32
+        .OsDirStatus => 10085u32
+        .OsDirRecover => 10086u32
+        .OsSideChatPromote => 10087u32
+    }
+}
+
+pub fn ExtApiRoute.from_id(id: u32) -> Option<ExtApiRoute> {
+    match id {
+        9950u32 => .Some(.AuthCreate)
+        9951u32 => .Some(.AuthDelete)
+        9952u32 => .Some(.ExtList)
+        9953u32 => .Some(.ExtApply)
+        9954u32 => .Some(.ExtEnable)
+        9955u32 => .Some(.ExtDisable)
+        9956u32 => .Some(.ExtReset)
+        9957u32 => .Some(.ExtUiAsset)
+        9958u32 => .Some(.ExtRpc)
+        9959u32 => .Some(.ExtHttpGet)
+        9960u32 => .Some(.ExtHttpPost)
+        9961u32 => .Some(.ExtHttpPut)
+        9962u32 => .Some(.ExtHttpPatch)
+        9963u32 => .Some(.ExtHttpDelete)
+        9964u32 => .Some(.ExtHttpRootGet)
+        9965u32 => .Some(.ExtHttpRootPost)
+        9966u32 => .Some(.ExtHttpRootPut)
+        9967u32 => .Some(.ExtHttpRootPatch)
+        9968u32 => .Some(.ExtHttpRootDelete)
+        9969u32 => .Some(.ExtKvList)
+        9970u32 => .Some(.ExtKvGet)
+        9971u32 => .Some(.ExtKvPut)
+        9972u32 => .Some(.ExtKvDelete)
+        9973u32 => .Some(.ExtMarksGet)
+        9974u32 => .Some(.ExtMarksPut)
+        9975u32 => .Some(.ExtMarksDelete)
+        9976u32 => .Some(.ExtErrorsReport)
+        9977u32 => .Some(.ExtErrorsList)
+        9978u32 => .Some(.ExtErrorsClear)
+        9979u32 => .Some(.ExtDocs)
+        9980u32 => .Some(.SyncThreadRead)
+        9981u32 => .Some(.SyncPresencePost)
+        9982u32 => .Some(.SyncPresenceGet)
+        9983u32 => .Some(.SyncPairingCreate)
+        9984u32 => .Some(.SyncPairingRedeem)
+        9985u32 => .Some(.SyncPushRegister)
+        9986u32 => .Some(.SyncPushList)
+        9987u32 => .Some(.SyncPushDelete)
+        9988u32 => .Some(.ExtLuaUiGet)
+        9989u32 => .Some(.ExtLuaUiAction)
+        9990u32 => .Some(.SyncSystemPressure)
+        9991u32 => .Some(.SyncSettingsSchema)
+        9992u32 => .Some(.SyncSettingsPatch)
+        9993u32 => .Some(.VoiceTranscribe)
+        9994u32 => .Some(.VoiceSpeak)
+        9995u32 => .Some(.ExtAppManifest)
+        9996u32 => .Some(.ExtDb)
+        9997u32 => .Some(.PhoneCapabilities)
+        9998u32 => .Some(.PhoneRpcPoll)
+        9999u32 => .Some(.PhoneRpcReply)
+        10000u32 => .Some(.ExtCoreService)
+        10001u32 => .Some(.ExtLocalSyncGet)
+        10002u32 => .Some(.ExtLocalSyncPost)
+        10003u32 => .Some(.ExtAppShell)
+        10004u32 => .Some(.MobileLatest)
+        10085u32 => .Some(.OsDirStatus)
+        10086u32 => .Some(.OsDirRecover)
+        10087u32 => .Some(.OsSideChatPromote)
+        _ => .None
+    }
+}
 
 /// Upper bound on an immutable UI asset served from `<data_dir>/ext-dist/`.
 priv const EXT_UI_ASSET_MAX_BYTES: u64 = 16_777_216u64
@@ -401,9 +530,28 @@ priv fn pick_theme_color(palette: std.json.Value, keys: [str]) -> str {
 
 /// Maps a Web `theme.json` palette object (`light` or `dark`) into NitroUI mobile CSS/theme token keys
 /// so any Web theme (e.g. `gruvbox`, `rose-pine`, `blood`) renders 1:1 on Android with zero manual authoring.
+/// Shared pure-Blood helpers for building dynamic `std.json.Value` objects and arrays without `std.json.Writer`.
+pub fn zlp_json_obj(keys: [str], values: [std.json.Value]) -> std.json.Value {
+    let bk: buf<str> = std.buf.new<str>()
+    let bv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0u64..keys.len() {
+        bk.push(keys[i].clone())
+        bv.push(values[i].clone())
+    }
+    .Object { keys: bk, values: bv }
+}
+
+pub fn zlp_json_list(items: [std.json.Value]) -> std.json.Value {
+    let bi: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        bi.push(item.clone())
+    }
+    .List { items: bi }
+}
+
 priv fn web_palette_to_mobile_tokens_value(palette: std.json.Value) -> std.json.Value {
-    let w = std.json.Writer.new()
-    w.begin_object()
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
     let screen = pick_theme_color(palette, ["background", "screen", "--color-screen"])
     let surface = pick_theme_color(palette, ["card", "surface-raised", "surface", "--color-grouped-card"])
     let surface_raised = pick_theme_color(palette, ["surface-raised", "popover", "card", "--color-surface-raised"])
@@ -460,11 +608,11 @@ priv fn web_palette_to_mobile_tokens_value(palette: std.json.Value) -> std.json.
     ]
     for (k, v) in pairs {
         if !v.is_empty() {
-            w.field_str(k, v)
+            out_keys.push(k.clone())
+            out_vals.push(.Str { value: v.clone() })
         }
     }
-    w.end_object()
-    (try std.json.Value.parse(w.finish())).ok() ?? .Null
+    zlp_json_obj(out_keys.view_of(), out_vals.view_of())
 }
 
 /// Normalizes a `theme.json` object so it always carries both Web (`light`/`dark`) and Mobile (`mobile`/`tokens`)
@@ -486,30 +634,36 @@ pub fn normalize_theme_json_value(raw: std.json.Value) -> std.json.Value {
     }
     let mobile_dark: Option<std.json.Value> = if dark_opt is .Some(d) && d.is_object() { .Some(web_palette_to_mobile_tokens_value(d.clone())) } else { .None }
     let mobile_light: Option<std.json.Value> = if light_opt is .Some(l) && l.is_object() { .Some(web_palette_to_mobile_tokens_value(l.clone())) } else { .None }
-    let w = std.json.Writer.new()
-    w.begin_object()
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
     for i in 0u64..keys.len() {
-        w.key(keys[i])
-        w.value(values[i])
+        out_keys.push(keys[i].clone())
+        out_vals.push(values[i].clone())
     }
     if !has_mobile && (mobile_dark.is_some() || mobile_light.is_some()) {
-        w.key("mobile")
-        w.begin_object()
-        if mobile_dark is .Some(md) { w.key("dark"); w.value(md) }
-        if mobile_light is .Some(ml) { w.key("light"); w.value(ml) }
-        w.end_object()
+        let m_keys: Vec<str> = []
+        let m_vals: Vec<std.json.Value> = []
+        if mobile_dark is .Some(md) {
+            m_keys.push("dark")
+            m_vals.push(md.clone())
+        }
+        if mobile_light is .Some(ml) {
+            m_keys.push("light")
+            m_vals.push(ml.clone())
+        }
+        out_keys.push("mobile")
+        out_vals.push(zlp_json_obj(m_keys.view_of(), m_vals.view_of()))
     }
     if !has_tokens {
         if mobile_dark is .Some(md) {
-            w.key("tokens")
-            w.value(md)
+            out_keys.push("tokens")
+            out_vals.push(md)
         } else if mobile_light is .Some(ml) {
-            w.key("tokens")
-            w.value(ml)
+            out_keys.push("tokens")
+            out_vals.push(ml)
         }
     }
-    w.end_object()
-    (try std.json.Value.parse(w.finish())).ok() ?? raw.clone()
+    zlp_json_obj(out_keys.view_of(), out_vals.view_of())
 }
 
 priv fn read_theme_json_value(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
@@ -635,14 +789,13 @@ pub fn activate_theme_live(
     std.sync.Shared.with<PromptDiscoveryCache, ()>(fx.discovery_cache) { c => c.invalidate() }
     let _ = reload_falq_config(fx.config_path, fx.config_shared, fx.hub)
     // Sync into web_settings_json so Web + Mobile settings stay aligned.
-    let pw = std.json.Writer.new()
-    pw.begin_object()
-    pw.field_str("theme", tid)
+    let p_keys: Vec<str> = ["theme"]
+    let p_vals: Vec<std.json.Value> = [.Str(tid.clone())]
     if !app_mode.is_empty() {
-        pw.field_str("appearance", app_mode)
+        p_keys.push("appearance")
+        p_vals.push(.Str(app_mode.clone()))
     }
-    pw.end_object()
-    let patch_str = pw.finish()
+    let patch_str = std.json.encode(zlp_json_obj(p_keys.view_of(), p_vals.view_of()))
     let merged_settings: Option<str> = store.run_store< Option<str>>(fx.db) { mut s =>
         let cur = (try s.get_meta(WEB_SETTINGS_KEY)).ok() ?? .None
         let cur_json = cur ?? "{}"
@@ -944,27 +1097,24 @@ priv fn build_extensions_json(
         (if st.data_dir.is_empty() { default_ext_data_dir(fx.home_dir) } else { st.data_dir.clone() }, st.epoch)
     }
     let eff_surface = if surface.is_empty() { "all" } else { surface }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_u64("epoch", epoch)
-    w.field_str("active_theme", cfg.ui.theme)
+    let root_keys: Vec<str> = ["epoch", "active_theme"]
+    let root_vals: Vec<std.json.Value> = [.Number(std.json.Number { text: "${epoch}" }), .Str(cfg.ui.theme.clone())]
     let preset_json = builtin_theme_palette_json(cfg.ui.theme)
     if !preset_json.is_empty() {
         if (try std.json.Value.parse(preset_json)).ok() is .Some(pv) {
-            w.key("builtin_theme_palette")
-            w.value(pv)
+            root_keys.push("builtin_theme_palette")
+            root_vals.push(pv)
         }
     }
-    w.key("conflicts")
-    w.value(tool_conflicts)
-    w.key("token_conflicts")
-    w.value(token_report.conflicts)
-    w.key("token_pins")
-    w.value(cfg.ui.tokens)
-    w.key("keybindings")
-    w.value(cfg.ui.keybindings)
-    w.key("extensions")
-    w.begin_array()
+    root_keys.push("conflicts")
+    root_vals.push((try std.json.Value.parse(std.json.encode(tool_conflicts))).ok() ?? .Null)
+    root_keys.push("token_conflicts")
+    root_vals.push((try std.json.Value.parse(std.json.encode(token_report.conflicts))).ok() ?? .Null)
+    root_keys.push("token_pins")
+    root_vals.push((try std.json.Value.parse(std.json.encode(cfg.ui.tokens))).ok() ?? .Null)
+    root_keys.push("keybindings")
+    root_vals.push((try std.json.Value.parse(std.json.encode(cfg.ui.keybindings))).ok() ?? .Null)
+    let ext_items: Vec<std.json.Value> = []
     for e in installed_v2 {
         let disk_last_good = agent.last_good_build(data_dir, e.id)
         let (phase_str, active_hash, last_good_hash, has_css, web_script, mobile_script, overlay_script) =
@@ -1007,63 +1157,63 @@ priv fn build_extensions_json(
         let web_url = if e.kind == "app" { "/app/${e.id}" } else { "" }
         let ext_conflicts = [c.clone() for c in token_report.conflicts if c.winner == e.id || c.loser == e.id]
         let display_kind = if e.raw_kind == "lua" || e.raw_kind == "command" { e.raw_kind.clone() } else { e.kind.clone() }
-        w.begin_object()
-        w.field_str("id", e.id)
-        w.field_str("name", e.name)
-        w.field_str("version", e.version)
-        w.field_str("kind", display_kind)
-        w.key("ui_surfaces")
-        w.value(e.ui_surfaces)
-        w.field_str("backend_scope", e.backend_scope)
-        w.field_str("chrome", e.chrome)
-        w.field_str("storage_resolved", agent.resolve_storage_mode(e).as_str())
-        w.field_str("icon", e.icon)
-        w.field_str("web_url", web_url)
-        w.field_str("bundle_url", bundle_url)
-        w.field_str("overlay_bundle_url", overlay_bundle_url)
-        w.field_str("source", e.source)
-        w.field_str("trust_scope", e.trust_scope)
-        w.field_bool("enabled", e.enabled)
-        w.field_i64("priority", e.priority)
-        w.field_str("path", e.path)
-        w.field_str("pack", e.pack)
-        w.field_str("shadowed_from", e.shadowed_from)
-        w.field_str("lifecycle_state", phase_str)
-        w.field_str("bundle_hash", active_hash)
-        w.field_str("hash", active_hash)
-        w.field_str("last_good_hash", last_good_hash)
-        w.field_bool("has_css", has_css)
-        w.field_bool("hasStyle", has_css)
-        w.key("caps")
-        w.value(e.caps)
-        w.key("requires")
-        w.value(e.r#requires)
-        w.key("provides")
-        w.value(e.provides)
-        w.key("hooks")
-        w.value(e.hooks)
-        w.key("tools")
-        w.value([t.name.clone() for t in e.tools])
-        w.field_str("settings_json", redact_settings(e.settings_json))
-        w.key("theme")
-        if read_theme_json_value(e.theme.file) is .Some(tv) {
-            w.value(tv)
-        } else {
-            w.null()
-        }
-        w.key("token_conflicts")
-        w.value(ext_conflicts)
+        let tool_names: Vec<str> = [t.name.clone() for t in e.tools]
+        let theme_val = read_theme_json_value(e.theme.file) ?? .Null
+        let ek: Vec<str> = [
+            "id", "name", "version", "kind", "ui_surfaces", "backend_scope", "chrome", "storage_resolved",
+            "icon", "web_url", "bundle_url", "overlay_bundle_url", "source", "trust_scope", "enabled",
+            "priority", "path", "pack", "shadowed_from", "lifecycle_state", "bundle_hash", "hash",
+            "last_good_hash", "has_css", "hasStyle", "caps", "requires", "provides", "hooks", "tools",
+            "settings_json", "theme", "token_conflicts",
+        ]
+        let ev: Vec<std.json.Value> = [
+            .Str(e.id.clone()),
+            .Str(e.name.clone()),
+            .Str(e.version.clone()),
+            .Str(display_kind),
+            (try std.json.Value.parse(std.json.encode(e.ui_surfaces))).ok() ?? .Null,
+            .Str(e.backend_scope.clone()),
+            .Str(e.chrome.clone()),
+            .Str(agent.resolve_storage_mode(e).as_str()),
+            .Str(e.icon.clone()),
+            .Str(web_url),
+            .Str(bundle_url),
+            .Str(overlay_bundle_url),
+            .Str(e.source.clone()),
+            .Str(e.trust_scope.clone()),
+            .Bool(e.enabled),
+            .Number(std.json.Number { text: "${e.priority}" }),
+            .Str(e.path.clone()),
+            .Str(e.pack.clone()),
+            .Str(e.shadowed_from.clone()),
+            .Str(phase_str),
+            .Str(active_hash.clone()),
+            .Str(active_hash),
+            .Str(last_good_hash),
+            .Bool(has_css),
+            .Bool(has_css),
+            (try std.json.Value.parse(std.json.encode(e.caps))).ok() ?? .Null,
+            (try std.json.Value.parse(std.json.encode(e.r#requires))).ok() ?? .Null,
+            (try std.json.Value.parse(std.json.encode(e.provides))).ok() ?? .Null,
+            (try std.json.Value.parse(std.json.encode(e.hooks))).ok() ?? .Null,
+            (try std.json.Value.parse(std.json.encode(tool_names))).ok() ?? .Null,
+            .Str(redact_settings(e.settings_json)),
+            theme_val,
+            (try std.json.Value.parse(std.json.encode(ext_conflicts))).ok() ?? .Null,
+        ]
         // How its hooks fare; none until a `lua` extension has run. A script's error can quote its settings or what it read.
         if fx.lua_plugins.health(e.id) is .Some(h) {
-            w.key("health")
-            w.value(agent.LuaPluginHealth { last_error: redact(fx, h.last_error), ..h.clone() })
+            let health_val = agent.LuaPluginHealth { last_error: redact(fx, h.last_error), ..h.clone() }
+            ek.push("health")
+            ev.push((try std.json.Value.parse(std.json.encode(health_val))).ok() ?? .Null)
         }
-        w.field_i64("error_count", error_counts.get_cloned(e.id) ?? 0i64)
-        w.end_object()
+        ek.push("error_count")
+        ev.push(.Number(std.json.Number { text: "${error_counts.get_cloned(e.id) ?? 0i64}" }))
+        ext_items.push(zlp_json_obj(ek.view_of(), ev.view_of()))
     }
-    w.end_array()
-    w.end_object()
-    w.finish()
+    root_keys.push("extensions")
+    root_vals.push(zlp_json_list(ext_items.view_of()))
+    std.json.encode(zlp_json_obj(root_keys.view_of(), root_vals.view_of()))
 }
 
 /// `POST /api/v1/extensions/apply`: builds enabled UI/theme extensions and broadcasts `extensions_reloaded`.
@@ -1363,20 +1513,11 @@ priv fn handle_ext_kv_list(fx: FalqRuntime, req: http.Request, id: str) -> http.
     let rows = store.run_store< Vec<(str, str)>>(fx.db) { mut s =>
         s.plugin_kv_list(id, prefix) ?? []
     }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("entries")
-    w.begin_array()
+    let entries: Vec<std.json.Value> = []
     for (k, v) in rows {
-        w.begin_object()
-        w.field_str("key", k)
-        w.key("value")
-        w.value(parse_json_or_str(v))
-        w.end_object()
+        entries.push(zlp_json_obj(["key", "value"], [.Str { value: k.clone() }, parse_json_or_str(v)]))
     }
-    w.end_array()
-    w.end_object()
-    json_raw_response(200u16, w.finish())
+    json_raw_response(200u16, std.json.encode(zlp_json_obj(["entries"], [zlp_json_list(entries.view_of())])))
 }
 
 priv fn handle_ext_kv_get(fx: FalqRuntime, id: str, key: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
@@ -1387,12 +1528,7 @@ priv fn handle_ext_kv_get(fx: FalqRuntime, id: str, key: str) -> http.Response n
     let .Some(raw) = found else {
         return http.Response.error_json(404u16, "not_found", "key '${key}' not found")
     }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("value")
-    w.value(parse_json_or_str(raw))
-    w.end_object()
-    json_raw_response(200u16, w.finish())
+    json_raw_response(200u16, std.json.encode(zlp_json_obj(["value"], [parse_json_or_str(raw)])))
 }
 
 priv fn handle_ext_kv_put(fx: FalqRuntime, req: http.Request, id: str, key: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
@@ -1436,19 +1572,18 @@ priv fn handle_ext_marks_get(fx: FalqRuntime, id: str, kind: str, entity: str) -
     let rows = store.run_store< Vec<store.EntityMark>>(fx.db) { mut s =>
         s.list_entity_marks(kind, entity) ?? []
     }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("marks")
-    w.begin_object()
+    let m_keys: Vec<str> = []
+    let m_vals: Vec<std.json.Value> = []
     for m in rows {
         if m.ext_id == id {
-            w.key(m.key)
-            w.value(parse_json_or_str(m.value_json))
+            m_keys.push(m.key.clone())
+            m_vals.push(parse_json_or_str(m.value_json))
         }
     }
-    w.end_object()
-    w.end_object()
-    json_raw_response(200u16, w.finish())
+    json_raw_response(200u16, std.json.encode(zlp_json_obj(
+        ["marks"],
+        [zlp_json_obj(m_keys.view_of(), m_vals.view_of())],
+    )))
 }
 
 priv fn handle_ext_marks_put(fx: FalqRuntime, req: http.Request, target: store.EntityMarkKey) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
@@ -1572,12 +1707,7 @@ priv fn handle_ext_errors_list(fx: FalqRuntime, req: http.Request) -> http.Respo
     let rows = store.run_store< Vec<store.ExtUiError>>(fx.db) { mut s =>
         s.list_ext_ui_errors(ext_id, limit) ?? []
     }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("errors")
-    w.value(rows)
-    w.end_object()
-    json_raw_response(200u16, w.finish())
+    json_raw_response(200u16, "{\"errors\":${std.json.encode(rows)}}")
 }
 
 /// `DELETE /api/v1/extensions/{id}/errors`.
@@ -1605,21 +1735,22 @@ priv fn handle_ext_app_manifest(fx: FalqRuntime, id: str) -> http.Response needs
         ext.name.clone()
     }
     let start_url = "/app/${ext.id}"
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("id", start_url)
-    w.field_str("name", ext.name)
-    w.field_str("short_name", short_name)
-    w.field_str("start_url", start_url)
-    w.field_str("scope", start_url)
-    w.field_str("display", "standalone")
-    w.field_str("theme_color", "#141311")
-    w.field_str("background_color", "#141311")
+    let mk: Vec<str> = ["id", "name", "short_name", "start_url", "scope", "display", "theme_color", "background_color"]
+    let mv: Vec<std.json.Value> = [
+        .Str(start_url.clone()),
+        .Str(ext.name.clone()),
+        .Str(short_name),
+        .Str(start_url.clone()),
+        .Str(start_url),
+        .Str("standalone"),
+        .Str("#141311"),
+        .Str("#141311"),
+    ]
     if !ext.icon.is_empty() {
-        w.field_str("icon", ext.icon)
+        mk.push("icon")
+        mv.push(.Str(ext.icon.clone()))
     }
-    w.end_object()
-    http.Response.text(200u16, w.finish()).with_content_type("application/manifest+json; charset=utf-8")
+    http.Response.text(200u16, std.json.encode(zlp_json_obj(mk.view_of(), mv.view_of()))).with_content_type("application/manifest+json; charset=utf-8")
 }
 
 priv fn html_escape_attr(raw: str) -> str {
@@ -1681,6 +1812,140 @@ priv fn json_field_i64(v: std.json.Value, key: str, fallback: i64 = 0i64) -> i64
     fallback
 }
 
+@derive(std.Json)
+priv struct CoreModelProviderRow {
+    id: str
+    kind: str
+    base_url: str
+    configured: bool
+}
+
+@derive(std.Json)
+priv struct CoreModelsReply {
+    ok: bool = true
+    service: str = "models"
+    action: str
+    default_model: str
+    fallback_models: Vec<str>
+    providers: Vec<CoreModelProviderRow>
+    models: Vec<ModelInfo>
+}
+
+@derive(std.Json)
+priv struct CoreHarnessesReply {
+    ok: bool = true
+    service: str = "harnesses"
+    action: str = "list"
+    harnesses: Vec<agent.HarnessProbeResult>
+}
+
+@derive(std.Json)
+priv struct CoreSchedulerListReply {
+    ok: bool = true
+    service: str = "scheduler"
+    action: str = "list"
+    routines: Vec<store.RoutineRow>
+}
+
+@derive(std.Json)
+priv struct CoreSchedulerSaveReply {
+    ok: bool = true
+    service: str = "scheduler"
+    action: str
+    routine: store.RoutineRow
+}
+
+@derive(std.Json)
+priv struct CoreSchedulerDeleteReply {
+    ok: bool = true
+    service: str = "scheduler"
+    action: str = "delete"
+    id: str
+    deleted: bool
+}
+
+@derive(std.Json)
+priv struct CorePushDevicesReply {
+    ok: bool = true
+    service: str = "push"
+    action: str
+    count: u64
+}
+
+@derive(std.Json)
+priv struct CorePushSendReply {
+    ok: bool = true
+    service: str = "push"
+    action: str
+    suppressed: bool
+    queued: bool
+    targets: u64
+    alert: protocol.PushAlert
+}
+
+@derive(std.Json)
+priv struct CoreVaultListReply {
+    ok: bool = true
+    service: str = "vault"
+    action: str = "list"
+    keys: Vec<str>
+}
+
+@derive(std.Json)
+priv struct CoreVaultCheckReply {
+    ok: bool = true
+    service: str = "vault"
+    action: str = "check"
+    key: str
+    exists: bool
+}
+
+@derive(std.Json)
+priv struct CoreVaultGetReply {
+    ok: bool = true
+    service: str = "vault"
+    action: str = "get"
+    key: str
+    found: bool
+    @std.Json(omit_empty)
+    value: str = ""
+}
+
+@derive(std.Json)
+priv struct CoreVaultSetReply {
+    ok: bool = true
+    service: str = "vault"
+    action: str = "set"
+    key: str
+}
+
+@derive(std.Json)
+priv struct CoreVoiceStatusReply {
+    ok: bool = true
+    service: str = "voice"
+    action: str = "status"
+    transcribe_configured: bool
+    transcribe_provider: str
+    speak_configured: bool
+    speak_provider: str
+}
+
+@derive(std.Json)
+priv struct CoreSqlQueryReply {
+    ok: bool = true
+    mode: str
+    columns: Vec<str>
+    rows: Vec<Vec<std.json.Value>>
+}
+
+@derive(std.Json)
+priv struct CoreSqlExecReply {
+    ok: bool = true
+    mode: str
+    changes: i64
+    last_insert_rowid: i64
+}
+
 priv fn handle_ext_core_models(fx: FalqRuntime, action: str) -> http.Response needs { std.sys.Clock } {
     if !action.is_empty() && action != "list" && action != "providers" {
         return http.Response.error_json(400u16, "bad_request", "unsupported models action '${action}'; expected 'list' or 'providers'")
@@ -1688,31 +1953,24 @@ priv fn handle_ext_core_models(fx: FalqRuntime, action: str) -> http.Response ne
     let eff_action = if action.is_empty() { "list" } else { action }
     let cfg = fx.current_config()
     let cached = cached_models(fx) ?? []
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("service", "models")
-    w.field_str("action", eff_action)
-    w.field_str("default_model", cfg.agent.default_model)
-    w.key("fallback_models")
-    w.value(cfg.agent.fallback_models)
-    w.key("providers")
-    w.begin_array()
+    let providers: Vec<CoreModelProviderRow> = []
     for pid in cfg.providers.keys_view() {
         if cfg.providers.lookup_str(pid) is .Some(pc) {
-            w.begin_object()
-            w.field_str("id", pid)
-            w.field_str("kind", if pc.kind.is_empty() { "auto" } else { pc.kind })
-            w.field_str("base_url", if pc.base_url.is_empty() { store.known_provider_base_url(pid) } else { pc.base_url })
-            w.field_bool("configured", !pc.api_key.trim().is_empty())
-            w.end_object()
+            providers.push(CoreModelProviderRow {
+                id: pid.clone(),
+                kind: if pc.kind.is_empty() { "auto" } else { pc.kind },
+                base_url: if pc.base_url.is_empty() { store.known_provider_base_url(pid) } else { pc.base_url },
+                configured: !pc.api_key.trim().is_empty(),
+            })
         }
     }
-    w.end_array()
-    w.key("models")
-    w.value(cached)
-    w.end_object()
-    json_raw_response(200u16, w.finish())
+    http.Response.json(200u16, CoreModelsReply {
+        action: eff_action.clone(),
+        default_model: cfg.agent.default_model,
+        fallback_models: cfg.agent.fallback_models,
+        providers: providers,
+        models: cached,
+    })
 }
 
 priv fn handle_ext_core_harnesses(fx: FalqRuntime, action: str) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
@@ -1720,15 +1978,7 @@ priv fn handle_ext_core_harnesses(fx: FalqRuntime, action: str) -> http.Response
         return http.Response.error_json(400u16, "bad_request", "unsupported harnesses action '${action}'; expected 'list'")
     }
     let harnesses = installed_harnesses(fx)
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("service", "harnesses")
-    w.field_str("action", "list")
-    w.key("harnesses")
-    w.value(harnesses)
-    w.end_object()
-    json_raw_response(200u16, w.finish())
+    http.Response.json(200u16, CoreHarnessesReply { harnesses: harnesses })
 }
 
 priv fn handle_ext_core_scheduler(
@@ -1743,15 +1993,7 @@ priv fn handle_ext_core_scheduler(
             let routines = store.run_store< Vec<store.RoutineRow>>(fx.db) { mut s =>
                 s.list_routines() ?? []
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("service", "scheduler")
-            w.field_str("action", "list")
-            w.key("routines")
-            w.value(routines)
-            w.end_object()
-            json_raw_response(200u16, w.finish())
+            http.Response.json(200u16, CoreSchedulerListReply { routines: routines })
         }
         "create" | "upsert" => {
             let name = json_field_str(parsed, "name").trim()
@@ -1796,15 +2038,7 @@ priv fn handle_ext_core_scheduler(
             if !saved {
                 return http.Response.error_json(500u16, "db_error", "failed to save routine")
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("service", "scheduler")
-            w.field_str("action", eff_action)
-            w.key("routine")
-            w.value(row)
-            w.end_object()
-            json_raw_response(200u16, w.finish())
+            http.Response.json(200u16, CoreSchedulerSaveReply { action: eff_action.clone(), routine: row })
         }
         "delete" => {
             let rid = json_field_str(parsed, "id").trim()
@@ -1814,15 +2048,7 @@ priv fn handle_ext_core_scheduler(
             let deleted = store.run_store< bool>(fx.db) { mut s =>
                 s.delete_routine(rid) ?? false
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("service", "scheduler")
-            w.field_str("action", "delete")
-            w.field_str("id", rid)
-            w.field_bool("deleted", deleted)
-            w.end_object()
-            json_raw_response(200u16, w.finish())
+            http.Response.json(200u16, CoreSchedulerDeleteReply { id: rid, deleted: deleted })
         }
         _ => http.Response.error_json(400u16, "bad_request", "unsupported scheduler action '${eff_action}'; expected 'list', 'create', or 'delete'")
     }
@@ -1841,14 +2067,7 @@ priv fn handle_ext_core_push(
             let devices = store.run_store< Vec<protocol.PushDevice>>(fx.db) { mut s =>
                 s.list_push_devices() ?? []
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("service", "push")
-            w.field_str("action", eff_action)
-            w.field_u64("count", devices.len())
-            w.end_object()
-            json_raw_response(200u16, w.finish())
+            http.Response.json(200u16, CorePushDevicesReply { action: eff_action.clone(), count: devices.len() })
         }
         "send" | "dispatch" => {
             let thread_id = json_field_str(parsed, "thread_id").trim()
@@ -1877,18 +2096,13 @@ priv fn handle_ext_core_push(
                     created_at_ms: now_ms,
                 }))
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("service", "push")
-            w.field_str("action", eff_action)
-            w.field_bool("suppressed", suppressed)
-            w.field_bool("queued", !suppressed)
-            w.field_u64("targets", devices.len())
-            w.key("alert")
-            w.value(alert)
-            w.end_object()
-            json_raw_response(200u16, w.finish())
+            http.Response.json(200u16, CorePushSendReply {
+                action: eff_action.clone(),
+                suppressed: suppressed,
+                queued: !suppressed,
+                targets: devices.len(),
+                alert: alert,
+            })
         }
         _ => http.Response.error_json(400u16, "bad_request", "unsupported push action '${eff_action}'; expected 'send', 'dispatch', or 'devices'")
     }
@@ -1918,15 +2132,7 @@ priv fn handle_ext_core_vault(
                     scoped.push(k[prefix.len()..k.len()].clone())
                 }
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("service", "vault")
-            w.field_str("action", "list")
-            w.key("keys")
-            w.value(scoped)
-            w.end_object()
-            json_raw_response(200u16, w.finish())
+            http.Response.json(200u16, CoreVaultListReply { keys: scoped })
         }
         "check" | "has" | "exists" => {
             if key.is_empty() {
@@ -1934,15 +2140,7 @@ priv fn handle_ext_core_vault(
             }
             let scoped_key = agent.plugin_vault_key(ext_id, key)
             let reply = open_secret(fx.db, fx.vault_key.view_of(), scoped_key)
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("service", "vault")
-            w.field_str("action", "check")
-            w.field_str("key", key)
-            w.field_bool("exists", reply.found)
-            w.end_object()
-            json_raw_response(200u16, w.finish())
+            http.Response.json(200u16, CoreVaultCheckReply { key: key, exists: reply.found })
         }
         "get" => {
             if key.is_empty() {
@@ -1950,18 +2148,11 @@ priv fn handle_ext_core_vault(
             }
             let scoped_key = agent.plugin_vault_key(ext_id, key)
             let reply = open_secret(fx.db, fx.vault_key.view_of(), scoped_key)
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("service", "vault")
-            w.field_str("action", "get")
-            w.field_str("key", key)
-            w.field_bool("found", reply.found)
-            if reply.found {
-                w.field_str("value", reply.value)
-            }
-            w.end_object()
-            json_raw_response(200u16, w.finish())
+            http.Response.json(200u16, CoreVaultGetReply {
+                key: key,
+                found: reply.found,
+                value: if reply.found { reply.value } else { "" },
+            })
         }
         "set" => {
             if key.is_empty() {
@@ -1973,14 +2164,7 @@ priv fn handle_ext_core_vault(
             if !saved.ok {
                 return http.Response.error_json(500u16, "vault_error", saved.error)
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", true)
-            w.field_str("service", "vault")
-            w.field_str("action", "set")
-            w.field_str("key", key)
-            w.end_object()
-            json_raw_response(200u16, w.finish())
+            http.Response.json(200u16, CoreVaultSetReply { key: key })
         }
         _ => http.Response.error_json(400u16, "bad_request", "unsupported vault action '${eff_action}'; expected 'list', 'check', 'get', or 'set'")
     }
@@ -2000,17 +2184,12 @@ priv fn handle_ext_core_voice(fx: FalqRuntime, action: str) -> http.Response nee
         .Ok(u) => (true, u.provider)
         .Err(_) => (false, "")
     }
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("service", "voice")
-    w.field_str("action", "status")
-    w.field_bool("transcribe_configured", stt_ok)
-    w.field_str("transcribe_provider", stt_provider)
-    w.field_bool("speak_configured", tts_ok)
-    w.field_str("speak_provider", tts_provider)
-    w.end_object()
-    json_raw_response(200u16, w.finish())
+    http.Response.json(200u16, CoreVoiceStatusReply {
+        transcribe_configured: stt_ok,
+        transcribe_provider: stt_provider,
+        speak_configured: tts_ok,
+        speak_provider: tts_provider,
+    })
 }
 
 /// `POST /api/v1/extensions/{id}/core/{service}`: Mika composable core service proxy gated by `ext.enabled`
@@ -2091,52 +2270,37 @@ priv fn json_to_sql_val(v: std.json.Value) -> sql.Val {
     }
 }
 
-priv fn write_sql_val(mut w: std.json.Writer, v: sql.Val) {
+priv fn sql_val_to_json(v: sql.Val) -> std.json.Value {
     match v {
-        .Null => w.null()
-        .Bool(b) => w.bool(b)
-        .Int(n) => w.i64(n)
-        .Real(f) => w.f64(f)
-        .Text(s) => w.str(s)
-        .Bytes(bs) => w.str(std.enc.hex_str(bs.view_of()))
-        _ => w.null()
+        .Null => .Null
+        .Bool(b) => .Bool { value: b }
+        .Int(n) => std.json.Value.from_i64(n)
+        .Real(f) => std.json.Value.from_f64(f)
+        .Text(s) => .Str { value: s.clone() }
+        .Bytes(bs) => .Str { value: std.enc.hex_str(bs.view_of()) }
+        _ => .Null
     }
 }
 
 priv fn encode_sql_query_reply(mode_str: str, rs: sql.Rows) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("mode", mode_str)
-    w.key("columns")
-    w.begin_array()
-    for col in rs.columns {
-        w.str(col)
-    }
-    w.end_array()
-    w.key("rows")
-    w.begin_array()
+    let rows: Vec<Vec<std.json.Value>> = []
     for row in rs.items {
-        w.begin_array()
-        for cell in row.vals {
-            write_sql_val(mut w, cell)
-        }
-        w.end_array()
+        let cells: Vec<std.json.Value> = [sql_val_to_json(cell) for cell in row.vals]
+        rows.push(cells)
     }
-    w.end_array()
-    w.end_object()
-    w.finish()
+    std.json.encode(CoreSqlQueryReply {
+        mode: mode_str.clone(),
+        columns: rs.columns.clone(),
+        rows: rows,
+    })
 }
 
 priv fn encode_sql_exec_reply(mode_str: str, changes: i64, last_rowid: i64) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.field_str("mode", mode_str)
-    w.field_i64("changes", changes)
-    w.field_i64("last_insert_rowid", last_rowid)
-    w.end_object()
-    w.finish()
+    std.json.encode(CoreSqlExecReply {
+        mode: mode_str.clone(),
+        changes: changes,
+        last_insert_rowid: last_rowid,
+    })
 }
 
 /// `POST /api/v1/extensions/{id}/db`: capability-gated (`caps.sqlite`) parameterized SQL `query` / `exec`
@@ -2258,64 +2422,64 @@ priv fn handle_ext_db(
 /// Adds every route of [[FalqExtApi]], whose bodies go where `plan` says.
 priv fn register_ext_routes(mut b: http.RouterBuilder, plan: http.BodyPlan) fails { http.RouteConflict } {
     let policy = http.RoutePolicy { body_plan: plan }
-    b.add(.Post, "/api/v1/auth/session", ROUTE_EXT_AUTH_CREATE, policy)?
-    b.add(.Delete, "/api/v1/auth/session", ROUTE_EXT_AUTH_DELETE, policy)?
-    b.add(.Get, "/api/v1/extensions", ROUTE_EXT_LIST, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/reset", ROUTE_EXT_RESET, policy)?
-    b.add(.Post, "/api/v1/extensions/apply", ROUTE_EXT_APPLY, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/enable", ROUTE_EXT_ENABLE, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/disable", ROUTE_EXT_DISABLE, policy)?
-    b.add(.Get, "/extensions/ui/{id}/{hash}/{file}", ROUTE_EXT_UI_ASSET, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/rpc", ROUTE_EXT_RPC, policy)?
-    b.add(.Get, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_GET, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_POST, policy)?
-    b.add(.Put, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_PUT, policy)?
-    b.add(.Patch, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_PATCH, policy)?
-    b.add(.Delete, "/api/v1/extensions/{id}/http/*rest", ROUTE_EXT_HTTP_DELETE, policy)?
-    b.add(.Get, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_GET, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_POST, policy)?
-    b.add(.Put, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_PUT, policy)?
-    b.add(.Patch, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_PATCH, policy)?
-    b.add(.Delete, "/api/v1/extensions/{id}/http", ROUTE_EXT_HTTP_ROOT_DELETE, policy)?
-    b.add(.Get, "/api/v1/extensions/{id}/kv", ROUTE_EXT_KV_LIST, policy)?
-    b.add(.Get, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_GET, policy)?
-    b.add(.Put, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_PUT, policy)?
-    b.add(.Delete, "/api/v1/extensions/{id}/kv/{key}", ROUTE_EXT_KV_DELETE, policy)?
-    b.add(.Get, "/api/v1/extensions/{id}/marks/{kind}/{entity}", ROUTE_EXT_MARKS_GET, policy)?
-    b.add(.Put, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ROUTE_EXT_MARKS_PUT, policy)?
-    b.add(.Delete, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ROUTE_EXT_MARKS_DELETE, policy)?
-    b.add(.Post, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_REPORT, policy)?
-    b.add(.Get, "/api/v1/extensions/errors", ROUTE_EXT_ERRORS_LIST, policy)?
-    b.add(.Delete, "/api/v1/extensions/{id}/errors", ROUTE_EXT_ERRORS_CLEAR, policy)?
-    b.add(.Get, "/api/v1/extensions/docs", ROUTE_EXT_DOCS, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/read", ROUTE_SYNC_THREAD_READ, policy)?
-    b.add(.Post, "/api/v1/presence", ROUTE_SYNC_PRESENCE_POST, policy)?
-    b.add(.Get, "/api/v1/presence", ROUTE_SYNC_PRESENCE_GET, policy)?
-    b.add(.Post, "/api/v1/pairing", ROUTE_SYNC_PAIRING_CREATE, policy)?
-    b.add(.Post, "/api/v1/pairing/redeem", ROUTE_SYNC_PAIRING_REDEEM, policy)?
-    b.add(.Post, "/api/v1/push/register", ROUTE_SYNC_PUSH_REGISTER, policy)?
-    b.add(.Get, "/api/v1/push/devices", ROUTE_SYNC_PUSH_LIST, policy)?
-    b.add(.Delete, "/api/v1/push/{device_id}", ROUTE_SYNC_PUSH_DELETE, policy)?
-    b.add(.Get, "/api/v1/extensions/{id}/ui", ROUTE_EXT_LUA_UI_GET, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/ui/action", ROUTE_EXT_LUA_UI_ACTION, policy)?
-    b.add(.Get, "/api/v1/system/pressure", ROUTE_SYNC_SYSTEM_PRESSURE, policy)?
-    b.add(.Get, "/api/v1/settings/schema", ROUTE_SYNC_SETTINGS_SCHEMA, policy)?
-    b.add(.Patch, "/api/v1/settings", ROUTE_SYNC_SETTINGS_PATCH, policy)?
-    b.add(.Post, "/api/v1/voice/transcribe", ROUTE_VOICE_TRANSCRIBE, policy)?
-    b.add(.Post, "/api/v1/voice/speak", ROUTE_VOICE_SPEAK, policy)?
-    b.add(.Get, "/app/{id}", ROUTE_EXT_APP_SHELL, policy)?
-    b.add(.Get, "/app/{id}/manifest.webmanifest", ROUTE_EXT_APP_MANIFEST, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/db", ROUTE_EXT_DB, policy)?
-    b.add(.Post, "/api/v1/phone/capabilities", ROUTE_PHONE_CAPABILITIES, policy)?
-    b.add(.Get, "/api/v1/phone/rpc/poll", ROUTE_PHONE_RPC_POLL, policy)?
-    b.add(.Post, "/api/v1/phone/rpc/reply", ROUTE_PHONE_RPC_REPLY, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/core/{service}", ROUTE_EXT_CORE_SERVICE, policy)?
-    b.add(.Get, "/api/v1/extensions/{id}/local-sync", ROUTE_EXT_LOCAL_SYNC_GET, policy)?
-    b.add(.Post, "/api/v1/extensions/{id}/local-sync", ROUTE_EXT_LOCAL_SYNC_POST, http.RoutePolicy { body_plan: plan, max_body: .Some(LOCAL_SYNC_MAX_BODY_BYTES) })?
-    b.add(.Get, "/api/v1/mobile/latest", ROUTE_MOBILE_LATEST, policy)?
-    b.add(.Get, "/api/v1/projects/directory-status", ROUTE_OS_DIR_STATUS, policy)?
-    b.add(.Post, "/api/v1/projects/recover-directory", ROUTE_OS_DIR_RECOVER, policy)?
-    b.add(.Post, "/api/v1/threads/{id}/side-chats/{side_id}/promote", ROUTE_OS_SIDE_CHAT_PROMOTE, policy)?
+    b.add(.Post, "/api/v1/auth/session", ExtApiRoute.AuthCreate.id(), policy)?
+    b.add(.Delete, "/api/v1/auth/session", ExtApiRoute.AuthDelete.id(), policy)?
+    b.add(.Get, "/api/v1/extensions", ExtApiRoute.ExtList.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/reset", ExtApiRoute.ExtReset.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/apply", ExtApiRoute.ExtApply.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/enable", ExtApiRoute.ExtEnable.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/disable", ExtApiRoute.ExtDisable.id(), policy)?
+    b.add(.Get, "/extensions/ui/{id}/{hash}/{file}", ExtApiRoute.ExtUiAsset.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/rpc", ExtApiRoute.ExtRpc.id(), policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/http/*rest", ExtApiRoute.ExtHttpGet.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/http/*rest", ExtApiRoute.ExtHttpPost.id(), policy)?
+    b.add(.Put, "/api/v1/extensions/{id}/http/*rest", ExtApiRoute.ExtHttpPut.id(), policy)?
+    b.add(.Patch, "/api/v1/extensions/{id}/http/*rest", ExtApiRoute.ExtHttpPatch.id(), policy)?
+    b.add(.Delete, "/api/v1/extensions/{id}/http/*rest", ExtApiRoute.ExtHttpDelete.id(), policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/http", ExtApiRoute.ExtHttpRootGet.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/http", ExtApiRoute.ExtHttpRootPost.id(), policy)?
+    b.add(.Put, "/api/v1/extensions/{id}/http", ExtApiRoute.ExtHttpRootPut.id(), policy)?
+    b.add(.Patch, "/api/v1/extensions/{id}/http", ExtApiRoute.ExtHttpRootPatch.id(), policy)?
+    b.add(.Delete, "/api/v1/extensions/{id}/http", ExtApiRoute.ExtHttpRootDelete.id(), policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/kv", ExtApiRoute.ExtKvList.id(), policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/kv/{key}", ExtApiRoute.ExtKvGet.id(), policy)?
+    b.add(.Put, "/api/v1/extensions/{id}/kv/{key}", ExtApiRoute.ExtKvPut.id(), policy)?
+    b.add(.Delete, "/api/v1/extensions/{id}/kv/{key}", ExtApiRoute.ExtKvDelete.id(), policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/marks/{kind}/{entity}", ExtApiRoute.ExtMarksGet.id(), policy)?
+    b.add(.Put, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ExtApiRoute.ExtMarksPut.id(), policy)?
+    b.add(.Delete, "/api/v1/extensions/{id}/marks/{kind}/{entity}/{name}", ExtApiRoute.ExtMarksDelete.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/errors", ExtApiRoute.ExtErrorsReport.id(), policy)?
+    b.add(.Get, "/api/v1/extensions/errors", ExtApiRoute.ExtErrorsList.id(), policy)?
+    b.add(.Delete, "/api/v1/extensions/{id}/errors", ExtApiRoute.ExtErrorsClear.id(), policy)?
+    b.add(.Get, "/api/v1/extensions/docs", ExtApiRoute.ExtDocs.id(), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/read", ExtApiRoute.SyncThreadRead.id(), policy)?
+    b.add(.Post, "/api/v1/presence", ExtApiRoute.SyncPresencePost.id(), policy)?
+    b.add(.Get, "/api/v1/presence", ExtApiRoute.SyncPresenceGet.id(), policy)?
+    b.add(.Post, "/api/v1/pairing", ExtApiRoute.SyncPairingCreate.id(), policy)?
+    b.add(.Post, "/api/v1/pairing/redeem", ExtApiRoute.SyncPairingRedeem.id(), policy)?
+    b.add(.Post, "/api/v1/push/register", ExtApiRoute.SyncPushRegister.id(), policy)?
+    b.add(.Get, "/api/v1/push/devices", ExtApiRoute.SyncPushList.id(), policy)?
+    b.add(.Delete, "/api/v1/push/{device_id}", ExtApiRoute.SyncPushDelete.id(), policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/ui", ExtApiRoute.ExtLuaUiGet.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/ui/action", ExtApiRoute.ExtLuaUiAction.id(), policy)?
+    b.add(.Get, "/api/v1/system/pressure", ExtApiRoute.SyncSystemPressure.id(), policy)?
+    b.add(.Get, "/api/v1/settings/schema", ExtApiRoute.SyncSettingsSchema.id(), policy)?
+    b.add(.Patch, "/api/v1/settings", ExtApiRoute.SyncSettingsPatch.id(), policy)?
+    b.add(.Post, "/api/v1/voice/transcribe", ExtApiRoute.VoiceTranscribe.id(), policy)?
+    b.add(.Post, "/api/v1/voice/speak", ExtApiRoute.VoiceSpeak.id(), policy)?
+    b.add(.Get, "/app/{id}", ExtApiRoute.ExtAppShell.id(), policy)?
+    b.add(.Get, "/app/{id}/manifest.webmanifest", ExtApiRoute.ExtAppManifest.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/db", ExtApiRoute.ExtDb.id(), policy)?
+    b.add(.Post, "/api/v1/phone/capabilities", ExtApiRoute.PhoneCapabilities.id(), policy)?
+    b.add(.Get, "/api/v1/phone/rpc/poll", ExtApiRoute.PhoneRpcPoll.id(), policy)?
+    b.add(.Post, "/api/v1/phone/rpc/reply", ExtApiRoute.PhoneRpcReply.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/core/{service}", ExtApiRoute.ExtCoreService.id(), policy)?
+    b.add(.Get, "/api/v1/extensions/{id}/local-sync", ExtApiRoute.ExtLocalSyncGet.id(), policy)?
+    b.add(.Post, "/api/v1/extensions/{id}/local-sync", ExtApiRoute.ExtLocalSyncPost.id(), http.RoutePolicy { body_plan: plan, max_body: .Some(LOCAL_SYNC_MAX_BODY_BYTES) })?
+    b.add(.Get, "/api/v1/mobile/latest", ExtApiRoute.MobileLatest.id(), policy)?
+    b.add(.Get, "/api/v1/projects/directory-status", ExtApiRoute.OsDirStatus.id(), policy)?
+    b.add(.Post, "/api/v1/projects/recover-directory", ExtApiRoute.OsDirRecover.id(), policy)?
+    b.add(.Post, "/api/v1/threads/{id}/side-chats/{side_id}/promote", ExtApiRoute.OsSideChatPromote.id(), policy)?
     add_parity_routes(mut b, policy)?
     add_github_ext_routes(mut b, policy)?
     add_usage_limits_routes(mut b, policy)?
@@ -2370,18 +2534,18 @@ pub fn handle_falq_ext_request(
     jwt_secret: str,
     mut req: http.Request,
 ) -> http.Response needs { store.FalqDb, http.App, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, crypto.Crypto } {
-        match req.route_id {
-            ROUTE_EXT_AUTH_CREATE => {
+        match ExtApiRoute.from_id(req.route_id) {
+            .Some(.AuthCreate) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_auth_session_create(fx, ext_host, req, access_key, jwt_secret)
             }
-            ROUTE_EXT_AUTH_DELETE => {
+            .Some(.AuthDelete) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_auth_session_delete(fx, ext_host, req)
             }
-            ROUTE_EXT_LIST => {
+            .Some(.ExtList) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 let surface = query_value(req, "surface")
@@ -2390,27 +2554,27 @@ pub fn handle_falq_ext_request(
                 }
                 json_raw_response(200u16, build_extensions_json(fx, ext_host, surface))
             }
-            ROUTE_EXT_APPLY => {
+            .Some(.ExtApply) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_apply(fx, ext_host, req)
             }
-            ROUTE_EXT_ENABLE => {
+            .Some(.ExtEnable) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_set_enabled(fx, ext_host, decode_path_segment(req.param(0u64) ?? ""), true)
             }
-            ROUTE_EXT_DISABLE => {
+            .Some(.ExtDisable) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_set_enabled(fx, ext_host, decode_path_segment(req.param(0u64) ?? ""), false)
             }
-            ROUTE_EXT_RESET => {
+            .Some(.ExtReset) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_reset(fx, ext_host, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_EXT_UI_ASSET => {
+            .Some(.ExtUiAsset) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_ui_asset(
@@ -2422,42 +2586,42 @@ pub fn handle_falq_ext_request(
                     decode_path_segment(req.param(2u64) ?? ""),
                 )
             }
-            ROUTE_EXT_RPC => {
+            .Some(.ExtRpc) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_rpc(cell, fx, req, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_EXT_HTTP_GET | ROUTE_EXT_HTTP_POST | ROUTE_EXT_HTTP_PUT | ROUTE_EXT_HTTP_PATCH | ROUTE_EXT_HTTP_DELETE => {
+            .Some(.ExtHttpGet) | .Some(.ExtHttpPost) | .Some(.ExtHttpPut) | .Some(.ExtHttpPatch) | .Some(.ExtHttpDelete) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_http(cell, fx, req, decode_path_segment(req.param(0u64) ?? ""), req.param(1u64) ?? "")
             }
-            ROUTE_EXT_HTTP_ROOT_GET | ROUTE_EXT_HTTP_ROOT_POST | ROUTE_EXT_HTTP_ROOT_PUT | ROUTE_EXT_HTTP_ROOT_PATCH | ROUTE_EXT_HTTP_ROOT_DELETE => {
+            .Some(.ExtHttpRootGet) | .Some(.ExtHttpRootPost) | .Some(.ExtHttpRootPut) | .Some(.ExtHttpRootPatch) | .Some(.ExtHttpRootDelete) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_http(cell, fx, req, decode_path_segment(req.param(0u64) ?? ""), "")
             }
-            ROUTE_EXT_KV_LIST => {
+            .Some(.ExtKvList) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_kv_list(fx, req, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_EXT_KV_GET => {
+            .Some(.ExtKvGet) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_kv_get(fx, decode_path_segment(req.param(0u64) ?? ""), decode_path_segment(req.param(1u64) ?? ""))
             }
-            ROUTE_EXT_KV_PUT => {
+            .Some(.ExtKvPut) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_kv_put(fx, req, decode_path_segment(req.param(0u64) ?? ""), decode_path_segment(req.param(1u64) ?? ""))
             }
-            ROUTE_EXT_KV_DELETE => {
+            .Some(.ExtKvDelete) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_kv_delete(fx, decode_path_segment(req.param(0u64) ?? ""), decode_path_segment(req.param(1u64) ?? ""))
             }
-            ROUTE_EXT_MARKS_GET => {
+            .Some(.ExtMarksGet) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_marks_get(
@@ -2467,7 +2631,7 @@ pub fn handle_falq_ext_request(
                     decode_path_segment(req.param(2u64) ?? ""),
                 )
             }
-            ROUTE_EXT_MARKS_PUT => {
+            .Some(.ExtMarksPut) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_marks_put(fx, req, store.EntityMarkKey {
@@ -2477,7 +2641,7 @@ pub fn handle_falq_ext_request(
                     key: decode_path_segment(req.param(3u64) ?? ""),
                 })
             }
-            ROUTE_EXT_MARKS_DELETE => {
+            .Some(.ExtMarksDelete) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_marks_delete(fx, store.EntityMarkKey {
@@ -2487,116 +2651,116 @@ pub fn handle_falq_ext_request(
                     key: decode_path_segment(req.param(3u64) ?? ""),
                 })
             }
-            ROUTE_EXT_ERRORS_REPORT => {
+            .Some(.ExtErrorsReport) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_errors_report(fx, ext_host, req)
             }
-            ROUTE_EXT_ERRORS_LIST => {
+            .Some(.ExtErrorsList) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_errors_list(fx, req)
             }
-            ROUTE_EXT_DOCS => handle_ext_docs(req)
-            ROUTE_SYNC_THREAD_READ => {
+            .Some(.ExtDocs) => handle_ext_docs(req)
+            .Some(.SyncThreadRead) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_thread_read(fx, decode_path_segment(req.param(0u64) ?? ""), req)
             }
-            ROUTE_SYNC_PRESENCE_POST => handle_presence_update(ext_host, req)
-            ROUTE_SYNC_PRESENCE_GET => handle_presence_list(ext_host)
-            ROUTE_SYNC_PAIRING_CREATE => {
+            .Some(.SyncPresencePost) => handle_presence_update(ext_host, req)
+            .Some(.SyncPresenceGet) => handle_presence_list(ext_host)
+            .Some(.SyncPairingCreate) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_pairing_create(fx, req)
             }
-            ROUTE_SYNC_PAIRING_REDEEM => {
+            .Some(.SyncPairingRedeem) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_pairing_redeem(fx, req, access_key)
             }
-            ROUTE_SYNC_PUSH_REGISTER => {
+            .Some(.SyncPushRegister) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_push_register(fx, req)
             }
-            ROUTE_SYNC_PUSH_LIST => {
+            .Some(.SyncPushList) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_push_list(fx)
             }
-            ROUTE_SYNC_PUSH_DELETE => {
+            .Some(.SyncPushDelete) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_push_delete(fx, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_EXT_LUA_UI_GET => {
+            .Some(.ExtLuaUiGet) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_lua_ui_get(cell, fx, req, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_EXT_LUA_UI_ACTION => {
+            .Some(.ExtLuaUiAction) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_lua_ui_action(cell, fx, req, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_SYNC_SYSTEM_PRESSURE => {
+            .Some(.SyncSystemPressure) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_system_pressure(fx)
             }
-            ROUTE_SYNC_SETTINGS_SCHEMA => handle_settings_schema()
-            ROUTE_SYNC_SETTINGS_PATCH => {
+            .Some(.SyncSettingsSchema) => handle_settings_schema()
+            .Some(.SyncSettingsPatch) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_settings_patch(fx, req)
             }
-            ROUTE_VOICE_TRANSCRIBE => {
+            .Some(.VoiceTranscribe) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_voice_transcribe(fx, req)
             }
-            ROUTE_VOICE_SPEAK => {
+            .Some(.VoiceSpeak) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_voice_speak(fx, req)
             }
-            ROUTE_EXT_ERRORS_CLEAR => {
+            .Some(.ExtErrorsClear) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_errors_clear(fx, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_EXT_APP_SHELL => {
+            .Some(.ExtAppShell) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_app_shell(fx, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_EXT_APP_MANIFEST => {
+            .Some(.ExtAppManifest) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_app_manifest(fx, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_EXT_DB => {
+            .Some(.ExtDb) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_db(fx, ext_host, req, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_PHONE_CAPABILITIES => {
+            .Some(.PhoneCapabilities) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_phone_capabilities(fx, req)
             }
-            ROUTE_PHONE_RPC_POLL => {
+            .Some(.PhoneRpcPoll) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_phone_rpc_poll(fx, req)
             }
-            ROUTE_PHONE_RPC_REPLY => {
+            .Some(.PhoneRpcReply) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_phone_rpc_reply(fx, req)
             }
-            ROUTE_EXT_CORE_SERVICE => {
+            .Some(.ExtCoreService) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_core_service(
@@ -2607,22 +2771,22 @@ pub fn handle_falq_ext_request(
                     decode_path_segment(req.param(1u64) ?? ""),
                 )
             }
-            ROUTE_EXT_LOCAL_SYNC_GET => {
+            .Some(.ExtLocalSyncGet) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_local_sync_get(fx, ext_host, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_EXT_LOCAL_SYNC_POST => {
+            .Some(.ExtLocalSyncPost) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_ext_local_sync_post(fx, ext_host, req, decode_path_segment(req.param(0u64) ?? ""))
             }
-            ROUTE_MOBILE_LATEST => {
+            .Some(.MobileLatest) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 handle_mobile_latest(fx)
             }
-            ROUTE_OS_DIR_STATUS => {
+            .Some(.OsDirStatus) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 let path = query_value(req, "path")
@@ -2631,7 +2795,7 @@ pub fn handle_falq_ext_request(
                     .Err(http.Answered { answer }) => answer
                 }
             }
-            ROUTE_OS_DIR_RECOVER => {
+            .Some(.OsDirRecover) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 let body = std.json.decode_bytes<RecoverDirectoryRequest>(req.body_bytes()) catch {
@@ -2642,7 +2806,7 @@ pub fn handle_falq_ext_request(
                     .Err(http.Answered { answer }) => answer
                 }
             }
-            ROUTE_OS_SIDE_CHAT_PROMOTE => {
+            .Some(.OsSideChatPromote) => {
                 let fx = FalqRuntime.from_cell(cell)
                 defer FalqRuntime.close(move fx)
                 let tid = decode_path_segment(req.param(0u64) ?? "")
@@ -2657,7 +2821,7 @@ pub fn handle_falq_ext_request(
                     .Err(http.Answered { answer }) => answer
                 }
             }
-            _ => {
+            .None => {
                 if req.route_id >= 9800u32 && req.route_id <= 10199u32 {
                     let fx = FalqRuntime.from_cell(cell)
                     defer FalqRuntime.close(move fx)

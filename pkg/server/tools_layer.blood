@@ -498,19 +498,20 @@ priv fn run_hashline_edit(fx: FalqRuntime, job: agent.TurnJob, a: agent.ToolArgs
     write_guarded(fx, job, target, { before => try plan_hashline_edit(fx, target, before, edits.view_of()) })?
 }
 
+@derive(std.Json)
+priv struct HashlineEditReply {
+    updated: str
+    diff: str
+    applied: u64
+    @std.Json(omit_empty)
+    warning: str = ""
+}
+
 priv fn plan_hashline_edit(fx: FalqRuntime, target: WriteTarget, before: Option<str>, edits: [agent.HashlineEditOp]) -> PlannedWrite needs { std.sys.Fs } fails { agent.ToolError } {
     let text = existing_text(target, before)?
     let r = agent.apply_hashline_edits(text, edits)?
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("updated", r.updated)
-    w.field_str("diff", r.diff)
-    w.field_u64("applied", r.applied)
-    if syntax_warning(fx, target.path, text, r.updated) is .Some(why) {
-        w.field_str("warning", why)
-    }
-    w.end_object()
-    PlannedWrite { text: .Some(r.updated), reply: w.finish() }
+    let warning = syntax_warning(fx, target.path, text, r.updated) ?? ""
+    PlannedWrite { text: .Some(r.updated.clone()), reply: std.json.encode(HashlineEditReply { updated: r.updated, diff: r.diff, applied: r.applied, warning: warning }) }
 }
 
 priv fn plan_patch(fx: FalqRuntime, target: WriteTarget, old: str, patch: str) -> PlannedWrite needs { std.sys.Fs } fails { agent.ToolError } {
@@ -2188,6 +2189,51 @@ priv fn refuse_workspace_cap_escalation(tool: str, cwd: str, caps: agent.Extensi
     }
 }
 
+@derive(std.Json)
+priv struct ExtListToolItem {
+    id: str
+    name: str
+    version: str
+    path: str
+    trust_scope: str
+    has_ui: bool
+    has_theme: bool
+    theme_id: str
+    theme_file: str
+}
+
+@derive(std.Json)
+priv struct ExtListToolReply {
+    extensions_dir: str
+    config_path: str
+    active_theme: str
+    extensions: Vec<ExtListToolItem>
+}
+
+@derive(std.Json)
+priv struct ExtCheckToolReply {
+    ok: bool
+    id: str
+    version: str
+    path: str
+    conflicts: Vec<agent.TokenConflictDiagnostic>
+    diagnostics: Vec<agent.ExtDiagnostic>
+    types_checked: bool
+}
+
+@derive(std.Json)
+priv struct ExtVerifyToolReply {
+    ok: bool
+    id: str
+    stdout: str
+    stderr: str
+}
+
+@derive(std.Json)
+priv struct ExtErrorsToolReply {
+    errors: Vec<store.ExtUiError>
+}
+
 /// Handles `ext_list`, `ext_new`, `ext_check`, `ext_apply`, `ext_verify`, and `ext_errors` agent tool calls.
 /// Returns `.None` for any other tool name.
 pub fn run_ext_agent_tool(
@@ -2199,28 +2245,26 @@ pub fn run_ext_agent_tool(
         "ext_list" => {
             let cfg = fx.current_config()
             let exts = installed_extensions(fx, cwd)
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("extensions_dir", agent.extensions_dir(fx.home_dir))
-            w.field_str("config_path", ext_config_target(fx))
-            w.field_str("active_theme", cfg.ui.theme)
-            w.field_array("extensions") { mut arr =>
-                for e in exts {
-                    arr.begin_object()
-                    arr.field_str("id", e.id)
-                    arr.field_str("name", e.name)
-                    arr.field_str("version", e.version)
-                    arr.field_str("path", e.path)
-                    arr.field_str("trust_scope", e.trust_scope)
-                    arr.field_bool("has_ui", !e.ui.entry.is_empty())
-                    arr.field_bool("has_theme", !e.theme.file.is_empty())
-                    arr.field_str("theme_id", e.theme.id)
-                    arr.field_str("theme_file", e.theme.file)
-                    arr.end_object()
-                }
+            let items: Vec<ExtListToolItem> = []
+            for e in exts {
+                items.push(ExtListToolItem {
+                    id: e.id.clone(),
+                    name: e.name.clone(),
+                    version: e.version.clone(),
+                    path: e.path.clone(),
+                    trust_scope: e.trust_scope.clone(),
+                    has_ui: !e.ui.entry.is_empty(),
+                    has_theme: !e.theme.file.is_empty(),
+                    theme_id: e.theme.id.clone(),
+                    theme_file: e.theme.file.clone(),
+                })
             }
-            w.end_object()
-            .Some(w.finish())
+            .Some(std.json.encode(ExtListToolReply {
+                extensions_dir: agent.extensions_dir(fx.home_dir),
+                config_path: ext_config_target(fx),
+                active_theme: cfg.ui.theme,
+                extensions: items,
+            }))
         }
         "ext_new" => {
             let a = tool_args(call)?
@@ -2249,19 +2293,15 @@ pub fn run_ext_agent_tool(
                     let exts = installed_extensions(fx, cwd)
                     let report = agent.resolve_token_conflicts(exts.view_of(), cfg.ui.tokens)
                     let found = check_ext_parts(fx.home_dir, e, fx.base_child_env)?
-                    let w = std.json.Writer.new()
-                    w.begin_object()
-                    w.field_bool("ok", !found.diagnostics.any({ d => d.severity == "error" }))
-                    w.field_str("id", e.id)
-                    w.field_str("version", e.version)
-                    w.field_str("path", e.path)
-                    w.key("conflicts")
-                    w.value(report.conflicts)
-                    w.key("diagnostics")
-                    w.value(found.diagnostics)
-                    w.field_bool("types_checked", found.types_checked)
-                    w.end_object()
-                    .Some(w.finish())
+                    .Some(std.json.encode(ExtCheckToolReply {
+                        ok: !found.diagnostics.any({ d => d.severity == "error" }),
+                        id: e.id,
+                        version: e.version,
+                        path: e.path,
+                        conflicts: report.conflicts,
+                        diagnostics: found.diagnostics,
+                        types_checked: found.types_checked,
+                    }))
                 }
             }
         }
@@ -2309,14 +2349,7 @@ pub fn run_ext_agent_tool(
                 std.sys.IoError { .. } => fail tool_error(call.name, "failed to launch node verifier")
             }
             let ok = !ran.timed_out && ran.status is .Code { code } && code == 0u8
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_bool("ok", ok)
-            w.field_str("id", id)
-            w.field_str("stdout", ran.stdout)
-            w.field_str("stderr", ran.stderr)
-            w.end_object()
-            .Some(w.finish())
+            .Some(std.json.encode(ExtVerifyToolReply { ok: ok, id: id, stdout: ran.stdout, stderr: ran.stderr }))
         }
         "ext_errors" => {
             let a = tool_args(call)?
@@ -2325,12 +2358,7 @@ pub fn run_ext_agent_tool(
             let rows = store.run_store< Vec<store.ExtUiError>>(fx.db) { mut s =>
                 s.list_ext_ui_errors(ext_id, limit) ?? []
             }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.key("errors")
-            w.value(rows)
-            w.end_object()
-            .Some(w.finish())
+            .Some(std.json.encode(ExtErrorsToolReply { errors: rows }))
         }
         _ => .None
     }

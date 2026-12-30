@@ -14,9 +14,28 @@ namespace server
 
 // ---- route IDs (reserved range 9840..9849; disjoint from parity 9800..9819, github 9820..9839, gateway 9910..9911, ext_api 9950..10004) ----
 
-pub const ROUTE_USAGE_LIMITS_GET: u32 = 9840u32
-pub const ROUTE_USAGE_LIMITS_REFRESH: u32 = 9841u32
-pub const ROUTE_USAGE_LIMITS_INGEST: u32 = 9842u32
+priv enum UsageLimitsRoute {
+    Get,
+    Refresh,
+    Ingest,
+}
+
+pub fn UsageLimitsRoute.id(r: UsageLimitsRoute) -> u32 {
+    match r {
+        .Get => 9840u32
+        .Refresh => 9841u32
+        .Ingest => 9842u32
+    }
+}
+
+pub fn UsageLimitsRoute.from_id(id: u32) -> Option<UsageLimitsRoute> {
+    match id {
+        9840u32 => .Some(.Get)
+        9841u32 => .Some(.Refresh)
+        9842u32 => .Some(.Ingest)
+        _ => .None
+    }
+}
 
 /// SQLite `falq_meta` key storing the last persisted usage-limits snapshot JSON.
 pub const USAGE_LIMITS_META_KEY: str = "provider_usage_limits_cache_json"
@@ -299,158 +318,205 @@ pub fn normalize_usage_provider_id(harness_id: str) -> str {
 
 // ---- wire serialization (exact camelCase schema) ----
 
-priv fn ul_write_window(mut w: std.json.Writer, win: UsageWindowWire) {
-    w.begin_object()
-    w.key("id"); w.str(win.id)
-    w.key("kind"); w.str(ul_valid_kind(win.kind))
-    w.key("label"); w.str(win.label)
-    if !win.model_ids.is_empty() {
-        w.key("modelIds")
-        w.begin_array()
-        for m in win.model_ids { w.str(m) }
-        w.end_array()
-    }
-    if !win.provider_ids.is_empty() {
-        w.key("providerIds")
-        w.begin_array()
-        for p in win.provider_ids { w.str(p) }
-        w.end_array()
-    }
-    w.key("usedPercent"); w.f64(ul_clamp_pct(win.used_percent))
-    if !win.resets_at.is_empty() {
-        w.key("resetsAt"); w.str(win.resets_at)
-    }
-    w.key("resetsInSeconds"); w.i64(if win.resets_in_seconds > 0i64 { win.resets_in_seconds } else { 0i64 })
-    w.key("source"); w.str(ul_valid_source(win.source))
-    w.key("staleAfterMs"); w.i64(if win.stale_after_ms > 0i64 { win.stale_after_ms } else { USAGE_LIMITS_STALE_AFTER_MS })
-    if win.overage_allowed is .Some(ov) {
-        w.key("overageAllowed"); w.bool(ov)
-    }
-    if win.window_duration_mins is .Some(mins) {
-        w.key("windowDurationMins"); w.u64(mins)
-    }
-    w.end_object()
+@derive(std.Json)
+priv struct UlWindowJson {
+    id: str
+    kind: str
+    label: str
+    @std.Json(rename: "modelIds", omit_empty)
+    model_ids: Vec<str> = []
+    @std.Json(rename: "providerIds", omit_empty)
+    provider_ids: Vec<str> = []
+    @std.Json(rename: "usedPercent")
+    used_percent: f64
+    @std.Json(rename: "resetsAt", omit_empty)
+    resets_at: str = ""
+    @std.Json(rename: "resetsInSeconds")
+    resets_in_seconds: i64
+    source: str
+    @std.Json(rename: "staleAfterMs")
+    stale_after_ms: i64
+    @std.Json(rename: "overageAllowed", omit_empty)
+    overage_allowed: Option<bool> = .None
+    @std.Json(rename: "windowDurationMins", omit_empty)
+    window_duration_mins: Option<u64> = .None
 }
 
-priv fn ul_write_provider(mut w: std.json.Writer, p: ProviderUsageLimitsWire) {
-    w.begin_object()
-    w.key("checkedAt"); w.str(p.checked_at)
-    w.key("source"); w.str(ul_valid_source(p.source))
-    w.key("staleAfterMs"); w.i64(if p.stale_after_ms > 0i64 { p.stale_after_ms } else { USAGE_LIMITS_STALE_AFTER_MS })
-    if p.stale {
-        w.key("stale"); w.bool(true)
-    }
-    if !p.last_error.is_empty() {
-        w.key("lastError"); w.str(p.last_error)
-    }
-    if p.session_turns > 0i64 || p.session_input_tokens > 0i64 || p.session_output_tokens > 0i64 {
-        w.key("sessionInputTokens"); w.i64(p.session_input_tokens)
-        w.key("sessionOutputTokens"); w.i64(p.session_output_tokens)
-        w.key("sessionTurns"); w.i64(p.session_turns)
-    }
-    w.key("windows")
-    w.begin_array()
-    for win in p.windows {
-        ul_write_window(mut w, win)
-    }
-    w.end_array()
-    if p.zero_spend_cap is .Some(z) {
-        w.key("zeroSpendCap"); w.bool(z)
-    }
-    if !p.credential_fingerprint.is_empty() {
-        w.key("credentialFingerprint"); w.str(p.credential_fingerprint)
-    }
-    if p.external_usage is .Some(ext) {
-        w.key("externalUsage")
-        w.begin_object()
-        w.key("label"); w.str(ext.label)
-        w.key("url"); w.str(ext.url)
-        w.end_object()
-    }
-    if p.needs_usage_access {
-        w.key("needsUsageAccess"); w.bool(true)
-    }
-    if p.unavailable is .Some(u) {
-        w.key("unavailable")
-        w.begin_object()
-        w.key("reason"); w.str(u.reason)
-        if !u.message.is_empty() {
-            w.key("message"); w.str(u.message)
-        }
-        w.end_object()
-    }
-    w.end_object()
+@derive(std.Json)
+priv struct UlExternalUsageJson {
+    label: str
+    url: str
 }
 
-priv fn ul_write_source(mut w: std.json.Writer, src: UsageLimitSourceSnapshotWire) {
-    w.begin_object()
-    w.key("id"); w.str(src.id)
-    w.key("kind"); w.str(src.kind)
-    w.key("label"); w.str(src.label)
-    if !src.endpoint.is_empty() {
-        w.key("endpoint"); w.str(src.endpoint)
+@derive(std.Json)
+priv struct UlUnavailableJson {
+    reason: str
+    @std.Json(omit_empty)
+    message: str = ""
+}
+
+@derive(std.Json)
+priv struct UlProviderJson {
+    @std.Json(rename: "checkedAt")
+    checked_at: str
+    source: str
+    @std.Json(rename: "staleAfterMs")
+    stale_after_ms: i64
+    @std.Json(omit_empty)
+    stale: Option<bool> = .None
+    @std.Json(rename: "lastError", omit_empty)
+    last_error: str = ""
+    @std.Json(rename: "sessionInputTokens", omit_empty)
+    session_input_tokens: Option<i64> = .None
+    @std.Json(rename: "sessionOutputTokens", omit_empty)
+    session_output_tokens: Option<i64> = .None
+    @std.Json(rename: "sessionTurns", omit_empty)
+    session_turns: Option<i64> = .None
+    windows: Vec<UlWindowJson>
+    @std.Json(rename: "zeroSpendCap", omit_empty)
+    zero_spend_cap: Option<bool> = .None
+    @std.Json(rename: "credentialFingerprint", omit_empty)
+    credential_fingerprint: str = ""
+    @std.Json(rename: "externalUsage", omit_empty)
+    external_usage: Option<UlExternalUsageJson> = .None
+    @std.Json(rename: "needsUsageAccess", omit_empty)
+    needs_usage_access: Option<bool> = .None
+    @std.Json(omit_empty)
+    unavailable: Option<UlUnavailableJson> = .None
+}
+
+@derive(std.Json)
+priv struct UlQuotaAccountJson {
+    id: str
+    label: str
+    @std.Json(rename: "providerInstanceId", omit_empty)
+    provider_instance_id: str = ""
+    windows: Vec<UlWindowJson>
+}
+
+@derive(std.Json)
+priv struct UlSourceJson {
+    id: str
+    kind: str
+    label: str
+    @std.Json(omit_empty)
+    endpoint: str = ""
+    @std.Json(rename: "checkedAt")
+    checked_at: str
+    accounts: Vec<std.json.Value> = []
+    @std.Json(rename: "quotaAccounts", omit_empty)
+    quota_accounts: Vec<UlQuotaAccountJson> = []
+    @std.Json(omit_empty)
+    error: str = ""
+}
+
+@derive(std.Json)
+priv struct UlSnapshotJson {
+    ok: bool
+    checked_at: str
+    providers: std.json.Value
+    sources: Vec<UlSourceJson>
+}
+
+priv fn ul_to_window_json(win: UsageWindowWire) -> UlWindowJson {
+    UlWindowJson {
+        id: win.id.clone(),
+        kind: ul_valid_kind(win.kind),
+        label: win.label.clone(),
+        model_ids: win.model_ids.clone(),
+        provider_ids: win.provider_ids.clone(),
+        used_percent: ul_clamp_pct(win.used_percent),
+        resets_at: win.resets_at.clone(),
+        resets_in_seconds: if win.resets_in_seconds > 0i64 { win.resets_in_seconds } else { 0i64 },
+        source: ul_valid_source(win.source),
+        stale_after_ms: if win.stale_after_ms > 0i64 { win.stale_after_ms } else { USAGE_LIMITS_STALE_AFTER_MS },
+        overage_allowed: win.overage_allowed,
+        window_duration_mins: win.window_duration_mins,
     }
-    w.key("checkedAt"); w.str(src.checked_at)
-    w.key("accounts")
-    w.begin_array()
-    w.end_array()
-    if !src.quota_accounts.is_empty() {
-        w.key("quotaAccounts")
-        w.begin_array()
-        for acc in src.quota_accounts {
-            w.begin_object()
-            w.key("id"); w.str(acc.id)
-            w.key("label"); w.str(acc.label)
-            if !acc.provider_instance_id.is_empty() {
-                w.key("providerInstanceId"); w.str(acc.provider_instance_id)
-            }
-            w.key("windows")
-            w.begin_array()
-            for win in acc.windows {
-                ul_write_window(mut w, win)
-            }
-            w.end_array()
-            w.end_object()
-        }
-        w.end_array()
+}
+
+priv fn ul_to_provider_json(p: ProviderUsageLimitsWire) -> UlProviderJson {
+    let has_session = p.session_turns > 0i64 || p.session_input_tokens > 0i64 || p.session_output_tokens > 0i64
+    let windows: Vec<UlWindowJson> = [ul_to_window_json(win) for win in p.windows]
+    UlProviderJson {
+        checked_at: p.checked_at.clone(),
+        source: ul_valid_source(p.source),
+        stale_after_ms: if p.stale_after_ms > 0i64 { p.stale_after_ms } else { USAGE_LIMITS_STALE_AFTER_MS },
+        stale: if p.stale { .Some(true) } else { .None },
+        last_error: p.last_error.clone(),
+        session_input_tokens: if has_session { .Some(p.session_input_tokens) } else { .None },
+        session_output_tokens: if has_session { .Some(p.session_output_tokens) } else { .None },
+        session_turns: if has_session { .Some(p.session_turns) } else { .None },
+        windows: windows,
+        zero_spend_cap: p.zero_spend_cap,
+        credential_fingerprint: p.credential_fingerprint.clone(),
+        external_usage: if p.external_usage is .Some(ext) {
+            .Some(UlExternalUsageJson { label: ext.label.clone(), url: ext.url.clone() })
+        } else {
+            .None
+        },
+        needs_usage_access: if p.needs_usage_access { .Some(true) } else { .None },
+        unavailable: if p.unavailable is .Some(u) {
+            .Some(UlUnavailableJson { reason: u.reason.clone(), message: u.message.clone() })
+        } else {
+            .None
+        },
     }
-    if !src.error.is_empty() {
-        w.key("error"); w.str(src.error)
+}
+
+priv fn ul_to_source_json(src: UsageLimitSourceSnapshotWire) -> UlSourceJson {
+    let quota_accounts: Vec<UlQuotaAccountJson> = []
+    for acc in src.quota_accounts {
+        let windows: Vec<UlWindowJson> = [ul_to_window_json(win) for win in acc.windows]
+        quota_accounts.push(UlQuotaAccountJson {
+            id: acc.id.clone(),
+            label: acc.label.clone(),
+            provider_instance_id: acc.provider_instance_id.clone(),
+            windows: windows,
+        })
     }
-    w.end_object()
+    UlSourceJson {
+        id: src.id.clone(),
+        kind: src.kind.clone(),
+        label: src.label.clone(),
+        endpoint: src.endpoint.clone(),
+        checked_at: src.checked_at.clone(),
+        quota_accounts: quota_accounts,
+        error: src.error.clone(),
+    }
 }
 
 /// Encodes a full `UsageLimitsSnapshotWire` into the exact JSON contract expected by clients.
 pub fn encode_usage_limits_snapshot_json(snap: UsageLimitsSnapshotWire) -> str {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("ok"); w.bool(snap.ok)
-    w.key("checked_at"); w.str(snap.checked_at)
-    w.key("providers")
-    w.begin_object()
+    let p_keys: Vec<str> = []
+    let p_vals: Vec<std.json.Value> = []
     let written: Set<str> = Set.new()
     for pid in UL_KNOWN_PROVIDERS {
         if snap.providers.lookup_str(pid) is .Some(p) {
-            w.key(pid)
-            ul_write_provider(mut w, p)
+            let enc = std.json.encode(ul_to_provider_json(p))
+            if (try std.json.Value.parse(enc)) is .Ok(v) {
+                p_keys.push(pid.clone())
+                p_vals.push(v)
+            }
             let _ = written.insert(pid.clone())
         }
     }
     for k in snap.providers.keys() {
         if !written.contains(k) && snap.providers.lookup_str(k) is .Some(p) {
-            w.key(k)
-            ul_write_provider(mut w, p)
+            let enc = std.json.encode(ul_to_provider_json(p))
+            if (try std.json.Value.parse(enc)) is .Ok(v) {
+                p_keys.push(k.clone())
+                p_vals.push(v)
+            }
         }
     }
-    w.end_object()
-    w.key("sources")
-    w.begin_array()
-    for src in snap.sources {
-        ul_write_source(mut w, src)
-    }
-    w.end_array()
-    w.end_object()
-    w.finish()
+    let sources: Vec<UlSourceJson> = [ul_to_source_json(src) for src in snap.sources]
+    std.json.encode(UlSnapshotJson {
+        ok: snap.ok,
+        checked_at: snap.checked_at.clone(),
+        providers: zlp_json_obj(p_keys.view_of(), p_vals.view_of()),
+        sources: sources,
+    })
 }
 
 // ---- wire deserialization (for cache reload & live merges) ----
@@ -1836,9 +1902,9 @@ pub fn record_turn_usage_telemetry(
 /// Registers `GET /api/v1/providers/usage-limits`, `POST /api/v1/providers/usage-limits/refresh`,
 /// and `POST /api/v1/providers/usage-limits/ingest`.
 pub fn add_usage_limits_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
-    b.add(.Get, "/api/v1/providers/usage-limits", ROUTE_USAGE_LIMITS_GET, policy)?
-    b.add(.Post, "/api/v1/providers/usage-limits/refresh", ROUTE_USAGE_LIMITS_REFRESH, policy)?
-    b.add(.Post, "/api/v1/providers/usage-limits/ingest", ROUTE_USAGE_LIMITS_INGEST, policy)?
+    b.add(.Get, "/api/v1/providers/usage-limits", UsageLimitsRoute.Get.id(), policy)?
+    b.add(.Post, "/api/v1/providers/usage-limits/refresh", UsageLimitsRoute.Refresh.id(), policy)?
+    b.add(.Post, "/api/v1/providers/usage-limits/ingest", UsageLimitsRoute.Ingest.id(), policy)?
 }
 
 priv fn ul_refresh_all_live(
@@ -1989,11 +2055,11 @@ priv fn dispatch_usage_limits_route(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, http.SseHub, agent.LiveFanout } {
-    match route_id {
-        ROUTE_USAGE_LIMITS_GET => .Some(ul_handle_get(fx, req))
-        ROUTE_USAGE_LIMITS_REFRESH => .Some(ul_handle_refresh(fx, req))
-        ROUTE_USAGE_LIMITS_INGEST => .Some(ul_handle_ingest(fx, req))
-        _ => .None
+    let .Some(route) = UsageLimitsRoute.from_id(route_id) else { return .None }
+    match route {
+        .Get => .Some(ul_handle_get(fx, req))
+        .Refresh => .Some(ul_handle_refresh(fx, req))
+        .Ingest => .Some(ul_handle_ingest(fx, req))
     }
 }
 
@@ -2003,10 +2069,10 @@ pub fn dispatch_usage_limits_route_live(
     fx: FalqRuntime,
     req: http.Request,
 ) -> Option<http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
-    match route_id {
-        ROUTE_USAGE_LIMITS_GET => .Some(ul_handle_get_live(fx, req))
-        ROUTE_USAGE_LIMITS_REFRESH => .Some(ul_handle_refresh_live(fx, req))
-        ROUTE_USAGE_LIMITS_INGEST => .Some(ul_handle_ingest(fx, req))
-        _ => .None
+    let .Some(route) = UsageLimitsRoute.from_id(route_id) else { return .None }
+    match route {
+        .Get => .Some(ul_handle_get_live(fx, req))
+        .Refresh => .Some(ul_handle_refresh_live(fx, req))
+        .Ingest => .Some(ul_handle_ingest(fx, req))
     }
 }

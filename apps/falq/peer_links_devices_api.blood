@@ -126,6 +126,7 @@ pub struct Wave4DeviceEntry {
 pub struct Wave4DevicesListReply {
     pub ok: bool = true
     pub adb_available: bool = false
+    pub ios_available: bool = false
     pub devices: Vec<Wave4DeviceEntry> = []
     pub hosts: Vec<Wave4DeviceHost> = []
 }
@@ -195,6 +196,7 @@ priv struct W4HandoffAdoptPayload {
     pub machine_id: str
     pub brief: str
     pub summary: str
+    pub git_bundle: Option<scm.HandoffGitBundle> = .None
 }
 
 @derive(std.Json)
@@ -534,10 +536,16 @@ priv fn handle_w4_thread_handoff_start(
         if peer.url.trim().is_empty() { return http.Response.error_json(400u16, "peer_missing_url", "peer '${peer.name}' has no reachable URL") }
         target_peer_name = peer.name.clone()
         target_peer_url = peer.url.clone()
+        let git_bundle: Option<scm.HandoffGitBundle> = if include_uncommitted && !src.cwd.trim().is_empty() {
+            .Some(scm.build_handoff_git_bundle(src.cwd))
+        } else {
+            .None
+        }
         let adopt_json = std.json.encode(W4HandoffAdoptPayload {
             target_thread_id: target_thread_id.clone(), title: moved_title, cwd: target_cwd, model: src.model.clone(),
             harness: if src.harness.is_empty() { "adk" } else { src.harness.clone() }, machine_id: "local", brief: brief,
             summary: if !summary_override.is_empty() { summary_override } else { "Moved from ${source_id}" },
+            git_bundle: git_bundle,
         })
         if w4_post_remote_peer_json(peer.url, "/api/v1/threads/${source_id}/handoff/adopt", w4_resolve_peer_token(fx, peer), adopt_json) is .Err(err_msg) {
             return http.Response.error_json(502u16, "peer_handoff_failed", "failed to move thread to peer '${peer.name}': ${err_msg}")
@@ -685,8 +693,13 @@ priv fn handle_w4_devices_list(fx: FalqRuntime) -> http.Response needs { store.F
     let hosts = [w4_from_dev_host(h) for h in w4_load_device_hosts(fx)]
     let open_list = w4_load_open_devices(fx)
     let (adb_available, dev_list) = devices.list_local_adb_devices(fx.base_child_env, open_list.view_of())
+    let (ios_available, ios_list) = devices.ios_list_devices(fx.base_child_env, open_list.view_of())
+    let all_devices: Vec<Wave4DeviceEntry> = [w4_from_dev_entry(d) for d in dev_list]
+    for d in ios_list {
+        all_devices.push(w4_from_dev_entry(d))
+    }
     http.Response.json(200u16, Wave4DevicesListReply {
-        ok: true, adb_available: adb_available, devices: [w4_from_dev_entry(d) for d in dev_list], hosts: hosts,
+        ok: true, adb_available: adb_available, ios_available: ios_available, devices: all_devices, hosts: hosts,
     })
 }
 
@@ -757,8 +770,54 @@ priv fn handle_w4_devices_action(
     raw_id: str,
     req: http.Request,
 ) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    if !devices.is_valid_device_id(raw_id) { return http.Response.error_json(400u16, "invalid_device_id", "device id contains invalid characters") }
     let body = match w4_parse_json_obj(req) { .Ok(v) => v, .Err(resp) => return resp }
+    let platform = w4_json_str(body, "platform").trim().lower()
+    if platform == "ios" {
+        if !devices.is_valid_ios_udid(raw_id) {
+            return http.Response.error_json(400u16, "invalid_device_id", "invalid iOS simulator UDID")
+        }
+        let action = w4_json_str(body, "action").trim()
+        match action {
+            "boot" => return match devices.ios_boot_device(fx.base_child_env, raw_id) {
+                .Ok(out) => http.Response.json(200u16, Wave4DeviceActionReply { ok: true, device_id: raw_id.clone(), action: action, output: out })
+                .Err((st, code, msg)) => http.Response.error_json(st, code, msg)
+            },
+            "open_url" => {
+                let url = w4_json_str(body, "url")
+                return match devices.ios_open_url(fx.base_child_env, raw_id, url) {
+                    .Ok(out) => http.Response.json(200u16, Wave4DeviceActionReply { ok: true, device_id: raw_id.clone(), action: action, output: out })
+                    .Err((st, code, msg)) => http.Response.error_json(st, code, msg)
+                }
+            }
+            "terminate_app" => {
+                let bundle_id = w4_json_str(body, "bundle_id")
+                if bundle_id.is_empty() { bundle_id = w4_json_str(body, "package") }
+                return match devices.ios_terminate_app(fx.base_child_env, raw_id, bundle_id) {
+                    .Ok(out) => http.Response.json(200u16, Wave4DeviceActionReply { ok: true, device_id: raw_id.clone(), action: action, output: out })
+                    .Err((st, code, msg)) => http.Response.error_json(st, code, msg)
+                }
+            }
+            "screenshot" => {
+                let png_bytes = match devices.ios_screenshot_png(fx.base_child_env, fx.home_dir, raw_id) {
+                    .Ok(b) => b
+                    .Err((st, code, msg)) => return http.Response.error_json(st, code, msg)
+                }
+                let now_ms = wall_ms()
+                let saved: Result<store.BlobMeta, sql.Error> = store.run_store< Result<store.BlobMeta, sql.Error>>(fx.db) { mut s =>
+                    try s.put_blob("image/png", "ios-${raw_id}.png", png_bytes.view_of(), now_ms)
+                }
+                return match saved {
+                    .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
+                    .Ok(meta) => http.Response.json(200u16, Wave4DeviceActionReply {
+                        ok: true, device_id: raw_id.clone(), action: action, output: "${png_bytes.len()} bytes",
+                        blob_id: meta.id.clone(), url: "/api/v1/blobs/${meta.id}/raw", bytes: png_bytes.len(),
+                    })
+                }
+            }
+            _ => return http.Response.error_json(400u16, "invalid_action", "unsupported iOS action '${action}'"),
+        }
+    }
+    if !devices.is_valid_device_id(raw_id) { return http.Response.error_json(400u16, "invalid_device_id", "device id contains invalid characters") }
     let (action, args) = match devices.build_device_action_args(raw_id, body) {
         .Ok(pair) => pair
         .Err((code, msg)) => return http.Response.error_json(400u16, code, msg)

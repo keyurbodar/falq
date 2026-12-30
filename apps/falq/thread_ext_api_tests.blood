@@ -494,3 +494,91 @@ test "wave2 github: PR cache list-stats, filter-options, and report-state run wi
         }
     }
 }
+
+test "wave2: MCP server CRUD (PATCH, DELETE, restart), .cursor/mcp.json discovery, and mcp_reloaded event" {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _fdb_pool = store.falq_db_pool_new()
+        defer store.falq_db_pool_close(move _fdb_pool)
+        scope {
+            let _fdb_task = fork { store.serve_falq_db(_fdb_pool, 1u64) }
+            defer {
+                store.falq_db_pool_stop(_fdb_pool)
+                std.tasks.Task.join_ok(move _fdb_task)
+            }
+            provide { store.FalqDbLive(_fdb_pool) } {
+                let td = std.r#test.TempDir.with_prefix("falq-wave2-mcp-crud")?
+                defer { td.close() ?? () }
+                let shared = store.Store.open_memory()?
+                let hub = std.sync.Shared.new_mutex<agent.EventHubState>(agent.EventHubState.new("e-w2-mcp")?)
+                defer { std.sync.Shared.release_mutex<agent.EventHubState>(move hub) }
+                let subagents = std.sync.Shared.new_mutex<agent.SubagentHubState>(agent.SubagentHubState.new(2u64)?)
+                defer { std.sync.Shared.release_mutex<agent.SubagentHubState>(move subagents) }
+
+                let env: Vec<str> = ["HOME=${td.path()}"]
+                let fx = FalqRuntime.open(shared, hub, subagents, EXT_TEST_JWT, 2u64, .None, store.Config.default_config(), "", "", td.path(), env)?
+                defer { FalqRuntime.close(move fx) }
+                let cell = fx.to_cell()
+                defer { FalqRuntime.close_cell(move cell) }
+
+                // Seed .cursor/mcp.json in fake HOME.
+                let cursor_dir = std.path.join(td.path(), ".cursor")
+                std.sys.Fs.make_dir_all(cursor_dir)?
+                std.sys.write_text(
+                    std.path.join(cursor_dir, "mcp.json"),
+                    "{\"mcpServers\":{\"cursor_docs\":{\"command\":\"npx\",\"args\":[\"-y\",\"docs-mcp\"]}}}",
+                )?
+
+                provide { Wave2TestApp(cell), http.Exchange.FromApp } {
+                    let srv = http.TestServer.new()?
+
+                    // GET /api/v1/mcp/discovered finds .cursor/mcp.json
+                    let disc = srv.call(http.TestReq.get("/api/v1/mcp/discovered"))
+                    assert disc.status == 200u16
+                    let disc_rep = std.json.decode<Wave2McpDiscoveredReply>(disc.body_text()?)?
+                    assert disc_rep.ok
+                    let found_cursor = false
+                    for s in disc_rep.servers {
+                        if s.name == "cursor_docs" && s.source == "cursor" {
+                            found_cursor = true
+                        }
+                    }
+                    assert found_cursor
+
+                    // Reject unsafe server names
+                    let bad_patch = srv.call(http.TestReq.patch("/api/v1/mcp/servers/bad%2Fname").body_text("{\"command\":\"echo\"}"))
+                    assert bad_patch.status == 400u16
+
+                    // PATCH /api/v1/mcp/servers/my_srv writes mcp.json atomically and emits mcp_reloaded
+                    let patched = srv.call(http.TestReq.patch("/api/v1/mcp/servers/my_srv").body_text("{\"command\":\"node\",\"args\":[\"srv.js\"]}"))
+                    assert patched.status == 200u16
+                    let patched_rep = std.json.decode<Wave2McpServerActionReply>(patched.body_text()?)?
+                    assert patched_rep.ok && patched_rep.name == "my_srv" && patched_rep.action == "updated"
+                    assert (std.sys.Fs.read_text(patched_rep.config_path)?).contains("\"my_srv\"")
+
+                    // POST /api/v1/mcp/servers/my_srv/restart succeeds for existing server, 404 for missing
+                    let restarted = srv.call(http.TestReq.post("/api/v1/mcp/servers/my_srv/restart").body_text("{}"))
+                    assert restarted.status == 200u16
+                    let missing_restart = srv.call(http.TestReq.post("/api/v1/mcp/servers/nope/restart").body_text("{}"))
+                    assert missing_restart.status == 404u16
+
+                    // DELETE /api/v1/mcp/servers/my_srv removes it from mcp.json, second delete -> 404
+                    let deleted = srv.call(http.TestReq.delete("/api/v1/mcp/servers/my_srv"))
+                    assert deleted.status == 200u16
+                    assert !(std.sys.Fs.read_text(patched_rep.config_path)?).contains("\"my_srv\"")
+                    let deleted_again = srv.call(http.TestReq.delete("/api/v1/mcp/servers/my_srv"))
+                    assert deleted_again.status == 404u16
+
+                    // Verify mcp_reloaded events were published
+                    let frames = wave2_test_events(hub)
+                    let reload_count: u64 = 0u64
+                    for f in frames {
+                        if f.event == "mcp_reloaded" {
+                            reload_count += 1u64
+                        }
+                    }
+                    assert reload_count >= 3u64
+                }
+            }
+        }
+    }
+}

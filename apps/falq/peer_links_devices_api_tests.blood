@@ -328,6 +328,14 @@ test "wave4: device panel controller endpoints, graceful adb fallback, and stric
             let ok_act = srv.call(http.TestReq.post("/api/v1/devices/emulator-5554/action").body_text("{\"action\":\"tap\",\"x\":100,\"y\":200}"))
             assert ok_act.status == 503u16 || ok_act.status == 502u16 || ok_act.status == 200u16
 
+            // iOS simulator action routing: rejects bad UDID & unsupported actions, degrades gracefully without xcrun
+            let bad_ios_udid = srv.call(http.TestReq.post("/api/v1/devices/bad%3Budid/action").body_text("{\"platform\":\"ios\",\"action\":\"boot\"}"))
+            assert bad_ios_udid.status == 400u16
+            let bad_ios_act = srv.call(http.TestReq.post("/api/v1/devices/11111111-2222-3333-4444-555555555555/action").body_text("{\"platform\":\"ios\",\"action\":\"nope\"}"))
+            assert bad_ios_act.status == 400u16
+            let ios_boot = srv.call(http.TestReq.post("/api/v1/devices/11111111-2222-3333-4444-555555555555/action").body_text("{\"platform\":\"ios\",\"action\":\"boot\"}"))
+            assert ios_boot.status == 503u16 || ios_boot.status == 502u16 || ios_boot.status == 200u16
+
             // Verify device_state_updated events broadcast
             let frames = std.sync.Shared.with_mutex<agent.EventHubState, Vec<agent.LiveFrame>>(hub) { mut h =>
                 h.catch_up(agent.APP_EVENTS_TOPIC, 0u64, "").frames

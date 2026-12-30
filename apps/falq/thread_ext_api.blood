@@ -26,6 +26,9 @@ priv const ROUTE_WAVE2_WEBHOOK_ROTATE_TOKEN: u32 = 10022u32
 priv const ROUTE_WAVE2_WORKTREES_LAYOUT_APPROVE: u32 = 10023u32
 priv const ROUTE_WAVE2_HARNESSES_UPSERT: u32 = 10024u32
 priv const ROUTE_WAVE2_HARNESSES_DELETE: u32 = 10025u32
+priv const ROUTE_WAVE2_MCP_SERVER_PATCH: u32 = 10026u32
+priv const ROUTE_WAVE2_MCP_SERVER_DELETE: u32 = 10027u32
+priv const ROUTE_WAVE2_MCP_SERVER_RESTART: u32 = 10028u32
 
 priv const WAVE2_MAX_META_JSON_BYTES: u64 = 65_536u64
 priv const WAVE2_CUSTOM_HARNESSES_META_KEY: str = "custom_harnesses_json"
@@ -78,6 +81,14 @@ pub struct Wave2DiscoveredMcpServer {
 pub struct Wave2McpDiscoveredReply {
     pub ok: bool = true
     pub servers: Vec<Wave2DiscoveredMcpServer> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Wave2McpServerActionReply {
+    pub ok: bool = true
+    pub name: str
+    pub action: str
+    pub config_path: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -450,7 +461,7 @@ priv fn handle_wave2_thread_feedback_answer(fx: FalqRuntime, raw_id: str, req: h
 
 // ---- 2. POST /api/v1/threads/{id}/handoff/adopt (10011) ----
 
-priv fn handle_wave2_thread_handoff_adopt(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+priv fn handle_wave2_thread_handoff_adopt(fx: FalqRuntime, raw_id: str, req: http.Request) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let source_id = raw_id.trim()
     if source_id.is_empty() {
         return http.Response.error_json(400u16, "bad_request", "source thread id is required")
@@ -546,7 +557,16 @@ priv fn handle_wave2_thread_handoff_adopt(fx: FalqRuntime, raw_id: str, req: htt
         }
     }
     match res {
-        .Ok(row) => http.Response.json(200u16, Wave2HandoffAdoptReply { ok: true, thread_id: row.id })
+        .Ok(row) => {
+            if body.get_view("git_bundle") is .Some(gb_val) && gb_val.is_object() {
+                if (try std.json.decode<scm.HandoffGitBundle>(std.json.encode(gb_val))) is .Ok(bundle) {
+                    if !row.cwd.trim().is_empty() && (std.sys.Fs.exists(row.cwd) ?? false) {
+                        let _ = scm.apply_handoff_git_bundle(row.cwd, bundle)
+                    }
+                }
+            }
+            http.Response.json(200u16, Wave2HandoffAdoptReply { ok: true, thread_id: row.id })
+        }
         .Err(e) => http.Response.error_json(500u16, "db_error", std.text.show(e))
     }
 }
@@ -1302,9 +1322,204 @@ priv fn handle_wave2_harnesses_delete(fx: FalqRuntime, raw_id: str) -> http.Resp
     }
 }
 
+// ---- 14. MCP Server CRUD: PATCH/DELETE /api/v1/mcp/servers/{name} & POST .../restart (10026..10028) ----
+
+priv fn wave2_is_safe_mcp_server_name(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 128u64 {
+        return false
+    }
+    for b in std.bytes.of_str(trimmed) {
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !(is_alnum || b == '-' || b == '_' || b == '.') {
+            return false
+        }
+    }
+    !trimmed.contains("..")
+}
+
+priv fn wave2_mcp_config_path(fx: FalqRuntime) -> str {
+    let home = wave2_resolve_home_dir(fx)
+    if !home.is_empty() {
+        return std.path.join(std.path.join(home, ".falq"), "mcp.json")
+    }
+    let data_dir = wave1_data_dir(fx)
+    if !data_dir.is_empty() {
+        return std.path.join(data_dir, "mcp.json")
+    }
+    ".falq/mcp.json"
+}
+
+priv fn wave2_read_mcp_root(path: str) -> std.json.Value needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return std.json.Value.parse("{\"mcpServers\":{}}") ?? .Null
+    }
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return (std.json.Value.parse("{\"mcpServers\":{}}") ?? .Null)
+    let parsed = (try std.json.Value.parse(text)).ok() ?? return (std.json.Value.parse("{\"mcpServers\":{}}") ?? .Null)
+    if parsed.is_object() {
+        parsed
+    } else {
+        std.json.Value.parse("{\"mcpServers\":{}}") ?? .Null
+    }
+}
+
+priv fn wave2_write_mcp_json_atomic(path: str, json_text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        if (try std.sys.Fs.make_dir_all(parent)) is .Err(e) {
+            return .Err(std.text.show(e))
+        }
+    }
+    let tmp = "${path}.tmp.${std.sync.next_unique_id()}"
+    let _ = (try std.sys.write_text(tmp, json_text)).is_ok()
+    if !(std.sys.Fs.exists(tmp) ?? false) {
+        return .Err("failed to write temp mcp.json")
+    }
+    if (try std.sys.Fs.rename(tmp, path)) is .Err(e) {
+        let _ = (try std.sys.Fs.remove(tmp)).is_ok()
+        return .Err(std.text.show(e))
+    }
+    .Ok(())
+}
+
+priv fn wave2_mcp_server_names(root: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if root.get_view("mcpServers") is .Some(.Object { keys, values: _ }) {
+        for k in keys.view_of() {
+            out.push(k.clone())
+        }
+    }
+    out
+}
+
+priv fn wave2_write_mcp_servers_map(root: std.json.Value, name: str, replacement: Option<std.json.Value>) -> (str, bool, Vec<str>) {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let found = false
+    let remaining: Vec<str> = []
+    if root is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] != "mcpServers" {
+                w.key(keys[i])
+                w.value(values[i])
+            }
+        }
+    }
+    w.key("mcpServers")
+    w.begin_object()
+    if root.get_view("mcpServers") is .Some(.Object { keys: sks, values: svs }) {
+        for i in 0u64..sks.len() {
+            if sks[i] == name {
+                found = true
+                if replacement is .Some(new_val) {
+                    w.key(name)
+                    w.value(new_val)
+                    remaining.push(name.clone())
+                }
+            } else {
+                w.key(sks[i])
+                w.value(svs[i])
+                remaining.push(sks[i].clone())
+            }
+        }
+    }
+    if !found {
+        if replacement is .Some(new_val) {
+            w.key(name)
+            w.value(new_val)
+            remaining.push(name.clone())
+        }
+    }
+    w.end_object()
+    w.end_object()
+    (w.finish(), found, remaining)
+}
+
+priv fn wave2_publish_mcp_reloaded(fx: FalqRuntime, servers: Vec<str>, synced: u64, pruned: u64) needs { std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    agent.publish_live(fx.hub, agent.APP_EVENTS_TOPIC, "mcp_reloaded", std.json.encode(McpReloadEvent {
+        servers: servers.clone(),
+        synced: synced,
+        pruned: pruned,
+    }))
+}
+
+priv fn handle_wave2_mcp_server_patch(fx: FalqRuntime, raw_name: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let name = raw_name.trim()
+    if !wave2_is_safe_mcp_server_name(name) {
+        return http.Response.error_json(400u16, "bad_request", "invalid MCP server name")
+    }
+    let body = match wave2_parse_json_object(req, false) {
+        .Ok(v) => v
+        .Err(resp) => return resp
+    }
+    let path = wave2_mcp_config_path(fx)
+    let root = wave2_read_mcp_root(path)
+    let (json_text, _existed, servers) = wave2_write_mcp_servers_map(root, name, .Some(body))
+    if wave2_write_mcp_json_atomic(path, json_text) is .Err(e) {
+        return http.Response.error_json(500u16, "io_error", e)
+    }
+    wave2_publish_mcp_reloaded(fx, servers, 1u64, 0u64)
+    http.Response.json(200u16, Wave2McpServerActionReply {
+        ok: true,
+        name: name,
+        action: "updated",
+        config_path: path,
+    })
+}
+
+priv fn handle_wave2_mcp_server_delete(fx: FalqRuntime, raw_name: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let name = raw_name.trim()
+    if !wave2_is_safe_mcp_server_name(name) {
+        return http.Response.error_json(400u16, "bad_request", "invalid MCP server name")
+    }
+    let path = wave2_mcp_config_path(fx)
+    let root = wave2_read_mcp_root(path)
+    let (json_text, existed, servers) = wave2_write_mcp_servers_map(root, name, .None)
+    if !existed {
+        return http.Response.error_json(404u16, "not_found", "MCP server '${name}' not found")
+    }
+    if wave2_write_mcp_json_atomic(path, json_text) is .Err(e) {
+        return http.Response.error_json(500u16, "io_error", e)
+    }
+    wave2_publish_mcp_reloaded(fx, servers, 0u64, 1u64)
+    http.Response.json(200u16, Wave2McpServerActionReply {
+        ok: true,
+        name: name,
+        action: "deleted",
+        config_path: path,
+    })
+}
+
+priv fn handle_wave2_mcp_server_restart(fx: FalqRuntime, raw_name: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.SseHub, agent.LiveFanout } {
+    let name = raw_name.trim()
+    if !wave2_is_safe_mcp_server_name(name) {
+        return http.Response.error_json(400u16, "bad_request", "invalid MCP server name")
+    }
+    let path = wave2_mcp_config_path(fx)
+    let root = wave2_read_mcp_root(path)
+    let servers = wave2_mcp_server_names(root)
+    let exists = false
+    for s in servers {
+        if s == name {
+            exists = true
+            break
+        }
+    }
+    if !exists {
+        return http.Response.error_json(404u16, "not_found", "MCP server '${name}' not found")
+    }
+    wave2_publish_mcp_reloaded(fx, servers, 1u64, 0u64)
+    http.Response.json(200u16, Wave2McpServerActionReply {
+        ok: true,
+        name: name,
+        action: "restarted",
+        config_path: path,
+    })
+}
+
 // ---- Exported Router Registration & Dispatch ----
 
-/// Registers all Wave 2A routes on `b` using collision-free route IDs (`10010u32..10025u32`).
+/// Registers all Wave 2A routes on `b` using collision-free route IDs (`10010u32..10028u32`).
 pub fn add_wave2_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fails { http.RouteConflict } {
     b.add(.Post, "/api/v1/threads/{id}/feedback-answer", ROUTE_WAVE2_THREAD_FEEDBACK_ANSWER, policy)?
     b.add(.Post, "/api/v1/threads/{id}/handoff/adopt", ROUTE_WAVE2_THREAD_HANDOFF_ADOPT, policy)?
@@ -1316,6 +1531,9 @@ pub fn add_wave2_routes(mut b: http.RouterBuilder, policy: http.RoutePolicy) fai
     b.add(.Post, "/api/v1/threads/{id}/session/detach", ROUTE_WAVE2_THREAD_SESSION_DETACH, policy)?
     b.add(.Get, "/api/v1/mcp/discovered", ROUTE_WAVE2_MCP_DISCOVERED, policy)?
     b.add(.Get, "/api/v1/mcp/icons", ROUTE_WAVE2_MCP_ICONS, policy)?
+    b.add(.Patch, "/api/v1/mcp/servers/{name}", ROUTE_WAVE2_MCP_SERVER_PATCH, policy)?
+    b.add(.Delete, "/api/v1/mcp/servers/{name}", ROUTE_WAVE2_MCP_SERVER_DELETE, policy)?
+    b.add(.Post, "/api/v1/mcp/servers/{name}/restart", ROUTE_WAVE2_MCP_SERVER_RESTART, policy)?
     b.add(.Get, "/api/v1/webhooks/{id}/deliveries", ROUTE_WAVE2_WEBHOOK_DELIVERIES, policy)?
     b.add(.Get, "/api/v1/webhooks/deliveries/{delivery_id}", ROUTE_WAVE2_WEBHOOK_DELIVERY_GET, policy)?
     b.add(.Post, "/api/v1/webhooks/{id}/rotate-token", ROUTE_WAVE2_WEBHOOK_ROTATE_TOKEN, policy)?
@@ -1341,6 +1559,9 @@ pub fn dispatch_wave2_route(
         ROUTE_WAVE2_THREAD_SESSION_DETACH => .Some(handle_wave2_thread_session_detach(fx, decode_path_segment(req.param(0u64) ?? ""), req))
         ROUTE_WAVE2_MCP_DISCOVERED => .Some(handle_wave2_mcp_discovered(fx))
         ROUTE_WAVE2_MCP_ICONS => .Some(handle_wave2_mcp_icons(fx))
+        ROUTE_WAVE2_MCP_SERVER_PATCH => .Some(handle_wave2_mcp_server_patch(fx, decode_path_segment(req.param(0u64) ?? ""), req))
+        ROUTE_WAVE2_MCP_SERVER_DELETE => .Some(handle_wave2_mcp_server_delete(fx, decode_path_segment(req.param(0u64) ?? "")))
+        ROUTE_WAVE2_MCP_SERVER_RESTART => .Some(handle_wave2_mcp_server_restart(fx, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_WAVE2_WEBHOOK_DELIVERIES => .Some(handle_wave2_webhook_deliveries(fx, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_WAVE2_WEBHOOK_DELIVERY_GET => .Some(handle_wave2_webhook_delivery_get(fx, decode_path_segment(req.param(0u64) ?? "")))
         ROUTE_WAVE2_WEBHOOK_ROTATE_TOKEN => .Some(handle_wave2_webhook_rotate_token(fx, decode_path_segment(req.param(0u64) ?? "")))

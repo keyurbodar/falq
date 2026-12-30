@@ -1895,7 +1895,7 @@ priv fn run_deferred_review_annotations_send_batch(
 
 priv const HTML_PREVIEW_MAX_BYTES: u64 = 2_097_152u64
 
-priv fn path_is_confined_under(target: str, root: str) -> bool {
+priv fn path_is_confined_under(target: str, root: str) -> bool needs { std.sys.Fs } {
     let norm_root = root.trim()
     while norm_root.len() > 1u64 && norm_root.ends_with("/") {
         norm_root = norm_root[0u64..norm_root.len() - 1u64].clone()
@@ -1906,7 +1906,29 @@ priv fn path_is_confined_under(target: str, root: str) -> bool {
     for seg in norm_target.split("/") {
         if seg == ".." { return false }
     }
-    norm_target == norm_root || norm_target.starts_with("${norm_root}/")
+    let canon_root = (try std.sys.Fs.resolve(norm_root)).ok() ?? norm_root.clone()
+    while canon_root.len() > 1u64 && canon_root.ends_with("/") {
+        canon_root = canon_root[0u64..canon_root.len() - 1u64].clone()
+    }
+    let check_path = if (std.sys.Fs.exists(norm_target) ?? false) {
+        (try std.sys.Fs.resolve(norm_target)).ok() ?? norm_target.clone()
+    } else {
+        let probe = std.path.parent(norm_target) ?? ""
+        let resolved_parent = ""
+        let steps: u64 = 0u64
+        while !probe.is_empty() && steps < 32u64 {
+            if std.sys.Fs.exists(probe) ?? false {
+                resolved_parent = (try std.sys.Fs.resolve(probe)).ok() ?? probe.clone()
+                break
+            }
+            let next_p = std.path.parent(probe) ?? ""
+            if next_p == probe { break }
+            probe = next_p
+            steps += 1u64
+        }
+        if !resolved_parent.is_empty() { resolved_parent } else { norm_target.clone() }
+    }
+    check_path == canon_root || check_path.starts_with("${canon_root}/")
 }
 
 priv fn run_deferred_html_preview(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
@@ -2186,7 +2208,7 @@ priv fn run_deferred_preview_driver_action(fx: FalqRuntime, call: agent.ToolCall
 }
 
 priv fn safe_adb_serial(serial: str) -> bool {
-    if serial.is_empty() || serial.len() > 128u64 { return false }
+    if serial.is_empty() || serial.len() > 128u64 || serial.starts_with("-") { return false }
     for b in std.bytes.of_str(serial) {
         let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 58u8 || b == 46u8
         if !ok { return false }
@@ -2217,6 +2239,7 @@ priv fn run_deferred_device_tool(fx: FalqRuntime, call: agent.ToolCall) -> str n
             }
             "device_key" => {
                 let kc = agent.arg_req_str(a, "keycode")?.trim()
+                if !devices.is_valid_keycode(kc) { fail tool_error(call.name, "invalid keycode '${kc}'") }
                 adb_args.push("shell"); adb_args.push("input"); adb_args.push("keyevent"); adb_args.push(kc)
             }
             "device_swipe" => {

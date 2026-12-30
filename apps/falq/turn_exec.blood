@@ -937,20 +937,41 @@ priv fn record_saved_secret_keys(fx: FalqRuntime, turn_id: str, call_id: str, sa
     }
 }
 
+/// Resolves decrypted `delivery: "env"` secrets saved for `thread_id` as `KEY=VALUE` env pairs.
+pub fn thread_env_secret_pairs(fx: FalqRuntime, thread_id: str) -> Vec<str> needs { store.FalqDb, std.sys.Fs } {
+    if fx.vault_key.is_empty() || thread_id.is_empty() { return [] }
+    let prefix = "thread_env:${thread_id}:"
+    let keys_raw = store.run_store<str>(fx.db) { mut s => (s.get_meta("thread_env_keys:${thread_id}") ?? .None) ?? "[]" }
+    let keys = (try std.json.decode<Vec<str>>(keys_raw)).ok() ?? []
+    let out: Vec<str> = []
+    for k in keys {
+        let opened = open_secret(fx.db, fx.vault_key.view_of(), "${prefix}${k}")
+        if opened.found && !opened.value.is_empty() {
+            out.push("${k}=${opened.value}")
+        }
+    }
+    out
+}
+
 priv fn deliver_secret_side_effects(
     fx: FalqRuntime,
     vault_key: [u8],
     thread_id: str,
     card: Option<PendingCard>,
     entries: [(str, str)],
-) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let .Some(c) = card else { return }
     let delivery = card_payload_str(c.payload_json, "delivery").trim().lower()
     if delivery == "env" {
+        let existing_raw = store.run_store<str>(fx.db) { mut s => (s.get_meta("thread_env_keys:${thread_id}") ?? .None) ?? "[]" }
+        let keys = (try std.json.decode<Vec<str>>(existing_raw)).ok() ?? []
         for (k, v) in entries {
             let env_vault_key = "thread_env:${thread_id}:${k}"
             let _ = seal_secret(fx.db, vault_key, env_vault_key, v)
+            if !keys.contains(k) { keys.push(k.clone()) }
         }
+        let encoded_keys = std.json.encode(keys)
+        let _ = store.run_store<bool>(fx.db) { mut s => (try s.set_meta("thread_env_keys:${thread_id}", encoded_keys)).is_ok() }
     } else if delivery == "file" {
         let target_rel = card_payload_str(c.payload_json, "file_path").trim()
         let raw_path = if !target_rel.is_empty() { target_rel } else { card_payload_str(c.payload_json, "path").trim() }
@@ -969,7 +990,16 @@ priv fn deliver_secret_side_effects(
                 content.push("${k}=${v}\n")
             }
         }
-        let _ = (try std.sys.write_text(abs_path, content)).is_ok()
+        if (try std.sys.write_text(abs_path, content)).is_ok() {
+            let _ = (try std.sys.Process.run_status(std.sys.Command {
+                program: "chmod",
+                args: ["600", abs_path],
+                cwd: "",
+                stdout: .Null,
+                stderr: .Null,
+                timeout_ns: 3_000_000_000u64,
+            })).is_ok()
+        }
     }
 }
 
@@ -980,7 +1010,7 @@ pub fn answer_secret_thread(
     vault_key: [u8],
     thread_id: str,
     body: SecretAnswerRequest,
-) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> OkReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
     let .Some(turn_id) = fx.turns.active_turn(thread_id) else {
         return OkReply { ok: false, error: "no active turn on thread '${thread_id}'" }
     }
@@ -1566,7 +1596,13 @@ pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { store.FalqDb, s
     // What becomes of a worktree of its own is part of the result, so that turn ends after it. Every other one ends first.
     let is_isolated = job.options.machine_id == WORKTREE_MACHINE
     let note = if is_isolated { leave_turn_worktree(fx, job, result.is_ok() && !cancelled) } else { "" }
-    if !turn_is_gone(fx, job.turn_id) { record_turn_rest(fx, job, track, result.is_ok() && !cancelled, if result is .Ok(o) { o.text } else { "" }) }
+    if !turn_is_gone(fx, job.turn_id) {
+        record_turn_rest(fx, job, track, result.is_ok() && !cancelled, if result is .Ok(o) { o.text } else { "" })
+        let hook_mask = load_hook_mask(fx)
+        if ext.hook_enabled(hook_mask, ext.HOOK_ON_TURN_WRITE) {
+            let _ = run_savepoint_on_turn_write_hook(fx, hook_mask, load_on_turn_write_script(fx))
+        }
+    }
     let (spent, plan) = std.sync.Shared.with_mutex<TurnTrack, (agent.TokenUsage, str)>(track) { mut t => (t.usage, t.plan.clone()) }
     let ended = commit_result(fx, job, result, cancelled, note, spent, plan)
     let end = ended.reply.clone()
@@ -2046,7 +2082,10 @@ priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active:
                             config_overrides: o.config_overrides.clone(),
                             attachments: attachments,
                             config: live_cfg,
-                            base_env: agent.merge_child_env(fx.base_child_env.view_of(), load_vault_provider_env(fx, harness).view_of()),
+                            base_env: agent.merge_child_env(
+                                agent.merge_child_env(fx.base_child_env.view_of(), load_vault_provider_env(fx, harness).view_of()).view_of(),
+                                thread_env_secret_pairs(fx, job.thread_id).view_of(),
+                            ),
                             orchestrator: orchestrator_access(fx, job, is_remote),
                             fresh_context: is_fresh,
                         },

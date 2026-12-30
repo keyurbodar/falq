@@ -42,6 +42,7 @@ priv const ROUTE_EXT_SERVICES_LIST: u32 = 10126u32
 priv const EXT_SOURCES_META_KEY: str = "ext_sources_json"
 priv const EXT_SERVICE_CHOICES_META_KEY: str = "ext_service_choices_json"
 priv const EXT_HOOK_MASK_META_KEY: str = "ext_hook_mask_u64"
+priv const EXT_ON_TURN_WRITE_LUA_KEY: str = "ext_on_turn_write_lua"
 
 priv const BUN_RPC_TIMEOUT_MS: u64 = 8_000u64
 priv const BUN_RPC_POLL_MS: u64 = 10u64
@@ -1662,9 +1663,13 @@ priv fn load_service_choices(fx: FalqRuntime) -> Vec<ext.ServiceChoice> needs { 
     (try std.json.decode<Vec<ext.ServiceChoice>>(raw)).ok() ?? []
 }
 
-priv fn load_hook_mask(fx: FalqRuntime) -> u64 needs { store.FalqDb, std.sys.Fs } {
+pub fn load_hook_mask(fx: FalqRuntime) -> u64 needs { store.FalqDb, std.sys.Fs } {
     let raw = store.run_store<str>(fx.db) { mut s => (s.get_meta(EXT_HOOK_MASK_META_KEY) ?? .None) ?? "0" }
     std.num.parse_u64(raw.trim()) ?? 0u64
+}
+
+pub fn load_on_turn_write_script(fx: FalqRuntime) -> str needs { store.FalqDb, std.sys.Fs } {
+    store.run_store<str>(fx.db) { mut s => (s.get_meta(EXT_ON_TURN_WRITE_LUA_KEY) ?? .None) ?? "" }
 }
 
 /// Runs synchronous in-process Lua `onTurnWrite` hooks inside an isolated SQLite `SAVEPOINT`
@@ -1716,6 +1721,33 @@ priv fn handle_ext_services_use(fx: FalqRuntime, req: http.Request) -> http.Resp
         }
     }
     next.push(ext.ServiceChoice { contract_id: contract_id.clone(), plugin_id: plugin_id.clone() })
+    let graph = ext.ServiceGraph.new()
+    let providers: Vec<ext.ServiceProviderEntry> = []
+    for c in next {
+        graph.register_contract(ext.ServiceContractSpec {
+            id: c.contract_id.clone(),
+            version: "1.0.0",
+            owner_plugin_id: c.plugin_id.clone(),
+            is_core: false,
+        })
+        providers.push(ext.ServiceProviderEntry {
+            contract_id: c.contract_id.clone(),
+            provider_version: "1.0.0",
+            plugin_id: c.plugin_id.clone(),
+            is_core: false,
+            enabled: true,
+            failed: false,
+        })
+    }
+    if graph.stage(providers, [], next.clone()) is .Err(stage_err) {
+        graph.rollback()
+        return http.Response.error_json(409u16, "service_graph_conflict", std.text.show(stage_err))
+    }
+    if graph.refuse_cycle() is .Err(cyc) {
+        graph.rollback()
+        return http.Response.error_json(409u16, "service_graph_cycle", std.text.show(cyc))
+    }
+    let _gen = graph.commit()
     let encoded = std.json.encode(next)
     let saved = store.run_store<bool>(fx.db) { mut s => (try s.set_meta(EXT_SERVICE_CHOICES_META_KEY, encoded)).is_ok() }
     if !saved {

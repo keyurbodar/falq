@@ -1242,7 +1242,7 @@ priv const ASK_POLL_MS: i64 = 25i64
 
 /// Queues the turn, prints it as it runs, and waits for its end. Nobody is there to answer the turn's questions, so
 /// approvals and secrets are denied and questions go back to the model.
-priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
+priv fn answer_ask(fx: FalqRuntime, a: AskRequest) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
     let now_ms = wall_ms()
     let row = store.ThreadRow {
         id: ASK_THREAD, title: "falq ask", cwd: a.cwd.clone(), model: a.model.clone(), harness: if a.harness.is_empty() { "adk" } else { a.harness.clone() },
@@ -1318,7 +1318,7 @@ priv fn send_queued(fx: FalqRuntime, a: AskRequest) -> SendReply needs { store.F
 }
 
 /// Prints the turn as it goes, its text or its events, and returns how it ended.
-priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskProgress) -> ThreadReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
+priv fn follow_ask(fx: FalqRuntime, a: AskRequest, turn_id: str, mut done: AskProgress) -> ThreadReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, http.SseHub, agent.LiveFanout } {
     let topic = agent.thread_topic(ASK_THREAD)
     let seen: u64 = 0u64
     let streamed = false

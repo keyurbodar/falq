@@ -265,6 +265,10 @@ pub fn apply_handoff_git_bundle(
         applied_patch = true
     }
 
+    let canon_cwd = (try std.sys.Fs.resolve(cwd)).ok() ?? cwd.clone()
+    while canon_cwd.len() > 1u64 && canon_cwd.ends_with("/") {
+        canon_cwd = canon_cwd[0u64..canon_cwd.len() - 1u64].clone()
+    }
     let untracked_written: u64 = 0u64
     let rejected_paths: Vec<str> = []
     for f in bundle.untracked_files {
@@ -284,6 +288,11 @@ pub fn apply_handoff_git_bundle(
         let parent = std.path.parent(dst) ?? ""
         if !parent.is_empty() {
             let _ = (try std.sys.Fs.make_dir_all(parent)).is_ok()
+            let canon_parent = (try std.sys.Fs.resolve(parent)).ok() ?? ""
+            if canon_parent.is_empty() || (canon_parent != canon_cwd && !canon_parent.starts_with("${canon_cwd}/")) {
+                rejected_paths.push(f.path.clone())
+                continue
+            }
         }
         if (try std.sys.Fs.write(dst, raw_bytes)) is .Ok(()) {
             untracked_written += 1u64

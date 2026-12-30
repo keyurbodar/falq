@@ -152,7 +152,7 @@ describe("Wave 20C client-runtime regressions", () => {
     });
   });
 
-  it.live("Deliverable 4: searchThread and searchThreadStream return contract-compliant matches with zero FalqUnsupportedError", () => {
+  it.live("Deliverable 4: searchThread and searchThreadStream return contract-compliant matches with zero unsupported errors", () => {
     const server = new FalqTestServer();
     server.threads = [threadRow("t1")];
     server.on("GET /api/v1/threads/t1/snapshot", () => ({

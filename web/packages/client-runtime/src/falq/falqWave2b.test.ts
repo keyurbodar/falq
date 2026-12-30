@@ -1,7 +1,7 @@
 /**
  * Wave 2B verification suite:
  * 1. Full ServerSettings persistence (zero 89-key refusal gate) + providerInstanceMutation
- * 2. All newly wired Wave 2 WS_METHODS (zero stubs / zero FalqUnsupportedError traps)
+ * 2. All newly wired Wave 2 WS_METHODS (zero stubs / zero unsupported traps)
  * 3. All 6 newly wired OrchestrationV2Commands + guest attachments
  * 4. All 5 new ExecutionEnvironmentCapabilities flags (including freshContext: true)
  */
@@ -58,7 +58,7 @@ const memoryStorage = (): FalqSettingsStorage & { readonly kept: Map<string, str
 };
 
 describe("Wave 2B: Full ServerSettings & providerInstanceMutation", () => {
-  it.live("persists all previously refused ServerSettings keys cleanly without FalqUnsupportedError", () => {
+  it.live("persists all previously refused ServerSettings keys cleanly without unsupported errors", () => {
     const server = new FalqTestServer();
     const storage = memoryStorage();
     return withSession(
@@ -481,7 +481,7 @@ describe("Wave 2B: 6 OrchestrationV2Commands & guest attachments", () => {
           { provider_session_id: "ps-1", reason: "user_reset" },
         ]);
 
-        // Guest message with attachments succeeds without FalqUnsupportedError.
+        // Guest message with attachments succeeds without unsupported errors.
         yield* session.client[WS_METHODS.guestShareCreate]({ threadId: T1 });
         yield* dispatch({
           type: "thread.guest-message.submit",

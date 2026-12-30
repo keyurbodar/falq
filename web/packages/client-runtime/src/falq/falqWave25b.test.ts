@@ -169,7 +169,7 @@ describe("Wave 25B — 0-RTT __FALQ_BOOT__, markdown render-batch, workspace pre
     );
   });
 
-  it.live("Item #2: markdownRenderBatch decodes batch HTML replies and degrades to FalqUnsupportedError on 404", () => {
+  it.live("Item #2: markdownRenderBatch decodes batch HTML replies and degrades to unsupported FalqRequestError on 404", () => {
     const server = new FalqTestServer();
     server.on("POST /api/v1/markdown/render-batch", ({ body }) => {
       const payload = body as { items: Array<{ id: string; markdown: string }> };

@@ -14,11 +14,7 @@ export const falqUnsupported = (method: string) =>
 new FalqRequestError({ path: "", status: 404, code: "unsupported", message: `Falq does not support ${method}.` });
 /** Whether an error indicates a missing/unsupported route on this Falq server. */
 export const isUnsupportedError = (error: { readonly _tag?: string; readonly code?: string }): boolean =>
-error._tag === "FalqUnsupportedError" || (error._tag === "FalqRequestError" && error.code === "unsupported");
-/** The app asked for something Falq's server has no endpoint for. */
-export class FalqUnsupportedError extends Schema.TaggedError<FalqUnsupportedError>()( "FalqUnsupportedError", { method: Schema.String }, ) {
-override get message(): string { return `Falq does not support ${this.method}.`; }
-}
+error._tag === "FalqRequestError" && error.code === "unsupported";
 /** The `/ws` socket closed or never opened; `code` is the WebSocket close code. */
 export class FalqSocketClosedError extends Schema.TaggedError<FalqSocketClosedError>()( "FalqSocketClosedError",
 { code: Schema.Number, reason: Schema.String }, ) { override get message(): string { return this.reason === ""

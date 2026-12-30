@@ -559,7 +559,7 @@ describe("WT-W15D-FRONTEND-BUG-FIXES", () => {
           const { session } = yield* connect;
           const projectId = ProjectId.make("p1");
 
-          // Review guide returns empty guide/run instead of FalqUnsupportedError.
+          // Review guide returns empty guide/run instead of an unsupported error.
           const guide = yield* session.client[WS_METHODS.pullRequestsReviewGuide]({
             projectId,
             repository: "org/repo",

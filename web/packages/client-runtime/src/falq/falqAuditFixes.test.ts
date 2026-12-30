@@ -451,7 +451,7 @@ describe("Web & Client-Runtime Forensic Audit fixes", () => {
     }),
   );
 
-  it.effect("normalizes empty workflow problem to null, returns honest FalqUnsupportedError for serverUpdate, and decodes guest_message_added & ext_push_notice", () =>
+  it.effect("normalizes empty workflow problem to null, returns honest unsupported FalqRequestError for serverUpdate, and decodes guest_message_added & ext_push_notice", () =>
     Effect.gen(function* () {
       const def = mapWorkflowDefinitionFiles({ directory: ".falq/workflows", problem: "" });
       expect(def.problem).toBeNull();

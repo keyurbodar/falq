@@ -5,6 +5,11 @@
 //! - Zero-RAM Durable Timers (`sleep()` returning `DurableError::Suspended`)
 //! - FIFO Concurrency Pools with exact `ahead` counts
 //! - LIFO Saga Unwind (`durable_compensations`)
+//! - Durable In-Turn Background Tasks (`task-N`) & Zero-RAM In-Turn Schedules
+
+pub mod bg_tasks;
+
+pub use bg_tasks::{BgTaskRecord, InTurnScheduleRecord, InTurnScheduleSpec};
 
 use std::collections::HashMap;
 use std::future::Future;

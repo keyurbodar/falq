@@ -8,6 +8,7 @@
 //! - `subscribeServerConfig`, `subscribeServerLifecycle`, `subscribeAuthAccess`, `subscribeResourceTelemetry` (4)
 
 pub mod auth;
+pub mod background;
 pub mod guest;
 pub mod keybindings;
 pub mod peer;

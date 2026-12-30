@@ -13,6 +13,7 @@ pub mod driver;
 pub mod drivers;
 pub mod env;
 pub mod error;
+pub mod history_scan;
 pub mod mcp_apps;
 pub mod mcp_gateway;
 pub mod mcp_orchestrator;

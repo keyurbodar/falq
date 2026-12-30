@@ -1,0 +1,25 @@
+[package]
+name = "falq"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "falq"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+falq-api = { path = "../falq-api" }
+falq-harnesses = { path = "../falq-harnesses" }
+falq-store.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -11,6 +11,9 @@ members = [
     "crates/falq-workflows",
     "crates/falq-runtime-io",
     "crates/falq-ops",
+    "crates/falq-api",
+    "crates/falq",
+    "crates/falq-node",
 ]
 
 [workspace.package]
@@ -86,6 +89,9 @@ tempfile = "3"
 # Internal crates
 falq-types = { path = "crates/falq-types" }
 falq-store = { path = "crates/falq-store" }
+
+[profile.dev]
+debug = 0
 
 [profile.release]
 lto = "thin"

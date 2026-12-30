@@ -6,6 +6,7 @@
 //! ZERO sibling Layer-2 dependencies — depends only on `falq-types`, `falq-store`,
 //! and `falq-realtime`.
 
+pub mod archive;
 pub mod device;
 pub mod docs;
 pub mod html_render;

@@ -34,9 +34,13 @@ import {
 } from "../falq/MobileOsBanners.tsx";
 import { applyWorktreeCheckpointEvent } from "../falq/MobileWorkspaceExtras.tsx";
 import {
-  DEFAULT_LOCAL_MIRROR_DB,
+  dispatchFalqAppEvent,
+  isHandledFalqAppEventName,
+} from "../falq/falqAppEvents.ts";
+import {
   hydrateLiveViewFromLocalMirror,
   persistLiveSpliceToLocalMirror,
+  resolveMobileLocalMirrorDbPath,
 } from "../falq/localMirrorHydration.ts";
 import {
   handlePhoneRpcRequest,
@@ -188,6 +192,7 @@ function findServerEventEnvelope(
     const candidate = value[key];
     if (typeof candidate === "string" && candidate.length > 0) {
       if (
+        isHandledFalqAppEventName(candidate) ||
         candidate === "phone_rpc_request" ||
         candidate === "theme_updated" ||
         candidate === "theme_changed" ||
@@ -264,36 +269,6 @@ export function dispatchLiveFalqWsEvent(
 
   let parsed: unknown = rawData;
   if (typeof rawData === "string") {
-    if (
-      !rawData.includes("phone_rpc_request") &&
-      !rawData.includes("theme_updated") &&
-      !rawData.includes("theme_changed") &&
-      !rawData.includes("extension_reload") &&
-      !rawData.includes("settings_updated") &&
-      !rawData.includes("mode_open") &&
-      !rawData.includes("mode_changed") &&
-      !rawData.includes("request_resolved") &&
-      !rawData.includes("system_pressure_updated") &&
-      !rawData.includes("routine_alert") &&
-      !rawData.includes("mcp_tools_changed") &&
-      !rawData.includes("mcp_reloaded") &&
-      !rawData.includes("config_reloaded") &&
-      !rawData.includes("extensions_build_error") &&
-      !rawData.includes("thread_issue_linked") &&
-      !rawData.includes("live_splice") &&
-      !rawData.includes("pull_request_refreshed") &&
-      !rawData.includes("todo_updated") &&
-      !rawData.includes("context_handoff") &&
-      !rawData.includes("subagent_progress") &&
-      !rawData.includes("preview_event") &&
-      !rawData.includes("workspace_changed") &&
-      !rawData.includes("worktree_setup") &&
-      !rawData.includes("review_annotations_updated") &&
-      !rawData.includes("review_attribution_updated") &&
-      !rawData.includes("worktree_checkpoint_updated")
-    ) {
-      return;
-    }
     try {
       parsed = JSON.parse(rawData);
     } catch {
@@ -303,6 +278,23 @@ export function dispatchLiveFalqWsEvent(
 
   const envelope = findServerEventEnvelope(parsed);
   if (!envelope) return;
+
+  if (isHandledFalqAppEventName(envelope.name)) {
+    dispatchFalqAppEvent(envelope.name, envelope.payload);
+    if (envelope.name === "extensions_reloaded" && extEvent === null) {
+      mobileExtensionHost.handleExtensionEvent({
+        name: "extension_reload",
+        data: envelope.payload,
+      });
+    } else if (envelope.name === "plugin_prefs_updated") {
+      mobileExtensionHost.topics.publish("plugin_prefs_updated", envelope.payload);
+    } else if (envelope.name === "ext_ui_updated") {
+      mobileExtensionHost.topics.publish("ext_ui_updated", envelope.payload);
+    } else if (envelope.name === "ext_kv_updated") {
+      mobileExtensionHost.topics.publish("ext_kv_updated", envelope.payload);
+    }
+    return;
+  }
 
   switch (envelope.name) {
     case "phone_rpc_request": {
@@ -421,7 +413,7 @@ export function dispatchLiveFalqWsEvent(
           },
           typeof sp.table === "number" ? sp.table : 1,
           typeof sp.scope === "string" ? sp.scope : "",
-          DEFAULT_LOCAL_MIRROR_DB,
+          resolveMobileLocalMirrorDbPath(),
         );
       }
       break;
@@ -502,7 +494,7 @@ const openFalqSocket = (url: string, protocols?: string | ReadonlyArray<string>)
     notifyFalqSocketOpened(httpBaseUrl);
     for (const env of falqEnvironments.values()) {
       if (env.liveBridge) {
-        hydrateLiveViewFromLocalMirror(env.liveBridge, 1, 1, "", DEFAULT_LOCAL_MIRROR_DB);
+        hydrateLiveViewFromLocalMirror(env.liveBridge, 1, 1, "", resolveMobileLocalMirrorDbPath());
       }
     }
     adapter.onopen?.(e as never);

@@ -359,3 +359,99 @@ describe("Falq Bearer Connection Flows (Zero Regressions)", () => {
     expect(falqSessionState(true).auth.sessionMethods).toContain("bearer-access-token");
   });
 });
+
+describe("Wave H10 Parity Gate (LocalMirror abs path, APP_EVENTS_TOPIC, FalqCore C-ABI, Roam Outlets, ProviderBridge)", () => {
+  it("resolves LocalMirror SQLite path via Android filesDir and falls back to :memory: in Node", async () => {
+    const { resolveMobileLocalMirrorDbPath } = await import("./localMirrorHydration.ts");
+    const g = globalThis as Record<string, unknown>;
+    const prev = g.__FALQ_FILES_DIR__;
+    try {
+      delete g.__FALQ_FILES_DIR__;
+      expect(resolveMobileLocalMirrorDbPath()).toBe(":memory:");
+      expect(resolveMobileLocalMirrorDbPath("/abs/custom.db")).toBe("/abs/custom.db");
+
+      g.__FALQ_FILES_DIR__ = "/data/user/0/app.falq/files/";
+      expect(resolveMobileLocalMirrorDbPath()).toBe("/data/user/0/app.falq/files/falq_local_mirror.db");
+    } finally {
+      if (prev === undefined) delete g.__FALQ_FILES_DIR__;
+      else g.__FALQ_FILES_DIR__ = prev;
+    }
+  });
+
+  it("handles all 33 previously unhandled APP_EVENTS_TOPIC events reactively", async () => {
+    const {
+      HANDLED_APP_EVENT_NAMES,
+      dispatchFalqAppEvent,
+      getLatestFalqAppEvent,
+      isHandledFalqAppEventName,
+      resetFalqAppEventsForTest,
+      subscribeFalqAppEvent,
+    } = await import("./falqAppEvents.ts");
+    resetFalqAppEventsForTest();
+    expect(HANDLED_APP_EVENT_NAMES.length).toBeGreaterThanOrEqual(33);
+    for (const name of HANDLED_APP_EVENT_NAMES) {
+      expect(isHandledFalqAppEventName(name)).toBe(true);
+      const seen: unknown[] = [];
+      const unsub = subscribeFalqAppEvent(name, (rec) => seen.push(rec.payload));
+      dispatchFalqAppEvent(name, { event: name, ok: true });
+      unsub();
+      expect(seen).toEqual([{ event: name, ok: true }]);
+      expect(getLatestFalqAppEvent(name)?.payload).toEqual({ event: name, ok: true });
+    }
+  });
+
+  it("provides FalqCore C-ABI live helpers with graceful fallbacks and -1/-2 trap inspection", async () => {
+    const {
+      buildWsResumeUrl,
+      callFalqCoreSafe,
+      computeUnifiedDiff,
+      highlightCodeJson,
+      renderMarkdownHtml,
+      renderMermaidSvg,
+      renderTerminalCells,
+      renderTerminalSnapshot,
+    } = await import("./falqCoreHelpers.ts");
+
+    expect(buildWsResumeUrl("wss://example.com/ws", 3, 42)).toContain("resume_epoch=3");
+    expect(buildWsResumeUrl("wss://example.com/ws", 3, 42)).toContain("resume_seq=42");
+    expect(renderMarkdownHtml("hello **world**")).toContain("<p>");
+    expect(renderMermaidSvg("flowchart LR\n  A-->B")).toContain("<svg");
+    expect(highlightCodeJson("const x = 1;", "ts").length).toBe(1);
+    expect(computeUnifiedDiff("old", "new")).toContain("-old");
+    expect(renderTerminalSnapshot("\u001b[32mok\u001b[0m", 80, 24, "plain")).toBe("ok");
+    expect(renderTerminalCells("hi", 80, 24)[0]?.map((c) => c.ch).join("")).toBe("hi");
+
+    const trapRes = callFalqCoreSafe(() => -2, { lastTrapMsg: () => "native panic" });
+    expect(trapRes).toEqual({ ok: false, error: { code: -2, message: "native panic" } });
+    const errRes = callFalqCoreSafe(() => -1, { blood_cdylib_last_trap: () => "bad input" });
+    expect(errRes).toEqual({ ok: false, error: { code: -1, message: "bad input" } });
+  });
+
+  it("exports Pi Roam token outlets, OriginalFallback, and declarative ProviderBridgeCard", async () => {
+    const slotMod = await import("./MobileSlot.tsx");
+    expect(typeof slotMod.OriginalFallback).toBe("function");
+    expect(typeof slotMod.RunHeadOutlet).toBe("function");
+    expect(typeof slotMod.RunLineOutlet).toBe("function");
+    expect(typeof slotMod.AnswerFootOutlet).toBe("function");
+    expect(typeof slotMod.MessageFootOutlet).toBe("function");
+    expect(typeof slotMod.RailFootOutlet).toBe("function");
+
+    const pbMod = await import("./ProviderBridgeCard.tsx");
+    expect(typeof pbMod.ProviderBridgeCard).toBe("function");
+    expect(pbMod.parseProviderBridgePresentation(null)).toBeNull();
+    expect(pbMod.parseProviderBridgePresentation({ detail: "missing label" })).toBeNull();
+    expect(
+      pbMod.parseProviderBridgePresentation({
+        label: "Deploy Approval",
+        icon_glyph: "🚀",
+        tint: "#22c55e",
+        detail: "Approve production deploy",
+      }),
+    ).toEqual({
+      label: "Deploy Approval",
+      icon_glyph: "🚀",
+      tint: "#22c55e",
+      detail: "Approve production deploy",
+    });
+  });
+});

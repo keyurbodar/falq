@@ -22,6 +22,21 @@ import {
 import { platformFetch } from "../platform/globals.ts";
 
 export {
+  buildWsResumeUrl,
+  callFalqCoreSafe,
+  computeUnifiedDiff,
+  type FalqCoreCallResult,
+  type FalqCoreTrapInfo,
+  highlightCodeJson,
+  inspectFalqCoreTrap,
+  renderMarkdownHtml,
+  renderMermaidSvg,
+  renderTerminalCells,
+  renderTerminalSnapshot,
+  type TerminalCell,
+} from "./falqCoreHelpers.ts";
+
+export {
   diffWithBlood,
   getFalqCoreNative,
   highlightWithBlood,

@@ -1,5 +1,16 @@
 import type { DeclarativePanelDocument } from "@falq/client-runtime/plugins";
-import { type Slot, type SlotId, type Token, type TokenId, type TokenPropsMap } from "@falq/sdk";
+import {
+  type AnswerFootProps,
+  type ChatMessageFooterProps,
+  RoamTokens,
+  type RunHeadProps,
+  type RunLineProps,
+  type Slot,
+  type SlotId,
+  type Token,
+  type TokenId,
+  type TokenPropsMap,
+} from "@falq/sdk";
 import { Component, type ComponentType, type ReactNode, useSyncExternalStore } from "react";
 import { View } from "nitro-ui-renderer";
 
@@ -35,6 +46,7 @@ interface SlotErrorBoundaryProps {
   readonly slotName: string;
   readonly resetKey: string;
   readonly host: MobileExtensionHost;
+  readonly fallback?: ReactNode;
   readonly children: ReactNode;
 }
 
@@ -56,7 +68,7 @@ class SlotErrorBoundary extends Component<SlotErrorBoundaryProps, { readonly cra
     );
   }
   override render(): ReactNode {
-    return this.state.crashed ? null : this.props.children;
+    return this.state.crashed ? (this.props.fallback ?? null) : this.props.children;
   }
 }
 
@@ -183,7 +195,10 @@ export function MobileTokenOutlet<Id extends TokenId>({
   for (const layer of [...chain.layers].reverse()) {
     const Next = inner;
     const LayerComp = layer.component as unknown as ComponentType<
-      TokenPropsMap[Id] & { readonly BuiltIn: ComponentType<Partial<TokenPropsMap[Id]>> }
+      TokenPropsMap[Id] & {
+        readonly BuiltIn: ComponentType<Partial<TokenPropsMap[Id]>>;
+        readonly Original: ComponentType<Partial<TokenPropsMap[Id]>>;
+      }
     >;
     inner = (overrides) => (
       <SlotErrorBoundary
@@ -192,13 +207,125 @@ export function MobileTokenOutlet<Id extends TokenId>({
         slotName={token.id}
         resetKey={host.registry.getResetKey(layer.extId)}
         host={host}
+        fallback={<Next {...overrides} />}
       >
-        <LayerComp {...props} {...overrides} BuiltIn={Next} />
+        <LayerComp {...props} {...overrides} BuiltIn={Next} Original={Next} />
       </SlotErrorBoundary>
     );
   }
   const Outermost = inner;
   return <Outermost />;
+}
+
+/**
+ * Pi Roam `<Original />` crash-fallback wrapper for Android token/slot extensions.
+ */
+export function OriginalFallback({
+  fallback,
+  extId = "unknown",
+  versionHash = "0",
+  slotName = "original",
+  host = mobileExtensionHost,
+  children,
+}: {
+  readonly fallback: ReactNode;
+  readonly extId?: string;
+  readonly versionHash?: string;
+  readonly slotName?: string;
+  readonly host?: MobileExtensionHost;
+  readonly children: ReactNode;
+}) {
+  return (
+    <SlotErrorBoundary
+      extId={extId}
+      versionHash={versionHash}
+      slotName={slotName}
+      resetKey={host.registry.getResetKey(extId)}
+      host={host}
+      fallback={fallback}
+    >
+      {children}
+    </SlotErrorBoundary>
+  );
+}
+
+export function RunHeadOutlet(props: {
+  readonly tokenProps: RunHeadProps;
+  readonly builtIn: ComponentType<RunHeadProps>;
+  readonly host?: MobileExtensionHost;
+}) {
+  return (
+    <MobileTokenOutlet
+      token={RoamTokens.RunHead}
+      props={props.tokenProps}
+      builtIn={props.builtIn}
+      host={props.host}
+    />
+  );
+}
+
+export function RunLineOutlet(props: {
+  readonly tokenProps: RunLineProps;
+  readonly builtIn: ComponentType<RunLineProps>;
+  readonly host?: MobileExtensionHost;
+}) {
+  return (
+    <MobileTokenOutlet
+      token={RoamTokens.RunLine}
+      props={props.tokenProps}
+      builtIn={props.builtIn}
+      host={props.host}
+    />
+  );
+}
+
+export function AnswerFootOutlet(props: {
+  readonly tokenProps: AnswerFootProps;
+  readonly builtIn: ComponentType<AnswerFootProps>;
+  readonly host?: MobileExtensionHost;
+}) {
+  return (
+    <MobileTokenOutlet
+      token={RoamTokens.AnswerFoot}
+      props={props.tokenProps}
+      builtIn={props.builtIn}
+      host={props.host}
+    />
+  );
+}
+
+export function MessageFootOutlet(props: {
+  readonly tokenProps: ChatMessageFooterProps;
+  readonly builtIn: ComponentType<ChatMessageFooterProps>;
+  readonly host?: MobileExtensionHost;
+}) {
+  return (
+    <MobileTokenOutlet
+      token={RoamTokens.MessageFoot}
+      props={props.tokenProps}
+      builtIn={props.builtIn}
+      host={props.host}
+    />
+  );
+}
+
+export function RailFootOutlet(props: {
+  readonly host?: MobileExtensionHost;
+  readonly context?: Readonly<Record<string, unknown>>;
+  readonly builtIn?: ComponentType<Record<string, unknown>>;
+}) {
+  const BuiltIn = props.builtIn;
+  return (
+    <OriginalFallback
+      extId="rail.foot"
+      slotName="shell.railFoot"
+      host={props.host}
+      fallback={BuiltIn ? <BuiltIn {...(props.context ?? {})} /> : null}
+    >
+      <MobileSlot name="shell.railFoot" host={props.host} context={props.context} />
+      {BuiltIn ? <BuiltIn {...(props.context ?? {})} /> : null}
+    </OriginalFallback>
+  );
 }
 
 export function MobileSlot({ name, host = mobileExtensionHost, context }: MobileSlotProps) {

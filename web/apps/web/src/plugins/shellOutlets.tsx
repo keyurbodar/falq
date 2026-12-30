@@ -29,7 +29,7 @@ import {
   resolvePublicThreadId,
   threadSummary,
 } from "./hostModels";
-import { HostOutlet, useHasExtensions } from "./hostOutlets";
+import { HostOutlet, useHasExtensions, useTokenExtended } from "./hostOutlets";
 import { SlotOutlet, StableOutlet, TokenOutlet, useSlotEntries } from "./outlets";
 import { useActiveThreadId } from "./paneScope";
 import { PortalOutlet } from "./portals";

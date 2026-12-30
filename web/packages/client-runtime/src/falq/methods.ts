@@ -804,9 +804,21 @@ call_id: pending?.callId ?? input.turnItemId ?? "", status: isDecline ? "decline
 if (pending !== undefined) {
 store.updateModel(input.threadId, (m) => m.answerHandoff(pending.callId, isDecline ? "declined" : "cancelled"));
 store.clearPendingRequest(input.threadId, pending.callId); }
-return {}; }), }; return new Proxy({ ...(handlers as Record<string, unknown>), ...orcaParityHandlers(context) }, {
-get: (target, method) => { if (typeof method !== "string" || method in target) return (target as Record<string, unknown>)[method as string];
-const kind = wsRpcMethodKind(method); if (kind === undefined) return undefined;
-return kind === "stream" && method.includes("ubscribe") ? () => Stream.never
-: kind === "stream" ? () => Stream.fail(falqUnsupported(method))
-: () => Effect.fail(falqUnsupported(method)); }, }) as unknown as WsRpcProtocolClient; }
+return {}; }), };
+const merged: Record<string, unknown> = {
+  ...(handlers as Record<string, unknown>),
+  ...orcaParityHandlers(context),
+};
+for (const method of Object.values(WS_METHODS)) {
+  if (!(method in merged)) {
+    const kind = wsRpcMethodKind(method);
+    if (kind === "stream") {
+      merged[method] = method.includes("ubscribe")
+        ? () => Stream.never
+        : () => Stream.fail(falqUnsupported(method));
+    } else if (kind !== undefined) {
+      merged[method] = () => Effect.fail(falqUnsupported(method));
+    }
+  }
+}
+return merged as unknown as WsRpcProtocolClient; }

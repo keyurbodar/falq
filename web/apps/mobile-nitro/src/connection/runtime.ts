@@ -393,7 +393,7 @@ export function dispatchLiveFalqWsEvent(
     case "live_splice": {
       // Primary LiveGrid AtomRegistry delivery runs inside `client-runtime`'s `session.ts`
       // (`connectLiveGridToStore`); mirror every incoming splice into on-device Blood SQLite
-      // `LocalMirror` (`libfalq_core.so`) so next Android cold start hydrates in 0ms offline.
+      // `LocalMirror` (OS SQLite) so next Android cold start hydrates in 0ms offline.
       if (isRecordObject(envelope.payload) && typeof envelope.payload.row_id === "string") {
         const sp = envelope.payload;
         persistLiveSpliceToLocalMirror(

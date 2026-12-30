@@ -340,8 +340,25 @@ async function invokePluginAction(params: Record<string, unknown>): Promise<Reco
           ctx.db.delete(tableName, rowId);
         },
         rows(): ReadonlyArray<unknown> {
+          const byId = new Map<string, Record<string, unknown>>();
           const list = Array.isArray(existingRows[tableName]) ? existingRows[tableName]! : [];
-          return list.map((r) => ({ id: r.row_id, ...(parseRowPayload(r) ?? {}) }));
+          for (const r of list) {
+            byId.set(r.row_id, { id: r.row_id, ...(parseRowPayload(r) ?? {}) });
+          }
+          for (const m of mutations) {
+            if (m.table !== tableName) continue;
+            if (m.op === "delete") {
+              byId.delete(m.row_id);
+            } else {
+              try {
+                const parsed = JSON.parse(m.payload_json) as Record<string, unknown>;
+                byId.set(m.row_id, { id: m.row_id, ...(parsed ?? {}) });
+              } catch {
+                byId.set(m.row_id, { id: m.row_id });
+              }
+            }
+          }
+          return Array.from(byId.values());
         },
       };
     },

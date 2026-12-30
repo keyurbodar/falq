@@ -202,6 +202,17 @@ pub fn install_npm_source(spec: str, dest_dir: str, child_env: Vec<str> = []) ->
     }
 }
 
+priv fn bytes_hex_lower(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let hb = std.bytes.of_str(hex)
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte(hb[(b >> 4u8).to_u64()])
+        out.push_byte(hb[(b & 0x0Fu8).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
 /// Updates an installed `npm:` plugin package in `dest_dir` via `bun update --ignore-scripts`.
 pub fn update_npm_source(dest_dir: str, fallback_spec: str, child_env: Vec<str> = []) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     if !(std.sys.Fs.exists(std.path.join(dest_dir, "package.json")) ?? false) {
@@ -220,8 +231,12 @@ pub fn update_npm_source(dest_dir: str, fallback_spec: str, child_env: Vec<str> 
         .Ok(out) => {
             if out.status is .Code { code: 0u8 } {
                 let lock_path = std.path.join(dest_dir, "bun.lock")
-                if (try std.sys.Fs.read_text(lock_path)).ok() is .Some(txt) {
-                    .Ok("npm-${txt.len()}")
+                let pkg_path = std.path.join(dest_dir, "package.json")
+                let lock_txt = (try std.sys.Fs.read_text(lock_path)).ok() ?? ""
+                let pkg_txt = (try std.sys.Fs.read_text(pkg_path)).ok() ?? ""
+                if !lock_txt.is_empty() || !pkg_txt.is_empty() {
+                    let digest = std.crypto.sha256(std.bytes.of_str("${pkg_txt}\n---\n${lock_txt}").view_of())
+                    .Ok("sha256:${bytes_hex_lower(digest[0u64..32u64])}")
                 } else {
                     .Ok(fallback_spec.clone())
                 }

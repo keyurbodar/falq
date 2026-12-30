@@ -14,7 +14,7 @@ priv layer PartialLlm: agent.Llm {
 }
 
 test "audit A external child must not escape allowed_tools" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -36,7 +36,7 @@ test "audit A external child must not escape allowed_tools" {
 }
 
 test "audit F partial text of a failed turn must be in the timeline" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -62,7 +62,7 @@ test "audit F partial text of a failed turn must be in the timeline" {
 }
 
 test "audit M a task cancelled by a person must be reported to its parent" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -85,7 +85,7 @@ test "audit M a task cancelled by a person must be reported to its parent" {
 }
 
 test "audit Q a queued turn cancelled before it ran must keep the prompt" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -108,7 +108,7 @@ test "audit Q a queued turn cancelled before it ran must keep the prompt" {
 }
 
 test "audit V deleting a thread must delete its history" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -131,7 +131,7 @@ test "audit V deleting a thread must delete its history" {
 }
 
 test "audit W a follow-up to an isolated task must run in its worktree" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -162,7 +162,7 @@ test "audit W a follow-up to an isolated task must run in its worktree" {
 }
 
 test "audit Z a token must die with its turn" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -203,7 +203,7 @@ test "audit Z a token must die with its turn" {
 }
 
 test "audit P a project with a missing cwd must be refused" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -242,7 +242,7 @@ priv fn probe_repo(repo: str) -> bool needs { std.sys.Fs, std.sys.Process } {
 }
 
 test "audit X a resumed task must keep its merge_back" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -270,7 +270,7 @@ test "audit X a resumed task must keep its merge_back" {
 }
 
 test "audit T a fork must show the tool calls of its source" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -296,7 +296,7 @@ test "audit T a fork must show the tool calls of its source" {
 }
 
 test "audit H a waited result must not arrive twice after a restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -339,7 +339,7 @@ test "audit H a waited result must not arrive twice after a restart" {
 }
 
 test "audit D a task's text must not be streamed as its parent's" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -374,7 +374,7 @@ test "audit D a task's text must not be streamed as its parent's" {
 }
 
 test "audit E a nested task's files must reach the caller of a merge_back patch task" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -400,7 +400,7 @@ test "audit E a nested task's files must reach the caller of a merge_back patch 
 }
 
 /// The fixtures of a turn that has nobody to talk to, for a model and tools of the test's own.
-priv fn run_with(fx: FalqRuntime, llm_deletes: bool) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn run_with(fx: FalqRuntime, llm_deletes: bool) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, crypto.Crypto } {
     let cell = fx.to_cell()
     defer FalqRuntime.close_cell(move cell)
     provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}) } {
@@ -424,7 +424,7 @@ priv layer IntrudingLlm(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, dele
 }
 
 test "a thread deleted under its running turn stays deleted" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -446,7 +446,7 @@ test "a thread deleted under its running turn stays deleted" {
 }
 
 test "a forced stop is announced once and keeps what was said" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -469,7 +469,7 @@ test "a forced stop is announced once and keeps what was said" {
 }
 
 test "an external agent gets no task whose limits it would not keep" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -494,7 +494,7 @@ test "an external agent gets no task whose limits it would not keep" {
 }
 
 test "a resumed task takes no other model, harness or isolation" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -519,7 +519,7 @@ test "a resumed task takes no other model, harness or isolation" {
 }
 
 test "a task sees its own family and nothing else" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -552,7 +552,7 @@ priv fn begin_test_wait(fx: FalqRuntime, owner: str, over_mcp: bool = true) -> u
 }
 
 test "calls over MCP that wait leave a worker for the others, and end only their own wait" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -578,7 +578,7 @@ test "calls over MCP that wait leave a worker for the others, and end only their
 }
 
 /// Claims the turn `turn:p` with `options` and answers the claims of a token for it.
-priv fn claimed_caller(fx: FalqRuntime, options: agent.TurnOptions) -> OrchestratorClaims needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { std.NotFound } {
+priv fn claimed_caller(fx: FalqRuntime, options: agent.TurnOptions) -> OrchestratorClaims needs { store.FalqDb, std.sys.Fs, std.sys.Clock, crypto.Crypto } fails { std.NotFound } {
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.listen_port) { p => p.store(4242u64, std.sync.Ordering.Release) }
     let _ = submit_turn(fx, caller_job(options))
     let _ = fx.turns.claim_turn("turn:p")
@@ -587,7 +587,7 @@ priv fn claimed_caller(fx: FalqRuntime, options: agent.TurnOptions) -> Orchestra
 }
 
 test "a call over MCP that changes something waits for the person its turn asks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -640,7 +640,7 @@ priv fn answer_next_card(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, app
 }
 
 test "a token of a planning turn changes nothing over MCP" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -668,7 +668,7 @@ test "a token of a planning turn changes nothing over MCP" {
 }
 
 test "the card a person answered is in the timeline" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -703,7 +703,7 @@ test "the card a person answered is in the timeline" {
 }
 
 test "the worktree of a task is set up before the task works in it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -743,7 +743,7 @@ priv layer ParrotLlm: agent.Llm {
 }
 
 test "the web client's requests for forks, titles, summaries, files and merges are understood" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

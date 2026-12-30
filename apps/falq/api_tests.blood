@@ -21,7 +21,7 @@ priv layer MockTurnTools: agent.ToolRunner {
 }
 
 test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines, checkpoints+undo, AES-256-GCM vault, and decimal usage" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -180,7 +180,7 @@ test "FalqApi serves threads, durable /send idempotency, machines+JWT, routines,
 
 
 test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vault, and live HookBus dispatch" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -295,7 +295,7 @@ test "FalqApi serves 3-tier memory, lazy MCP gateway, plugins, plugin-scoped vau
 
 
 test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subagent delegate, and routine quiet-gate" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -426,7 +426,7 @@ test "Phase R1-R4: Auth/GCRA middleware (401/200/429), VT100 terminal hub, subag
 
 
 test "pkg/metrics counters, pkg/log ring capture, pkg/watch Linux inotify, and std.tasks scoped fork" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let m = FalqMetrics.new()
         defer { FalqMetrics.close(move m) }
         m.requests.inc()
@@ -455,7 +455,7 @@ test "pkg/metrics counters, pkg/log ring capture, pkg/watch Linux inotify, and s
 
 
 test "real OS pkg/pty spawns live Linux shell feeding pkg/vt.Terminal and cleans up linearly" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc } {
         let res = agent.run_live_pty("printf '\\033[36mREAL-OS-PTY-OK\\033[0m\\n'", ".", 10u16, 60u16)?
         assert res.exit_code == 0i64
         assert res.screen.contains("REAL-OS-PTY-OK")
@@ -480,7 +480,7 @@ priv layer CountingLlm(calls: std.sync.Shared<std.sync.Atomic<u64>>): agent.Llm 
 }
 
 test "DBOS-grade SqliteStepStore replays memoized steps on crash recovery with zero duplicate LLM calls" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -600,7 +600,7 @@ priv fn read_file(path: str) -> str needs { std.sys.Fs } {
 }
 
 test "undo refuses, and restores nothing, while another turn is writing one of the files" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -640,7 +640,7 @@ test "undo refuses, and restores nothing, while another turn is writing one of t
 }
 
 test "git runs for the API without the repository's hooks or a changed environment" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-git")?
         defer { let _ = try td.close() }
         let repo = "${td.path()}/repo"
@@ -669,7 +669,7 @@ priv fn shows_within_4s(srv: http.TestServer, key: str, id: str, text: str) -> b
 }
 
 test "a project's config sets the looks but not the model, and `$$FALQ_CONFIG` over both files" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-config")?
         defer { let _ = try td.close() }
         for dir in ["home", "proj"] {
@@ -691,7 +691,7 @@ test "a project's config sets the looks but not the model, and `$$FALQ_CONFIG` o
 priv const OAUTH_META: str = "{\"issuer\":\"https://auth.test\",\"authorization_endpoint\":\"https://auth.test/authorize\",\"token_endpoint\":\"https://auth.test/token\",\"code_challenge_methods_supported\":[\"S256\"]}"
 
 test "an MCP login comes back without a bearer token, works once, and seals its token in the vault" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -755,7 +755,7 @@ test "an MCP login comes back without a bearer token, works once, and seals its 
 }
 
 test "commands of ACP agents run in the terminal hub and report their output and exit code" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -813,7 +813,7 @@ priv fn stripe_delivery(id: str, body: str, secret: str, stamp: i64) -> http.Tes
 }
 
 test "mint_machine_token needs the access key, and mints only node tokens for a remote machine that live at most a day" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -867,7 +867,7 @@ test "mint_machine_token needs the access key, and mints only node tokens for a 
 }
 
 test "webhooks accept signed deliveries without a bearer token, refuse everything else, and never show their secret" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -952,7 +952,7 @@ test "webhooks accept signed deliveries without a bearer token, refuse everythin
 }
 
 test "GET /threads/{id}/session reports the thread's settings, turn and plan, and /send names the harness it resolved" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1020,7 +1020,7 @@ test "GET /threads/{id}/session reports the thread's settings, turn and plan, an
 }
 
 test "DELETE /threads/{id} cancels the running turn and drops the queued ones first" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1084,7 +1084,7 @@ priv layer EdgeNoApp: http.App {
 }
 
 test "every WebSocket route refuses other origins, whatever credentials they carry" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1166,7 +1166,7 @@ priv fn get_extensions(srv: http.TestServer) -> ListedExtensions needs { http.Ex
 }
 
 test "the extensions API lists without settings, switches, installs, removes and runs commands" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1274,7 +1274,7 @@ test "the extensions API lists without settings, switches, installs, removes and
 }
 
 test "falq ext checks, switches, installs and removes, and fails for what it cannot do" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-cli")?
         defer { let _ = try td.close() }
         let home = "${td.path()}/home"
@@ -1316,7 +1316,7 @@ priv fn listed_health(srv: http.TestServer, id: str) -> Option<agent.LuaPluginHe
 }
 
 test "the API shows and resets an extension's breaker, hides plugin settings and redacts what commands answer" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1417,7 +1417,7 @@ priv fn upgrade_status(srv: http.TestServer, origin: str, via: str) -> u16 needs
 }
 
 test "a page behind a proxy is of this origin by the first X-Forwarded-Host or the configured domain, on sockets and in replies" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1458,7 +1458,7 @@ test "a page behind a proxy is of this origin by the first X-Forwarded-Host or t
 }
 
 test "a client that leaves before it is greeted lets go of its terminal" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc } {
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
         let open = realtime.TunnelPtyOpen { cwd: "/", rows: 5u64, cols: 40u64 }

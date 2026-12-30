@@ -19,22 +19,24 @@ pub fn bench_vault_aes256_gcm(mut b: std.perf.Bencher) -> u64 {
 }
 
 pub fn bench_jwt_hs256_roundtrip(mut b: std.perf.Bencher) -> u64 {
-    let secret = "bench-jwt-secret-32-bytes-long!!"
-    let acc: u64 = 0u64
-    while b.step() {
-        let sub_len: u64 = try {
-            let tok = mint_falq_jwt(secret, "node-1", "node", 1000i64, 600i64)?
-            let c = verify_falq_jwt(tok, secret, 1200i64)?
-            c.sub.len()
-        } catch {
-            err => {
-                let _ = err
-                1u64
+    provide { crypto.Unaudited } {
+        let secret = "bench-jwt-secret-32-bytes-long!!"
+        let acc: u64 = 0u64
+        while b.step() {
+            let sub_len: u64 = try {
+                let tok = mint_falq_jwt(secret, "node-1", "node", 1000i64, 600i64)?
+                let c = verify_falq_jwt(tok, secret, 1200i64)?
+                c.sub.len()
+            } catch {
+                err => {
+                    let _ = err
+                    1u64
+                }
             }
+            acc += sub_len
         }
-        acc += sub_len
+        acc
     }
-    acc
 }
 
 pub fn bench_unified_diff(mut b: std.perf.Bencher) -> u64 {

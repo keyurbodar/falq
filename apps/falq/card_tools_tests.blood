@@ -2,7 +2,7 @@
 namespace falq
 
 /// The claims of the running turn `turn:p`, with its token's round trip.
-priv fn card_claims(fx: FalqRuntime, options: agent.TurnOptions) -> OrchestratorClaims needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { std.NotFound } {
+priv fn card_claims(fx: FalqRuntime, options: agent.TurnOptions) -> OrchestratorClaims needs { store.FalqDb, std.sys.Fs, std.sys.Clock, crypto.Crypto } fails { std.NotFound } {
     add_thread(fx, "p")
     let _ = submit_turn(fx, caller_job(options))
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fx.listen_port) { p => p.store(4242u64, std.sync.Ordering.Release) }
@@ -26,7 +26,7 @@ priv fn wait_card(fx: FalqRuntime, kind: str, other_than: str = "") -> PendingCa
 priv fn secret_answer(card: PendingCard, key: str, value: str) -> SecretAnswerRequest { SecretAnswerRequest { call_id: card.call_id.clone(), key: key.clone(), value: value.clone() } }
 
 test "every harness is offered the cards and the todo list once each, a subagent is not, and nobody approves them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -65,7 +65,7 @@ test "every harness is offered the cards and the todo list once each, a subagent
 }
 
 test "a question over MCP shows a card and answers with what the person said, while the turn runs on" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -106,7 +106,7 @@ test "a question over MCP shows a card and answers with what the person said, wh
 }
 
 test "a secret over MCP goes into the vault and never into the reply, multi-field emits one atomic card, and may be declined" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -196,7 +196,7 @@ test "a secret over MCP goes into the vault and never into the reply, multi-fiel
 }
 
 test "ask_user supports multi-question wizard JSON alongside legacy question/options" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -235,7 +235,7 @@ test "ask_user supports multi-question wizard JSON alongside legacy question/opt
 }
 
 test "propose_plan persists proposed_plan item, flags thread, publishes live event, and survives turn settle" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -274,7 +274,7 @@ test "propose_plan persists proposed_plan item, flags thread, publishes live eve
 }
 
 test "approval cards and turn_items carry call_id, tool, args, and derived request_kind" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -329,7 +329,7 @@ test "approval cards and turn_items carry call_id, tool, args, and derived reque
 }
 
 test "request_machine_link and request_thread_handoff work end to end over HTTP routes and update turn_items" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -414,7 +414,7 @@ test "request_machine_link and request_thread_handoff work end to end over HTTP 
 }
 
 test "bootstrap includes pending cards of all kinds from child subagent threads" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -480,7 +480,7 @@ priv layer AuthFailMcpTools: agent.McpTools {
 }
 
 test "MCP gateway, OAuth start/complete routes, and 401 mcp_sign_in_requested event work end to end" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -568,7 +568,7 @@ test "MCP gateway, OAuth start/complete routes, and 401 mcp_sign_in_requested ev
 }
 
 test "an answer that comes after the call gave up is there for the same call made again" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -602,7 +602,7 @@ test "an answer that comes after the call gave up is there for the same call mad
 }
 
 test "an answer reaches every call that waited for it, and no call made after it was taken" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

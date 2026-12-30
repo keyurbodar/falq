@@ -886,7 +886,7 @@ priv fn handle_auth_session_create(
     req: http.Request,
     access_key: str,
     jwt_secret: str,
-) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     let now_ns = std.sys.Clock.wall().ns
     let now_sec = now_ns / 1000000000i64
     let now_ms = now_ns / 1000000i64
@@ -1899,7 +1899,7 @@ priv fn handle_ext_core_vault(
     ext_id: str,
     action: str,
     parsed: std.json.Value,
-) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     let key = json_field_str(parsed, "key").trim()
     let eff_action = if action.is_empty() {
         if key.is_empty() { "list" } else { "get" }
@@ -2021,7 +2021,7 @@ priv fn handle_ext_core_service(
     req: http.Request,
     id: str,
     service: str,
-) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout } {
+) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, http.SseHub, agent.LiveFanout, crypto.Crypto } {
     if !is_safe_ext_id(id) {
         return http.Response.error_json(400u16, "invalid_id", "invalid extension id '${id}'")
     }
@@ -2228,13 +2228,10 @@ priv fn handle_ext_db(
     }
     if op == "query" {
         let res: Result<sql.Rows, sql.Error> = try {
-            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
-                let _ = (try sql.sqlite.Sqlite.pragma_exec("auto_vacuum = INCREMENTAL")).is_ok()
-                let _ = (try sql.sqlite.Sqlite.pragma_exec("incremental_vacuum(256)")).is_ok()
-                match sql.Db.run(.Auto, .Query, sql_text, params.view_of(), 0u64)? {
-                    .Rows { rows } => rows
-                    .Exec { .. } => sql.Rows { columns: [], items: [] }
-                }
+            let (out, _) = store.FalqDb.run_file(db_path, .Query, sql_text, params.view_of(), true)?
+            match out {
+                .Rows { rows } => rows
+                .Exec { .. } => sql.Rows { columns: [], items: [] }
             }
         }
         return match res {
@@ -2243,18 +2240,12 @@ priv fn handle_ext_db(
         }
     }
     let exec_res: Result<(i64, i64), sql.Error> = try {
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
-            let _ = (try sql.sqlite.Sqlite.pragma_exec("auto_vacuum = INCREMENTAL")).is_ok()
-            let _ = (try sql.sqlite.Sqlite.pragma_exec("incremental_vacuum(256)")).is_ok()
-            sql.tx_with(.Immediate) { mut tx =>
-                let changes = match sql.Db.run(.In(tx.id()), .Exec, sql_text, params.view_of(), 0u64)? {
-                    .Exec { changes } => changes
-                    .Rows { .. } => 0i64
-                }
-                let rowid = sql.sqlite.Sqlite.last_insert_rowid()?
-                (changes, rowid)
-            }?
+        let (out, rowid) = store.FalqDb.run_file(db_path, .Exec, sql_text, params.view_of(), true)?
+        let changes = match out {
+            .Exec { changes } => changes
+            .Rows { .. } => 0i64
         }
+        (changes, rowid)
     }
     match exec_res {
         .Ok((changes, rowid)) => json_raw_response(200u16, encode_sql_exec_reply(mode_str, changes, rowid))
@@ -2357,7 +2348,7 @@ pub layer FalqExtApi(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     access_key: str,
     jwt_secret: str,
-): http.App needs { store.FalqDb, http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout } {
+): http.App needs { store.FalqDb, http.App, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, crypto.Crypto } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
         register_ext_routes(mut b, .Buffer)?
@@ -2378,7 +2369,7 @@ pub fn handle_falq_ext_request(
     access_key: str,
     jwt_secret: str,
     mut req: http.Request,
-) -> http.Response needs { store.FalqDb, http.App, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
+) -> http.Response needs { store.FalqDb, http.App, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, crypto.Crypto } {
         match req.route_id {
             ROUTE_EXT_AUTH_CREATE => {
                 let fx = FalqRuntime.from_cell(cell)

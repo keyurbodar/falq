@@ -48,7 +48,7 @@ priv fn setup_pr_mcp_gh(fx: FalqRuntime, dir: str, pr_json: str) needs { std.sys
 }
 
 test "dispatch_pr_mcp_tool supports all 9 PR MCP tools with plan-mode safety" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -142,7 +142,7 @@ test "dispatch_pr_mcp_tool supports all 9 PR MCP tools with plan-mode safety" {
 }
 
 test "poll_watched_pull_requests waits while pending, wakes fx.turns on terminal check/review/merge transitions, and deduplicates" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

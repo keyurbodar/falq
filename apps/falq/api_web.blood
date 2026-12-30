@@ -1483,7 +1483,8 @@ priv fn grep_files(root: str, m: regex.Matcher, limit: u64, max_files: u64 = MAX
             return out
         }
         walked += 1u64
-        let .Some(text) = read_small_text(std.path.join(root, e.rel), MAX_GREP_FILE_BYTES) else { continue }
+        let rel_s = std.text.from_utf8_lossy(e.rel.view_of())
+        let .Some(text) = read_small_text(std.path.join(root, rel_s), MAX_GREP_FILE_BYTES) else { continue }
         let no: u64 = 0u64
         for line in text.lines() {
             no += 1u64
@@ -1492,7 +1493,7 @@ priv fn grep_files(root: str, m: regex.Matcher, limit: u64, max_files: u64 = MAX
                 out.truncated = true
                 return out
             }
-            out.matches.push(WorkspaceGrepHit { path: e.rel.clone(), line: no, column: hit.lo + 1u64, snippet: snippet_of(line, hit.lo) })
+            out.matches.push(WorkspaceGrepHit { path: rel_s.clone(), line: no, column: hit.lo + 1u64, snippet: snippet_of(line, hit.lo) })
         }
     }
     out
@@ -2270,7 +2271,7 @@ pub layer FalqWebApiLive(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): FalqWebApi needs { store.FalqDb, agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+): FalqWebApi needs { store.FalqDb, agent.AcpSessions, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } {
     let indexes: std.sync.Shared<std.sync.Mutex<FileIndexCache>> = std.sync.Shared.new_mutex<FileIndexCache>(FileIndexCache {})
 
     fn bootstrap() -> BootstrapReply fails { http.Answered } {

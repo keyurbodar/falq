@@ -10,7 +10,7 @@ priv fn seed_repo(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sy
 }
 
 test "vcs_watch_targets names the git directory of a repository or a worktree, and the workspace itself without one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-vcs-targets")?
         defer { td.close() ?? () }
         let top = td.path()
@@ -37,7 +37,7 @@ test "vcs_watch_targets names the git directory of a repository or a worktree, a
 }
 
 test "the git watcher descends into branches, however deep their names, but not into objects or a workspace" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc } {
         let td = std.r#test.TempDir.with_prefix("falq-vcs-deep")?
         defer { td.close() ?? () }
         let repo = "${td.path()}/repo"
@@ -65,7 +65,7 @@ test "the git watcher descends into branches, however deep their names, but not 
 }
 
 test "a scan reports each state of a repository once, and an edit of a file that was already changed is a new one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-vcs-print")?
         defer { td.close() ?? () }
         let cache = store.GitStatusCache.new()
@@ -146,7 +146,7 @@ test "a workspace is scanned for the state of its own git directory, not for loc
 }
 
 test "the workspaces followed are the projects, their worktrees and the folders of threads" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -199,7 +199,7 @@ priv fn await_vcs(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>, top
 }
 
 test "run_vcs_watch pushes vcs_status_changed for outside git commands and edits, in a repository, a worktree and a new repository" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -309,7 +309,7 @@ priv fn watch_vcs_of(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>, stop: s
 }
 
 test "a project whose files are watched only from now on is looked at once more, for what was edited before" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -349,7 +349,7 @@ priv fn watched_dirs(slot: Option<watch.Watch>) -> u64 {
 }
 
 test "a workspace that is followed no more leaves no watch behind, and the others are still seen" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc } {
         let td = std.r#test.TempDir.with_prefix("falq-vcs-release")?
         defer { td.close() ?? () }
         let repo = "${td.path()}/repo"

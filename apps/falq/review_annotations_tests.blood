@@ -57,7 +57,7 @@ test "review_annotations: pure AI vs human line attribution splits overlapped AI
 }
 
 test "review_annotations: full HTTP lifecycle CRUD, replies, reanchor, send-batch, attribution, and live events" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -216,7 +216,7 @@ index 1111111..2222222 100644
 }
 
 test "review_annotations: legacy falq_meta migration, automatic git-diff reanchor, and send-batch turn dispatch" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

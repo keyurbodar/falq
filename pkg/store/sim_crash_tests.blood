@@ -163,7 +163,7 @@ priv fn sim_wal_write_wave(
     opts: sql.sqlite.OpenOptions,
     start_seed: u64,
     end_seed: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
     provide { sql.sqlite.Open(db_path.clone(), opts) } {
         let pool = falq_db_pool_new()
         defer falq_db_pool_close(move pool)
@@ -307,7 +307,7 @@ priv fn sim_wal_verify_wave(
     opts: sql.sqlite.OpenOptions,
     start_seed: u64,
     end_seed: u64,
-) -> u64 needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+) -> u64 needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
     let verified: u64 = 0u64
     provide { sql.sqlite.Open(db_path.clone(), opts) } {
         let pool = falq_db_pool_new()
@@ -408,7 +408,7 @@ priv fn sim_wal_verify_wave(
 }
 
 test "sim_crash: 1000-seed real SQLite WAL recovery of wf_runs, wf_steps, wf_deferreds, durable_v2_tasks, and ActionCache" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let td = std.r#test.TempDir.with_prefix("falq-sim-wal")?
         defer { td.close() ?? () }
         let db_path = "${td.path()}/sim_wal.db"

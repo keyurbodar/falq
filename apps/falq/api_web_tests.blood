@@ -35,7 +35,7 @@ priv fn git_in(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails 
 }
 
 test "bootstrap answers the store, the harnesses, the commands and where app:events stands" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -81,7 +81,7 @@ test "bootstrap answers the store, the harnesses, the commands and where app:eve
 }
 
 test "PATCH threads keeps every field, refuses nonsense, and announces the new row" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -146,7 +146,7 @@ test "PATCH threads keeps every field, refuses nonsense, and announces the new r
 }
 
 test "PATCH and DELETE projects change the store and announce it" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -196,7 +196,7 @@ test "PATCH and DELETE projects change the store and announce it" {
 }
 
 test "diffs run from the first checkpoint to the disk, or to the next turn that changed the file" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -246,7 +246,7 @@ test "diffs run from the first checkpoint to the disk, or to the next turn that 
 }
 
 test "the workspace lists, finds, reads and writes the files of a project" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -325,7 +325,7 @@ test "the workspace lists, finds, reads and writes the files of a project" {
 }
 
 test "no workspace route leaves the project, through dots, absolute paths or symlinks" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -389,7 +389,7 @@ test "no workspace route leaves the project, through dots, absolute paths or sym
 }
 
 test "raw workspace files are never run by the browser, and are sent again only when they changed" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -449,7 +449,7 @@ test "raw workspace files are never run by the browser, and are sent again only 
 }
 
 test "git routes stage, unstage, switch, push and pull, and take no option for a name" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -535,7 +535,7 @@ test "git routes stage, unstage, switch, push and pull, and take no option for a
 }
 
 test "raw blobs come back byte for byte, may be cached for good, and are never run by the browser" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -592,7 +592,7 @@ test "raw blobs come back byte for byte, may be cached for good, and are never r
 }
 
 test "a subscription ends its catch-up with one synchronized frame, also when it wants only what is new" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -668,7 +668,7 @@ test "only the uploads and the tools of a harness take more than 1 MiB, chunked 
     let (_, end) = FalqWebApi.Http.Routes.layout(web_base, 0u8)
     assert ops_base.to_u64() == FalqApi.Http.contract().endpoints.len()
     assert (web_base - ops_base).to_u64() == FalqOpsApi.Http.contract().endpoints.len() && (end - web_base).to_u64() == FalqWebApi.Http.contract().endpoints.len()
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -718,7 +718,7 @@ test "only the uploads and the tools of a harness take more than 1 MiB, chunked 
 }
 
 test "a file that turns into a symlink after its path was checked is not written through" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -761,7 +761,7 @@ test "a file that turns into a symlink after its path was checked is not written
 }
 
 test "git runs no program that the config of a repository names" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -821,7 +821,7 @@ test "git runs no program that the config of a repository names" {
 }
 
 test "the web client reads through the reader pool, and finds harnesses and commands without a shell" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
             let _fdb_pool = store.falq_db_pool_new()
             defer store.falq_db_pool_close(move _fdb_pool)
             scope {
@@ -910,7 +910,7 @@ test "the web client reads through the reader pool, and finds harnesses and comm
 }
 
 test "grep stops at the first file past its limits instead of listing the project first" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-web-grep")?
         defer { let _ = try td.close() }
         for (name, text) in [("a.txt", "hit\n"), ("b.txt", "no\n"), ("c.txt", "hit\n")] {
@@ -949,7 +949,7 @@ priv layer OneRawFile(at: ProjectPath): http.App needs { std.sys.Fs } {
 }
 
 test "a small raw file is read once, and a part of it or a large one twice" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-web-once")?
         defer { let _ = try td.close() }
         let file = "${td.path()}/f.txt"
@@ -973,7 +973,7 @@ test "a small raw file is read once, and a part of it or a large one twice" {
 }
 
 test "a subscription to only what is new misses nothing, however much history was dropped" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1039,7 +1039,7 @@ priv fn send_sync(srv: http.TestServer, op: str, prompt: str) -> u16 needs { htt
 }
 
 test "a thread is named by its first real prompt, renamed when the topic moves, and never again once a person named it" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1092,7 +1092,7 @@ test "a thread is named by its first real prompt, renamed when the topic moves, 
 }
 
 test "the queue of a thread is listed, edited, reordered, deleted and promoted, and says so on both topics" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1162,7 +1162,7 @@ test "the queue of a thread is listed, edited, reordered, deleted and promoted, 
 }
 
 test "/btw answers and keeps a side question without touching the thread, and a side chat is listed under its parent" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1233,7 +1233,7 @@ test "/btw answers and keeps a side question without touching the thread, and a 
 }
 
 test "/context splits the thread's tokens into buckets that add up" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1274,7 +1274,7 @@ test "/context splits the thread's tokens into buckets that add up" {
 }
 
 test "GET /openapi.json answers the document with every route through the edge" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1319,7 +1319,7 @@ priv fn read_lines_of(srv: http.TestServer, query: str) -> WorkspaceFileReply ne
 }
 
 test "a file answers any window of its lines, and a huge one its first lines, with how many there are" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1390,7 +1390,7 @@ priv fn listed_in(cache: std.sync.Shared<PromptDiscoveryCache>, dirs: std.sync.S
 }
 
 test "a directory listing comes from memory until something in its tree changes, and for a moment where no watcher looks" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-web-dirs")?
         defer { let _ = try td.close() }
         let root = std.sys.Fs.resolve(td.path())?
@@ -1425,7 +1425,7 @@ test "a directory listing comes from memory until something in its tree changes,
 }
 
 test "health and bootstrap name the database for good" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

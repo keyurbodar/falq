@@ -293,7 +293,7 @@ pub fn run_web_fetch(req: WebFetchRequest) -> WebFetchResult needs { http.Client
 /// `run_web_fetch` on its own client, which also refuses a public name that resolves to a private
 /// address and dials the very address it checked. Use this where the ambient client may reach
 /// private hosts, such as one shared with local model servers.
-pub fn run_web_fetch_pinned(req: WebFetchRequest) -> WebFetchResult needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { ToolError } {
+pub fn run_web_fetch_pinned(req: WebFetchRequest) -> WebFetchResult needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { ToolError } {
     provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: req.allow_private_ips }) } {
         run_web_fetch(req)?
     }

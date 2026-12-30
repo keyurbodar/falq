@@ -42,11 +42,11 @@ priv layer ScriptTools(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): agen
 }
 
 /// Runs queued turns on two real worker threads until the runtime stops.
-priv fn script_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn script_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, crypto.Crypto } {
     std.tasks.parallel_for(2u64) { _ => script_worker(cell) }
 }
 
-priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, crypto.Crypto } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
@@ -55,7 +55,7 @@ priv fn script_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs 
 }
 
 /// Runs everything that is queued, on this thread.
-priv fn drain(fx: FalqRuntime) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn drain(fx: FalqRuntime) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, crypto.Crypto } {
     let cell = fx.to_cell()
     defer FalqRuntime.close_cell(move cell)
     provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
@@ -155,7 +155,7 @@ priv fn subagent_state(fx: FalqRuntime, task_id: str) -> str {
 }
 
 test "a queued turn runs on drain, commits once, and a repeated op id is a duplicate" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -180,7 +180,7 @@ test "a queued turn runs on drain, commits once, and a repeated op id is a dupli
 }
 
 test "aborting mid-turn skips the remaining tools, keeps history valid, and frees the thread" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -207,7 +207,7 @@ test "aborting mid-turn skips the remaining tools, keeps history valid, and free
 }
 
 test "aborting a queued turn withdraws it, and aborting an idle thread reports nothing to do" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -230,7 +230,7 @@ test "aborting a queued turn withdraws it, and aborting an idle thread reports n
 }
 
 test "a message steered into a running turn reaches its next model step" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -251,7 +251,7 @@ test "a message steered into a running turn reaches its next model step" {
 }
 
 test "approvals pause a turn on a worker until /confirm allows or denies the call" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -288,7 +288,7 @@ test "approvals pause a turn on a worker until /confirm allows or denies the cal
 }
 
 test "a turn waiting for approval survives a restart and takes the decision from the mailbox" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -334,7 +334,7 @@ priv fn delegate_input(id: str, prompt: str) -> agent.DelegateInput {
 }
 
 test "delegate returns at once, caps running subagents, and reports back to the parent thread" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -369,7 +369,7 @@ test "delegate returns at once, caps running subagents, and reports back to the 
 }
 
 test "cancelling a subagent stops its live turn" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -391,7 +391,7 @@ test "cancelling a subagent stops its live turn" {
 }
 
 test "send_to_thread waits for the reply on another worker and refuses cycles, depth and unknown threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -439,7 +439,7 @@ priv fn routine_row(fx: FalqRuntime, id: str) -> store.RoutineRow needs { store.
 }
 
 test "a routine fires only when its watch output changes, and failing probes trip its breaker" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -491,7 +491,7 @@ test "a routine fires only when its watch output changes, and failing probes tri
 }
 
 test "a queued turn announces its start, and [agent] limits govern crash attempts and tool steps" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -553,7 +553,7 @@ priv fn acp_config(location: str = "auto") -> store.Config {
 }
 
 /// Runs everything that is queued with live ACP sessions and whatever `NodeTunnel` is in scope.
-priv fn drain_acp(fx: FalqRuntime, pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, agent.NodeTunnel, agent.RemoteProcTransport } {
+priv fn drain_acp(fx: FalqRuntime, pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, agent.NodeTunnel, agent.RemoteProcTransport, crypto.Crypto } {
     let cell = fx.to_cell()
     defer FalqRuntime.close_cell(move cell)
     provide { http.SseHub.None, agent.LiveFanout.None, agent.AcpSessionPool(pool), agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, ScriptTools(cell) } {
@@ -570,7 +570,7 @@ priv fn result_of(fx: FalqRuntime, op: str) -> str needs { store.FalqDb, std.sys
 }
 
 test "a local ACP turn gets its attachments and model, and feeds the live catalog once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, agent.NodeTunnel.None, agent.RemoteProcTransport.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, agent.NodeTunnel.None, agent.RemoteProcTransport.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -610,7 +610,7 @@ test "a local ACP turn gets its attachments and model, and feeds the live catalo
 }
 
 test "config overrides reach the ACP session" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -620,7 +620,7 @@ test "config overrides reach the ACP session" {
                 std.tasks.Task.join_ok(move _fdb_task)
             }
             provide { store.FalqDbLive(_fdb_pool) } {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None, agent.SilentEventSink, agent.NoopProcessTracker, agent.ApprovalDetails.None, NativeSessions.None, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None, agent.SilentEventSink, agent.NoopProcessTracker, agent.ApprovalDetails.None, NativeSessions.None, http.Client.Stub(http.ClientStubConfig {}) } {
         let fx = test_runtime("", acp_config())?
         defer { FalqRuntime.close(move fx) }
         let overrides: Map<str, str> = Map.new()
@@ -666,7 +666,7 @@ priv fn drain_on_loopback(
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     pool: std.sync.Shared<std.sync.Mutex<agent.AcpPoolState>>,
     turns: Vec<(str, agent.TurnOptions)>,
-) -> (Vec<str>, LoopbackNodeLog) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+) -> (Vec<str>, LoopbackNodeLog) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, pty.PtySys, std.os.Libc, crypto.Crypto } {
     let outbox = std.sync.Channel.new<Vec<u8>>(1024u64)
     defer std.sync.Channel.release<Vec<u8>>(move outbox)
     let wire = std.sync.Channel.new<Vec<u8>>(1024u64)
@@ -695,7 +695,7 @@ priv fn drain_on_loopback(
 }
 
 test "a remote thread runs its ACP agent on the machine over the tunnel, keeps it warm, and ends it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -747,7 +747,7 @@ priv fn write_program(path: str, text: str) needs { std.sys.Fs } fails { std.sys
 }
 
 test "a stream-json harness runs on the thread's machine, or here with the allowlisted environment" {
-    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -804,7 +804,7 @@ priv layer EchoTunnel: agent.NodeTunnel {
 }
 
 test "a harness kept local refuses a remote thread, and native tools of a remote thread run on its machine" {
-    provide { std.sys.Host, std.tasks.PoolTasks, EchoTunnel, agent.RemoteProcTransport.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, EchoTunnel, agent.RemoteProcTransport.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -831,7 +831,7 @@ test "a harness kept local refuses a remote thread, and native tools of a remote
 }
 
 /// Runs everything that is queued with the real native tools.
-priv fn drain_native(fx: FalqRuntime) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn drain_native(fx: FalqRuntime) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, crypto.Crypto } {
     provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), ScriptLlm, LocalTools } {
         fx.turns.work_available { job => execute_turn(fx, job) }
     }
@@ -842,7 +842,7 @@ priv fn isolated_input(id: str, prompt: str) -> agent.DelegateInput {
 }
 
 test "an isolated subagent works in its own worktree, which stays only while it holds work" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -908,7 +908,7 @@ test "an isolated subagent works in its own worktree, which stays only while it 
 }
 
 test "isolation outside a repository fails the turn, and paths resolve against the worktree once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -969,7 +969,7 @@ priv fn remember(fx: FalqRuntime, id: str, content: str) -> bool needs { store.F
 }
 
 test "recalled memory rides on the turn's own prompt, so the system prompt stays the same between turns" {
-    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, sql.sqlite.Memory, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools } {
             let _fdb_pool = store.falq_db_pool_new()
             defer store.falq_db_pool_close(move _fdb_pool)
             scope {
@@ -1018,7 +1018,7 @@ test "the model is offered the enabled plugins' tools, and only built-in tools t
     let body = "data: {\"choices\":[{\"delta\":{\"content\":\"from the wire\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
     let headers = http.ResponseHead.new(200u16).with_header("content-type", "text/event-stream")?.headers
     let route = http.StubRoute.ok(.Post, .Exact { path: "/v1/chat/completions" }, 200u16, headers, std.bytes.of_str(body))
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1060,7 +1060,7 @@ test "the model is offered the enabled plugins' tools, and only built-in tools t
 }
 
 test "plugins hear of the turn and its tools in order, with the startup environment and no secrets" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1102,7 +1102,7 @@ test "plugins hear of the turn and its tools in order, with the startup environm
 }
 
 test "a replay that no longer matches its journal runs the step again and replaces it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1137,7 +1137,7 @@ priv fn delegate(fx: FalqRuntime, job: agent.TurnJob, args: str) -> agent.Subage
 }
 
 test "delegate_task passes on the model, harness, mode and isolation it was given" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1189,7 +1189,7 @@ test "a turn that names its model needs no default_model, keeps its tools, and c
         ("openrouter", "https://openrouter.ai/api/v1/chat/completions", "openai/gpt-5.4"),
     ] {
         let route = http.StubRoute.ok(.Post, .Url { url: url.clone() }, 200u16, headers.clone(), std.bytes.of_str(body))
-        provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools, sql.sqlite.Memory } {
+        provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1275,7 +1275,7 @@ priv fn wait_pending_call(fx: FalqRuntime, op_id: str, not_this: str) -> str nee
 }
 
 test "a plugin that wants a call confirmed holds it until a human approves or refuses" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1321,7 +1321,7 @@ end
 }
 
 test "calls a script makes at once are confirmed one after another" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1359,7 +1359,7 @@ test "calls a script makes at once are confirmed one after another" {
 }
 
 /// Runs one turn on thread `t` and returns the call it made to the model.
-priv fn seen_turn(fx: FalqRuntime, op: str) -> SeenCall needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn seen_turn(fx: FalqRuntime, op: str) -> SeenCall needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, crypto.Crypto } {
     let seen = std.sync.Shared.new_mutex<Vec<SeenCall>>([])
     defer std.sync.Shared.release_mutex<Vec<SeenCall>>(move seen)
     provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools, RecordingLlm(seen) } {
@@ -1372,7 +1372,7 @@ priv fn seen_turn(fx: FalqRuntime, op: str) -> SeenCall needs { store.FalqDb, st
 }
 
 test "before_model context joins the turn's own prompt, and what a lua plugin stores outlives the turn and the server" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1418,7 +1418,7 @@ end
 }
 
 test "a lua watch gate reads its thread's directory without a shell, and fires only when its answer changes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1468,7 +1468,7 @@ priv layer TwoCallsLlm(dir: str): agent.Llm {
 }
 
 test "a lone .lua file in ~/.falq/extensions guards, rewrites and informs the next turn, without a restart or a manifest" {
-    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, sql.sqlite.Memory, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools } {
             let _fdb_pool = store.falq_db_pool_new()
             defer store.falq_db_pool_close(move _fdb_pool)
             scope {
@@ -1516,7 +1516,7 @@ test "the model is not offered a tool an extension disables, and is told of the 
     let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
     let headers = http.ResponseHead.new(200u16).with_header("content-type", "text/event-stream")?.headers
     let route = http.StubRoute.ok(.Post, .Exact { path: "/v1/chat/completions" }, 200u16, headers, std.bytes.of_str(body))
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig.empty().with_route(route)), ScriptLlm, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1571,7 +1571,7 @@ priv layer PromptEchoLlm: agent.Llm {
 }
 
 test "the skills an enabled extension bundles are offered and read in a turn, after the user's own" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1581,7 +1581,7 @@ test "the skills an enabled extension bundles are offered and read in a turn, af
                 std.tasks.Task.join_ok(move _fdb_task)
             }
             provide { store.FalqDbLive(_fdb_pool) } {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools, PromptEchoLlm } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), LocalTools, PromptEchoLlm } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-skills")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -1671,7 +1671,7 @@ test "tool_load offers the tools it unlocks from the next request on, after thos
     }
     let sent = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex<u64>(move sent)
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(stub), ScriptLlm, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(stub), ScriptLlm, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1722,7 +1722,7 @@ test "tool_load offers the tools it unlocks from the next request on, after thos
 }
 
 test "plan mode refuses ast pattern_replace and still allows pattern_search" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1768,7 +1768,7 @@ priv layer MeteredLlm: agent.Llm {
 }
 
 /// Runs `falq ask` for `ask` with a worker beside it, and returns whether it succeeded and what it printed.
-priv fn ask_output(ask: AskRequest) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout } fails { std.sys.IoError, sql.Error, std.Malformed } {
+priv fn ask_output(ask: AskRequest) -> (bool, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.SseHub, agent.LiveFanout, crypto.Crypto } fails { std.sys.IoError, sql.Error, std.Malformed } {
     provide { sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
@@ -1798,7 +1798,7 @@ priv fn ask_output(ask: AskRequest) -> (bool, str) needs { std.sys.Fs, std.sys.C
     }
 }
 
-priv fn metered_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+priv fn metered_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, crypto.Crypto } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     provide { http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None, http.Client.Stub(http.ClientStubConfig {}), MeteredLlm, ScriptTools(cell) } {
@@ -1815,7 +1815,7 @@ test "falq ask --stream-json prints an event per line as the turn goes, and what
     let once = "{\"input_tokens\":100,\"output_tokens\":7,\"cache_read_tokens\":40,\"cost_usd\":\"1.250004\"}"
     let twice = "{\"input_tokens\":200,\"output_tokens\":14,\"cache_read_tokens\":80,\"cost_usd\":\"2.500008\"}"
     let start = "{\"type\":\"turn_start\",\"thread_id\":\"cli-ask\",\"model\":\"main/kimi\",\"harness\":\"adk\"}\n{\"type\":\"tool_start\",\"call_id\":\"c1\",\"name\":\"probe\"}\n{\"type\":\"tool_end\",\"call_id\":\"c1\",\"name\":\"probe\",\"blocked\":false}\n{\"type\":\"step_end\",\"step\":1,\"tool_calls\":1,\"usage\":${once},\"cumulative\":${once}}\n"
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let (ok, out) = ask_output(ask)?
         assert ok
         assert out == "${start}{\"type\":\"step_end\",\"step\":2,\"tool_calls\":0,\"usage\":${once},\"cumulative\":${twice}}\n{\"type\":\"turn_end\",\"ok\":true,\"thread_id\":\"cli-ask\",\"turn_id\":\"turn:cli-ask:ask\",\"phase\":\"done\",\"harness\":\"adk\",\"model\":\"main/kimi\",\"text\":\"all\\ndone\",\"error\":\"\",\"usage\":${twice}}\n"
@@ -1831,7 +1831,7 @@ test "falq ask --stream-json prints an event per line as the turn goes, and what
 }
 
 test "a subagent's events stay on its own stream, and its parent's has a summary of its tools" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1871,7 +1871,7 @@ priv fn queued_texts(fx: FalqRuntime) -> Vec<str> needs { store.FalqDb, std.sys.
 }
 
 test "a completed turn starts the next follow-up, one after the other, and a failed or cancelled one does not" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1912,7 +1912,7 @@ priv layer PromotingTools(modes: std.sync.Shared<std.sync.Mutex<Vec<str>>>): age
 }
 
 test "a follow-up promoted while a turn runs is steered into that turn" {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc, pty.PtySys, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1947,7 +1947,7 @@ test "a follow-up promoted while a turn runs is steered into that turn" {
 }
 
 test "a side question sends the system prompt and history of the thread's next turn, and leaves its events alone" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1992,7 +1992,7 @@ priv layer DeletingLlm(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>): agen
 }
 
 test "deleting a topic stops the question it is answering and leaves nothing of it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -2038,7 +2038,7 @@ priv fn wait_gone(pid: u32) -> bool needs { std.sys.Process } {
 }
 
 test "aborting a thread ends the children of its running turn only, and closing the runtime ends the rest" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -2075,7 +2075,7 @@ priv fn metas_of(fx: FalqRuntime, kinds: Vec<str>) -> Vec<str> needs { store.Fal
 }
 
 test "every turn records what it ran on, and a divider is kept and announced where the harness changes" {
-    provide { std.sys.Host, std.tasks.PoolTasks, agent.NodeTunnel.None, agent.RemoteProcTransport.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, agent.NodeTunnel.None, agent.RemoteProcTransport.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -2135,7 +2135,7 @@ priv fn wait_frames(fx: FalqRuntime, part: str) -> bool {
 }
 
 test "an async side question is stored and answered in the background, and shutdown does not wait for it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -2178,7 +2178,7 @@ test "an async side question is stored and answered in the background, and shutd
 }
 
 test "a turn with a fresh context leaves the thread its session, and one on another harness leaves it its harness" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -2188,7 +2188,7 @@ test "a turn with a fresh context leaves the thread its session, and one on anot
                 std.tasks.Task.join_ok(move _fdb_task)
             }
             provide { store.FalqDbLive(_fdb_pool) } {
-    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None, agent.SilentEventSink, agent.NoopProcessTracker, agent.ApprovalDetails.None, NativeSessions.None, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, sql.sqlite.Memory, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, agent.AcpSessions.None, agent.McpTools.None, agent.NoopTurnControl, agent.AcpTerminalBridge.None, agent.SilentEventSink, agent.NoopProcessTracker, agent.ApprovalDetails.None, NativeSessions.None, http.Client.Stub(http.ClientStubConfig {}) } {
         let fx = test_runtime("", acp_config())?
         defer { FalqRuntime.close(move fx) }
         add_thread(fx, "t", ".", "local", "codex")
@@ -2224,7 +2224,7 @@ test "the stored call of an edit brings its diff, without secrets, and other cal
         assert edit_diff_of(args) == ""
     }
 
-    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

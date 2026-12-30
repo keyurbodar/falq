@@ -105,7 +105,7 @@ priv fn arg_or_empty(args: [str], i: u64) -> str {
 }
 
 /// `falq-node --connect <primary_url> <machine_id>`: no listener, one outbound tunnel (`ws` default, or `quic` when `FALQ_TUNNEL_TRANSPORT=quic`).
-priv fn connect_main(args: NodeArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, pty.PtySys, std.os.Libc } {
+priv fn connect_main(args: NodeArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, pty.PtySys, std.os.Libc, tls.Tls } {
     if args.rest.len() < 3u64 {
         std.sys.Stdio.eprintln(USAGE)
         return 2u8
@@ -203,7 +203,7 @@ priv fn node_scheme(opts: NodeArgs) -> str {
 
 /// Registers this node with the primary when the command line says `--join`. Returns the exit status
 /// of a command line that cannot work; a primary that merely refuses is reported and not fatal.
-priv fn join_primary(opts: NodeArgs, port: u16) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
+priv fn join_primary(opts: NodeArgs, port: u16) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
     let args = opts.rest
     if args.len() < 4u64 || args[1] != "--join" {
         return .None
@@ -274,7 +274,7 @@ priv fn join_primary(opts: NodeArgs, port: u16) -> Option<u8> needs { std.sys.Fs
 }
 
 /// Serves the node API on `port` until the server fails, over TLS when `opts` has a certificate.
-priv fn serve_node(opts: NodeArgs, port: u16) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict, NodeTlsError } {
+priv fn serve_node(opts: NodeArgs, port: u16) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, crypto.Crypto } fails { std.sys.IoError, http.RouteConflict, NodeTlsError } {
     let root = std.sys.Env.var("FALQ_NODE_ROOT") ?? ""
     let jwt_secret = std.sys.Env.var("FALQ_JWT_SECRET") ?? ""
     provide { NodeApiLive(root, agent.sanitized_child_env()), NodeApi.Http.App } {
@@ -287,7 +287,7 @@ priv fn serve_node(opts: NodeArgs, port: u16) needs { std.sys.Fs, std.sys.Env, s
                         http.BoundServer.bind(http.ServerConfig { port: port })?
                     } catch {
                         err => {
-                            tls.TlsServer.close(move server)
+                            tls.Tls.close_server(move server)
                             fail err
                         }
                     }
@@ -300,7 +300,7 @@ priv fn serve_node(opts: NodeArgs, port: u16) needs { std.sys.Fs, std.sys.Env, s
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let opts = match parse_node_args(std.os.args().view_of()) {
             .Ok(o) => o
             .Err(why) => {
@@ -323,7 +323,7 @@ pub fn main() -> u8 {
         let ok = try {
             // A trial load, so a node whose certificate cannot be used never registers.
             if opts.tls is .Some(cfg) {
-                tls.TlsServer.close(open_node_tls(cfg)?)
+                tls.Tls.close_server(open_node_tls(cfg)?)
             }
             let refused = provide { http.DnsLookup } { join_primary(opts, port)? }
             if refused is .Some(status) {

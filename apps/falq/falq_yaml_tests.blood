@@ -125,7 +125,7 @@ cache/
 }
 
 test "falq_yaml: materialize_worktree_includes copies only git-ignored files, enforces budgets, and symlinks sharedDirectories" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-wt-mat")?
         defer { td.close() ?? () }
         let primary = "${td.path()}/primary"

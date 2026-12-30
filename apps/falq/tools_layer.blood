@@ -896,7 +896,7 @@ pub layer FalqWebToolsLive(
     cooldowns: std.sync.Shared<std.sync.Mutex<agent.WebSearchCooldowns>>,
     search_url: str,
     search_api_key: str,
-): WebTools needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+): WebTools needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     fn call(name: str, args_json: str) -> str fails { agent.ToolError } {
         run_web_tool(cooldowns, WebSearchProvider { url: search_url.clone(), api_key: search_api_key.clone() }, name, args_json)?
     }
@@ -913,7 +913,7 @@ priv fn run_web_tool(
     provider: WebSearchProvider,
     name: str,
     args_json: str,
-) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { agent.ToolError } {
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { agent.ToolError } {
     let a = agent.parse_tool_args_object(name, args_json)?
     if name == "web_fetch" {
         return std.json.encode(agent.run_web_fetch_pinned(agent.WebFetchRequest {
@@ -1111,13 +1111,23 @@ priv fn extension_owner(fx: FalqRuntime, cwd: str) -> str needs { std.sys.Fs } {
 /// exporter only.
 priv fn warn_extensions(fx: FalqRuntime, message: str, fields: Vec<std.log.Field>) needs { std.sys.Clock } {
     std.sync.Shared.with<log.Ring.Buffer, ()>(fx.telemetry.logs.ring) { ring =>
-        std.sync.Shared.with<log.otlp.Queue, ()>(fx.telemetry.logs.queue) { queue => keep_warning(ring, queue, message, fields.view_of()) }
+        if fx.telemetry.logs.queue is .Some(sq) {
+            std.sync.Shared.with<otel.http.Queue, ()>(sq) { queue => keep_warning(ring, queue, message, fields.view_of()) }
+        } else {
+            keep_warning_ring_only(ring, message, fields.view_of())
+        }
     }
 }
 
-priv fn keep_warning(ring: log.Ring.Buffer, queue: log.otlp.Queue, message: str, fields: [std.log.Field]) needs { std.sys.Clock } {
+priv fn keep_warning_ring_only(ring: log.Ring.Buffer, message: str, fields: [std.log.Field]) needs { std.sys.Clock } {
     provide { std.Log.Null } {
-        provide { log.Ring(ring), log.otlp.Exporter(queue, .Info) } { std.Log.log(.Warn, "falq.extensions", message, fields) }
+        provide { log.Ring(ring) } { std.Log.log(.Warn, "falq.extensions", message, fields) }
+    }
+}
+
+priv fn keep_warning(ring: log.Ring.Buffer, queue: otel.http.Queue, message: str, fields: [std.log.Field]) needs { std.sys.Clock } {
+    provide { std.Log.Null } {
+        provide { log.Ring(ring), otel.http.LogSink(queue, .Info) } { std.Log.log(.Warn, "falq.extensions", message, fields) }
     }
 }
 

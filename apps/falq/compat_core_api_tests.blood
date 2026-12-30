@@ -40,7 +40,7 @@ priv layer Wave1MockMcpTools: agent.McpTools {
 }
 
 test "wave1: top-level guest-shares GET list and DELETE revoke across threads" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -121,7 +121,7 @@ test "wave1: top-level guest-shares GET list and DELETE revoke across threads" {
 }
 
 test "wave1: POST /api/v1/mcp/tools/call dispatches external MCP server and built-in orchestrator tools" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -177,7 +177,7 @@ test "wave1: POST /api/v1/mcp/tools/call dispatches external MCP server and buil
 }
 
 test "wave1: POST /api/observability/v1/traces ingests OTLP and simple spans into telemetry.db only" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -244,7 +244,7 @@ test "wave1: POST /api/observability/v1/traces ingests OTLP and simple spans int
 }
 
 test "wave1: GET /api/v1/worktrees and GET /api/v1/theme return structured active state" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -311,7 +311,7 @@ test "wave1: GET /api/v1/worktrees and GET /api/v1/theme return structured activ
 }
 
 test "wave1: workflows about and definitions CRUD with strict filename sanitization" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, Wave1MockMcpTools , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

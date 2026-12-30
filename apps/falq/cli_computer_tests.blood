@@ -72,7 +72,7 @@ test "cli_computer filter_tree_query matches case-insensitively and enforces max
 }
 
 test "cli_computer hotkey enforces system_shortcut_blocked unless --allow-system-shortcut is passed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             let args: Vec<str> = ["hotkey", "--key", "Alt+F4", "--json"]
             let code = run_cli_computer(args.view_of())
@@ -87,7 +87,7 @@ test "cli_computer hotkey enforces system_shortcut_blocked unless --allow-system
 }
 
 test "cli_computer capabilities and wait succeed cleanly in headless environment" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             let cap_args: Vec<str> = ["capabilities", "--json"]
             assert run_cli_computer(cap_args.view_of()) == 0i32
@@ -98,7 +98,7 @@ test "cli_computer capabilities and wait succeed cleanly in headless environment
         }
     }
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             let wait_args: Vec<str> = ["wait", "--timeout", "1", "--json"]
             assert run_cli_computer(wait_args.view_of()) == 0i32

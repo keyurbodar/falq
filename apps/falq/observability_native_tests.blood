@@ -38,7 +38,7 @@ priv fn stored_spans(db: store.Store) -> Vec<store.TraceSpanRow> needs { store.F
 }
 
 test "a turn's span continues the request's trace, and its tools and subagents continue the turn's" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -99,7 +99,7 @@ test "a turn's span continues the request's trace, and its tools and subagents c
 }
 
 test "the span ring keeps only the latest spans" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -124,7 +124,7 @@ test "the span ring keeps only the latest spans" {
 }
 
 test "finished spans are exported on shutdown, and a collector that refuses them is only logged" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -136,7 +136,7 @@ test "finished spans are exported on shutdown, and a collector that refuses them
             provide { store.FalqDbLive(_fdb_pool) } {
         for (status, warned) in [(200u16, false), (400u16, true)] {
             let db = store.Store.open_memory()?
-            let config = otel.OtlpHttpConfig { endpoint: "http://collector.test:4318/v1/traces" }
+            let config = otel.http.Config { endpoint: .Exact("http://collector.test:4318/v1/traces") }
             let t = FalqTelemetry.new(false, OtlpSettings { traces: .Some(config.clone()) })?
             defer { FalqTelemetry.close(move t) }
             t.finish_span(db, t.start_tool("t", "x"), "done", "", 1u64)
@@ -160,12 +160,12 @@ test "OTLP export follows the standard variables and is off without an endpoint"
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4318")])?) } {
         let on = OtlpSettings.from_env()
         assert on.problems.is_empty()
-        assert on.traces is .Some(c) && c.endpoint == "http://127.0.0.1:4318/v1/traces"
-        assert on.logs is .Some(l) && l.endpoint == "http://127.0.0.1:4318"
+        assert on.traces is .Some(c) && c.url(.Traces) == "http://127.0.0.1:4318/v1/traces"
+        assert on.logs is .Some(l) && l.logs.url(.Logs) == "http://127.0.0.1:4318/v1/logs"
     }
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:4318/v1/logs")])?) } {
         let logs_only = OtlpSettings.from_env()
-        assert logs_only.traces is .None && logs_only.logs is .Some(l) && l.endpoint == "http://127.0.0.1:4318"
+        assert logs_only.traces is .None && logs_only.logs is .Some(l) && l.logs.url(.Logs) == "http://127.0.0.1:4318/v1/logs"
     }
 }
 
@@ -194,7 +194,7 @@ test "the registry counts, gauges and buckets in the Prometheus text format" {
 }
 
 test "log records keep their level, target and fields in the ring, latest last" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let l = FalqLogs.new()
         defer { FalqLogs.close(move l) }
         let logs: Option<FalqLogs> = .Some(l.share())
@@ -261,36 +261,40 @@ priv fn raw_request(headers: [u8]) -> http.Request fails { http.Rejected } {
 }
 
 test "bytes that are not UTF-8 in another header do not hide who a request is from" {
-    let l = ClientLimiter.new(1u64, 1u64, "127.0.0.1")?
-    defer { ClientLimiter.close(move l) }
-    let req = raw_request(b"X-Name: caf\xe9\r\nx-forwarded-FOR:  1.1.1.1 \r\nX-Forwarded-Format: 9.9.9.9\r\nX-Forwarded-For: ::ffff:203.0.113.5\r\n")?
-    assert forwarded_for(req) == ["1.1.1.1", "::ffff:203.0.113.5"]
-    let other = raw_request(b"X-Name: caf\xe9\r\nX-Forwarded-For: ::ffff:203.0.113.6\r\n")?
-    let (a, b) = (l.client_key(req, "", "k", "s", 0i64), l.client_key(other, "", "k", "s", 0i64))
-    assert a == "ip@203.0.113.5" && b == "ip@203.0.113.6"
-    assert l.allow(a, 1u64) && !l.allow(a, 1u64) && l.allow(b, 1u64)
-    // Only the address that is itself unreadable is unknown.
-    assert l.client_key(raw_request(b"X-Forwarded-For: \xff\r\n")?, "", "k", "s", 0i64) == "ip@proxied"
-    assert l.client_key(raw_request(b"X-Forwarded-For: \xff\r\nX-Forwarded-For: 203.0.113.7\r\n")?, "", "k", "s", 0i64) == "ip@203.0.113.7"
-    assert forwarded_for(raw_request(b"")?).is_empty()
+    provide { crypto.Unaudited } {
+        let l = ClientLimiter.new(1u64, 1u64, "127.0.0.1")?
+        defer { ClientLimiter.close(move l) }
+        let req = raw_request(b"X-Name: caf\xe9\r\nx-forwarded-FOR:  1.1.1.1 \r\nX-Forwarded-Format: 9.9.9.9\r\nX-Forwarded-For: ::ffff:203.0.113.5\r\n")?
+        assert forwarded_for(req) == ["1.1.1.1", "::ffff:203.0.113.5"]
+        let other = raw_request(b"X-Name: caf\xe9\r\nX-Forwarded-For: ::ffff:203.0.113.6\r\n")?
+        let (a, b) = (l.client_key(req, "", "k", "s", 0i64), l.client_key(other, "", "k", "s", 0i64))
+        assert a == "ip@203.0.113.5" && b == "ip@203.0.113.6"
+        assert l.allow(a, 1u64) && !l.allow(a, 1u64) && l.allow(b, 1u64)
+        // Only the address that is itself unreadable is unknown.
+        assert l.client_key(raw_request(b"X-Forwarded-For: \xff\r\n")?, "", "k", "s", 0i64) == "ip@proxied"
+        assert l.client_key(raw_request(b"X-Forwarded-For: \xff\r\nX-Forwarded-For: 203.0.113.7\r\n")?, "", "k", "s", 0i64) == "ip@203.0.113.7"
+        assert forwarded_for(raw_request(b"")?).is_empty()
+    }
 }
 
 test "one check of a token says whose limit it is, what it opens and when it ends" {
-    let l = ClientLimiter.new(1u64, 1u64)?
-    defer { ClientLimiter.close(move l) }
-    let req = raw_request(b"")?
-    let user = store.mint_falq_jwt(EDGE_JWT, "alice", "user", 1000i64, 60i64)?
-    let node = store.mint_falq_jwt(EDGE_JWT, "vps", "node", 1000i64, 60i64)?
-    for (token, now, key, authorized, exp) in [
-        (user.clone(), 1000i64, "user:alice", true, 1060i64), (user.clone(), 5000i64, "ip@127.0.0.1", false, 0i64),
-        (node.clone(), 1000i64, "node:vps", false, 1060i64), (EDGE_KEY, 1000i64, "owner@127.0.0.1", true, 0i64),
-        ("guess", 1000i64, "ip@127.0.0.1", false, 0i64), ("", 1000i64, "ip@127.0.0.1", false, 0i64),
-    ] {
-        let auth = l.verify(req, token, EDGE_KEY, EDGE_JWT, now)
-        assert auth.client_key == key && auth.authorized == authorized && auth.jwt_exp == exp
-        assert token_authorizes(token, EDGE_KEY, EDGE_JWT, now) == authorized
+    provide { crypto.Unaudited } {
+        let l = ClientLimiter.new(1u64, 1u64)?
+        defer { ClientLimiter.close(move l) }
+        let req = raw_request(b"")?
+        let user = store.mint_falq_jwt(EDGE_JWT, "alice", "user", 1000i64, 60i64)?
+        let node = store.mint_falq_jwt(EDGE_JWT, "vps", "node", 1000i64, 60i64)?
+        for (token, now, key, authorized, exp) in [
+            (user.clone(), 1000i64, "user:alice", true, 1060i64), (user.clone(), 5000i64, "ip@127.0.0.1", false, 0i64),
+            (node.clone(), 1000i64, "node:vps", false, 1060i64), (EDGE_KEY, 1000i64, "owner@127.0.0.1", true, 0i64),
+            ("guess", 1000i64, "ip@127.0.0.1", false, 0i64), ("", 1000i64, "ip@127.0.0.1", false, 0i64),
+        ] {
+            let auth = l.verify(req, token, EDGE_KEY, EDGE_JWT, now)
+            assert auth.client_key == key && auth.authorized == authorized && auth.jwt_exp == exp
+            assert token_authorizes(token, EDGE_KEY, EDGE_JWT, now) == authorized
+        }
+        assert !l.verify(req, "", "", EDGE_JWT, 1000i64).authorized
     }
-    assert !l.verify(req, "", "", EDGE_JWT, 1000i64).authorized
 }
 
 /// Starts `turn_id` and says whether it had a parent.
@@ -299,7 +303,7 @@ priv fn take_link(t: FalqTelemetry, turn_id: str) -> bool needs { std.sys.Clock 
 }
 
 test "a turn's parent is kept until the turn starts, and only the oldest go when there are too many" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let t = FalqTelemetry.new()?
         defer { FalqTelemetry.close(move t) }
         let parent = trace_parent(.Some(REQUEST_PARENT), .None)
@@ -341,7 +345,7 @@ priv fn draw(srv: http.TestServer, diagram: str) -> http.TestRes needs { http.Ex
 }
 
 test "the API limits each client apart, and serves traces, logs, metrics and diagrams" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -425,7 +429,7 @@ test "the API limits each client apart, and serves traces, logs, metrics and dia
 }
 
 test "a TLS server starts only with a certificate and key that load and belong together" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-tls")?
         defer { let _ = try td.close() }
         let cert = "${td.path()}/cert.pem"
@@ -437,11 +441,12 @@ test "a TLS server starts only with a certificate and key that load and belong t
         std.sys.write_text(other, TEST_OTHER_KEY)?
         std.sys.write_text(junk, "-----BEGIN CERTIFICATE-----\nnot base64\n")?
         std.sys.write_text("${td.path()}/huge.pem", "${TEST_CHAIN}${std.text.repeat("\n", MAX_PEM_BYTES)}")?
-        load_server_tls_config(cert, key)?.close()
+        let ok_tls = load_server_tls_config(cert, key)?
+        tls.Tls.close_server(move ok_tls)
         for (c, k) in [("cert", "other"), ("junk", "key"), ("cert", "junk"), ("key", "cert"), ("none", "key"), ("cert", "none"), ("huge", "key"), ("cert", "huge")] {
             match move (try load_server_tls_config("${td.path()}/${c}.pem", "${td.path()}/${k}.pem")) {
                 .Ok(loaded) => {
-                    loaded.close()
+                    tls.Tls.close_server(move loaded)
                     assert false
                 }
                 .Err(e) => { assert !e.path.is_empty() }

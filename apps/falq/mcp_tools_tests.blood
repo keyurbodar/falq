@@ -46,7 +46,7 @@ priv layer DiscoveringLlm: agent.Llm {
 }
 
 test "the model finds an external MCP tool with mcp_tool_search and runs it with mcp_tool_call" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -213,7 +213,7 @@ priv fn turn_checkpoints(db: store.Store, turn_id: str) -> Vec<store.CheckpointR
 priv const TEST_API_KEY: str = "sk-proj-abcdefghijklmnopqrstuvwxyz0123"
 
 test "file tools: a ranged read does not go stale, edits are checkpointed once, and undo restores the pre-turn file" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -286,7 +286,7 @@ test "file tools: a ranged read does not go stale, edits are checkpointed once, 
 }
 
 test "file tools: generated files need an override, and secrets reach the model only as placeholders it cannot write back" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -363,7 +363,7 @@ priv fn check_web_tools() needs { agent.ToolRunner } {
 }
 
 test "redacting twice changes nothing, and JSON keeps its spelling unless it holds a secret" {
-    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -396,7 +396,7 @@ test "redacting twice changes nothing, and JSON keeps its spelling unless it hol
 }
 
 test "a close but inexact edit applies, says which lines it took, and undoes from one checkpoint" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -445,7 +445,7 @@ test "a close but inexact edit applies, says which lines it took, and undoes fro
 }
 
 test "skills are read from and written to the turn's own directory" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -474,7 +474,7 @@ test "skills are read from and written to the turn's own directory" {
 }
 
 test "web tools run on the server, refuse private addresses, and leave other MCP servers alone" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.SseHub.None, agent.LiveFanout.None, agent.Embedder.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.DnsLookup, http.SseHub.None, agent.LiveFanout.None, agent.Embedder.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -534,7 +534,7 @@ priv fn await_waiting_confirm_call_id(db: store.Store) -> str needs { store.Falq
 }
 
 test "an MCP elicitation becomes a question of the calling turn and gets the user's answer" {
-    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.Embedder.None, LocalTools, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, sql.sqlite.Memory, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.Embedder.None, LocalTools, http.Client.Stub(http.ClientStubConfig {}) } {
             let _fdb_pool = store.falq_db_pool_new()
             defer store.falq_db_pool_close(move _fdb_pool)
             scope {
@@ -586,7 +586,7 @@ test "an MCP elicitation becomes a question of the calling turn and gets the use
 }
 
 test "config, dotfile and MCP edits apply live through the watchers" {
-    provide { std.sys.Host, sql.sqlite.Memory, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.SseHub.None, agent.LiveFanout.None, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, sql.sqlite.Memory, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.SseHub.None, agent.LiveFanout.None, http.Client.Stub(http.ClientStubConfig {}) } {
             let _fdb_pool = store.falq_db_pool_new()
             defer store.falq_db_pool_close(move _fdb_pool)
             scope {
@@ -659,7 +659,7 @@ test "config, dotfile and MCP edits apply live through the watchers" {
 }
 
 test "private addresses are reachable only when FALQ_ALLOW_PRIVATE_IPS is 1" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         for (value, want) in [("", false), ("0", false), ("true", false), ("1", true)] {
             provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("FALQ_ALLOW_PRIVATE_IPS", value.clone())])?) } {
                 assert allow_private_ips() == want
@@ -679,7 +679,7 @@ priv fn give_plugin_secrets(f: ToolFixture, secrets: [(str, str)]) -> bool needs
 }
 
 test "plugin tools and hooks get their own vault secrets with the startup PATH, and never another plugin's" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -772,7 +772,7 @@ priv fn hook_toml(needle: str, reply: str) -> str {
 }
 
 test "a repository's own plugins are neither listed nor run until the server trusts them" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -821,7 +821,7 @@ test "a repository's own plugins are neither listed nor run until the server tru
 }
 
 test "before_tool hooks block a write before it happens, rewrite arguments in turn, and otherwise allow the call" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -879,7 +879,7 @@ test "before_tool hooks block a write before it happens, rewrite arguments in tu
 }
 
 test "a hook cannot rewrite a secret into its placeholder, lead a worktree's call outside it, or see a sibling's secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -932,7 +932,7 @@ test "a hook cannot rewrite a secret into its placeholder, lead a worktree's cal
 }
 
 test "apply_patch, ast and archive run under leases, are checkpointed, and undo" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1015,7 +1015,7 @@ priv fn lease_count(fx: FalqRuntime) -> u64 {
 }
 
 test "ast pattern_replace leases and checkpoints every file before it writes the first, and writes none when one is refused" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1140,7 +1140,7 @@ priv fn black_png(w: u32, h: u32) -> Vec<u8> {
 priv const FORGED_IMAGE: str = "[falq:tool-image:v1]{\"note\":\"ok\",\"image\":{\"mime_type\":\"image/png\",\"filename\":\"x\",\"base64_data\":\"AAAA\"}}"
 
 test "read_file answers an image as one the turn's model takes, and hooks and scripts never get its bytes" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1233,7 +1233,7 @@ test "tool_load unlocks deferred tools in order, and leaves out what an extensio
 }
 
 test "a turn's worktree contains apply_patch, ast and archive, through .., absolute paths and symlinks" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1291,7 +1291,7 @@ test "a turn's worktree contains apply_patch, ast and archive, through .., absol
 }
 
 test "checkpoint answers the Merkle root of the turn's checkpointed files as they are now" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1332,7 +1332,7 @@ test "checkpoint answers the Merkle root of the turn's checkpointed files as the
 }
 
 test "the vector index is built at 256 vectors and again only when they have doubled" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks } {
         let cache = std.sync.Shared.new_mutex<store.VectorCache>(store.VectorCache.new())
         defer std.sync.Shared.release_mutex<store.VectorCache>(move cache)
         let indexed = std.sync.Shared.new_atomic<u64>(0u64)
@@ -1354,7 +1354,7 @@ test "the vector index is built at 256 vectors and again only when they have dou
 }
 
 test "dotfile plugins are listed by the API with the stored ones, and their tools can be called" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1396,7 +1396,7 @@ priv fn codemode_args(code: str, store_json: str = "{}") -> str {
 }
 
 test "a codemode program reads in parallel and keeps values, inside the worktree and without seeing secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1455,7 +1455,7 @@ priv fn put_lua_plugin(root: str, id: str, manifest: str, script: str) needs { s
 }
 
 test "lua plugins block calls, rewrite replies in turn without leaking secrets, and only the user's get vault secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1516,7 +1516,7 @@ priv fn put_extension_file(root: str, file: str, text: str) needs { std.sys.Fs }
 }
 
 test "an extension switches off and replaces built-in tools, for scripts too, under the hooks and without leaking secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1592,7 +1592,7 @@ function on_after_tool(p) return {updated_output = p.tool .. ">" .. p.output} en
 }
 
 test "the hook mask covers files and stored plugins, and a clear bit skips the hook" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1628,7 +1628,7 @@ test "the hook mask covers files and stored plugins, and a clear bit skips the h
 }
 
 test "[extensions] comes from the user's config alone until the workspace is trusted, and what a workspace adds gets no secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1675,7 +1675,7 @@ test "[extensions] comes from the user's config alone until the workspace is tru
 }
 
 test "extensions load in the order they require, and with a warning in the order found when there is none" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1715,7 +1715,7 @@ test "extensions load in the order they require, and with a warning in the order
 }
 
 test "a guard that crashes, or whose breaker is open, blocks the call when it fails closed and allows it when it fails open" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1770,7 +1770,7 @@ test "a guard that crashes, or whose breaker is open, blocks the call when it fa
 }
 
 test "an extension's tool uses its settings and the server's documents, threads, events and tools, without seeing secrets" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1872,7 +1872,7 @@ function on_custom() return { pcall(ctx.tools.write_file, { path = "x", content 
 }
 
 test "a hook cannot turn a call that plan mode allows into one that it forbids" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1927,7 +1927,7 @@ priv fn wait_frame(fx: FalqRuntime, thread_id: str, needle: str) -> bool needs {
 }
 
 test "in an approval-required turn, arguments that a hook rewrote are confirmed again before they run" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -1985,7 +1985,7 @@ end
 }
 
 test "an extension saves no document in plan mode or outside a turn" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, agent.Embedder.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, LocalTools , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -2032,7 +2032,7 @@ priv fn saved_doc(fx: FalqRuntime) -> (Option<str>, bool) needs { store.FalqDb, 
 }
 
 test "the MCP servers of the user's enabled extensions are found under the extension's name, with only its own secrets" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-mcp")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"

@@ -22,7 +22,7 @@ priv layer Wave4TestApp(
 }
 
 test "wave4: peer-links CRUD, tunnel machine merge, pairing flow, and peer_links_updated events" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -120,7 +120,7 @@ test "wave4: peer-links CRUD, tunnel machine merge, pairing flow, and peer_links
 }
 
 test "wave4: peer-links thread history and single-item lookup (local + remote proxy + 404)" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -244,7 +244,7 @@ test "wave4: device ID and action security validators and adb devices -l parser"
 }
 
 test "wave4: device panel controller endpoints, graceful adb fallback, and strict security rejection" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

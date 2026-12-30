@@ -13,7 +13,7 @@ test "default_harnesses includes native codex-app-server and all major zero-conf
 }
 
 test "MCP orchestrator exposes falq_tool_search, falq_tool_call, and schedule_task with full deferred execution and safety" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -83,7 +83,7 @@ test "MCP orchestrator exposes falq_tool_search, falq_tool_call, and schedule_ta
 }
 
 test "plan mode blocks mutating deferred tools via falq_tool_call while allowing read-only tools" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -110,7 +110,7 @@ test "plan mode blocks mutating deferred tools via falq_tool_call while allowing
 }
 
 test "MCP orchestrator keeps schedule_task tools off eager list while supporting direct/deferred CRUD, run, and plan-mode safety" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -158,7 +158,7 @@ test "MCP orchestrator keeps schedule_task tools off eager list while supporting
 }
 
 test "orchestrator phone_* MCP tools are dynamically gated on connected phone capabilities and route via reverse RPC" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -213,7 +213,7 @@ test "orchestrator phone_* MCP tools are dynamically gated on connected phone ca
 }
 
 test "orchestrator phone_* MCP tools enforce plan mode and complete reverse RPC round-trips" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -281,7 +281,7 @@ test "orchestrator phone_* MCP tools enforce plan mode and complete reverse RPC 
 }
 
 test "neovim control plane MCP tools set theme, patch settings, open mode, and enforce plan mode" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -341,7 +341,7 @@ test "neovim control plane MCP tools set theme, patch settings, open mode, and e
 }
 
 test "phase 1b expanded deferred MCP catalog exposes PR, CI, checkpoint, review annotations, html_preview, and secret tools" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

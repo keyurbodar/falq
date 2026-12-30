@@ -69,13 +69,23 @@ priv fn clip_item(text: str) -> str {
 /// Keeps a problem that ends no turn where `GET /api/v1/logs` and the exporter find it.
 priv fn log_timeline_problem(logs: FalqLogs, message: str) needs { std.sys.Clock } {
     std.sync.Shared.with<log.Ring.Buffer, ()>(logs.ring) { ring =>
-        std.sync.Shared.with<log.otlp.Queue, ()>(logs.queue) { queue => keep_timeline_warning(ring, queue, message) }
+        if logs.queue is .Some(sq) {
+            std.sync.Shared.with<otel.http.Queue, ()>(sq) { queue => keep_timeline_warning(ring, queue, message) }
+        } else {
+            keep_timeline_warning_ring_only(ring, message)
+        }
     }
 }
 
-priv fn keep_timeline_warning(ring: log.Ring.Buffer, queue: log.otlp.Queue, message: str) needs { std.sys.Clock } {
+priv fn keep_timeline_warning_ring_only(ring: log.Ring.Buffer, message: str) needs { std.sys.Clock } {
     provide { std.Log.Null } {
-        provide { log.Ring(ring), log.otlp.Exporter(queue, .Info) } { std.Log.log(.Warn, "falq.timeline", message, []) }
+        provide { log.Ring(ring) } { std.Log.log(.Warn, "falq.timeline", message, []) }
+    }
+}
+
+priv fn keep_timeline_warning(ring: log.Ring.Buffer, queue: otel.http.Queue, message: str) needs { std.sys.Clock } {
+    provide { std.Log.Null } {
+        provide { log.Ring(ring), otel.http.LogSink(queue, .Info) } { std.Log.log(.Warn, "falq.timeline", message, []) }
     }
 }
 

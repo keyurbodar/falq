@@ -38,7 +38,7 @@ priv fn await_topic_data(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState
 }
 
 test "run_multi_project_watch_cached publishes live inotify file changes for registered projects" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -89,14 +89,14 @@ test "run_multi_project_watch_cached publishes live inotify file changes for reg
 }
 
 test "run_git_argv rejects flag injection and handles missing repo cleanly" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let res = run_git_argv(["-C", "/nonexistent-falq-path-xyz", "status"])
         assert !res.ok && !res.error.is_empty()
     }
 }
 
 test "content-addressed blobs, base64, and HMAC-SHA256 webhook verification work end-to-end" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -208,7 +208,7 @@ test "plan_batch lists a bounded number of changes and asks for a rescan of the 
 }
 
 test "discover_prompt reads the files once per generation, and only caches watched directories" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-discovery")?
         defer { td.close() ?? () }
         let dir = td.path()
@@ -256,7 +256,7 @@ test "discover_prompt reads the files once per generation, and only caches watch
 }
 
 test "PromptDiscoveryCache.cover takes any spelling of a root and ignores an empty one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-cover")?
         defer { td.close() ?? () }
         let dir = td.path()
@@ -275,7 +275,7 @@ test "PromptDiscoveryCache.cover takes any spelling of a root and ignores an emp
 }
 
 test "PromptDiscoveryCache stays within its entry limit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-discovery-cap")?
         defer { td.close() ?? () }
         let cache = PromptDiscoveryCache.new()
@@ -291,7 +291,7 @@ test "PromptDiscoveryCache stays within its entry limit" {
 }
 
 test "run_multi_project_watch_cached invalidates prompts on AGENTS.md, and ignores build noise" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -369,7 +369,7 @@ priv fn await_plugins(cache: std.sync.Shared<PromptDiscoveryCache>, cwd: str, ho
 }
 
 test "a plugin.toml added or edited in the workspace or the home directory reaches the cache through the watcher" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -423,7 +423,7 @@ test "a plugin.toml added or edited in the workspace or the home directory reach
 }
 
 test "a .lua file or extension.toml added, edited or removed in .falq/extensions reaches the cache through the watcher" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -481,7 +481,7 @@ test "a .lua file or extension.toml added, edited or removed in .falq/extensions
 }
 
 test "a workspace's config.toml neither switches off nor configures the user's extensions, only its own" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -538,7 +538,7 @@ level = "own"
 }
 
 test "Sol-Loop S1: workspace config never overrides user extension priority or merges workspace trust_grants into ExtensionScope.full" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -593,7 +593,7 @@ trust_grants = ["vault", "ui_replace"]
 }
 
 test "run_extension_watcher rebuilds edited extensions and broadcasts extensions_reloaded while ignoring node_modules and ext-dist" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -651,7 +651,7 @@ test "run_extension_watcher rebuilds edited extensions and broadcasts extensions
 }
 
 test "only roots that no project stands for are let go, and the new watcher watches the rest alone" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-ws-release")?
         defer { td.close() ?? () }
         let w = open_project_watch() ?? return
@@ -672,7 +672,7 @@ test "only roots that no project stands for are let go, and the new watcher watc
 }
 
 test "run_multi_project_watch_cached lets go of a removed project and still reports the others" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.os.Libc, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

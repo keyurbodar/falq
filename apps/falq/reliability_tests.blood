@@ -34,7 +34,7 @@ priv fn make_test_thread(id: str, title: str, cwd: str, harness: str, machine_id
 }
 
 test "reliability write_hook_endpoint_env atomically writes restart-safe endpoint.env" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-hook-env")?
         defer { td.close() ?? () }
         let path = write_hook_endpoint_env(td.path(), "http://127.0.0.1:4190", "tok-secret-123").ok() ?? ""
@@ -48,7 +48,7 @@ test "reliability write_hook_endpoint_env atomically writes restart-safe endpoin
 }
 
 test "reliability hibernation policy clamping and 7-gate sweep" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -185,7 +185,7 @@ test "reliability hibernation policy clamping and 7-gate sweep" {
 }
 
 test "reliability hang diagnostics bounded 50-entry ring buffer, cross-host session search, and 3-state host boundary" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -297,7 +297,7 @@ test "reliability hang diagnostics bounded 50-entry ring buffer, cross-host sess
 }
 
 test "reliability hang diagnostics falls back to meta when data_dir is empty" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -340,7 +340,7 @@ priv layer BoundaryStubTools: agent.ToolRunner {
 }
 
 test "reliability tools_layer blocks local bash and read_file fallback when turn targets remote machine" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, agent.Embedder.None, BoundaryStubTools , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, WebTools.None, ToolLoadout.None, agent.ToolMedia.None, agent.Embedder.None, BoundaryStubTools , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

@@ -183,7 +183,7 @@ pub fn connect_mcp_servers(
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
     move logs: Option<FalqLogs> = .None,
-) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     defer { release_logs(move logs) }
     let names = std.sync.Shared.with_mutex<agent.McpClientState, Vec<str>>(state, { mut st => st.names() })
     let pruned = store.run_store< u64>(db_ref, { mut s =>
@@ -226,7 +226,7 @@ pub fn reload_mcp_config(
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
     logs: Option<FalqLogs>,
-) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout } {
+) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout, tls.Tls } {
     let specs = load_mcp_specs(mcp_path, share_logs(logs))
     let (to_sync, all_names) = agent.reload_mcp_servers(state, specs)
     let pruned = store.run_store< u64>(db_ref, { mut s =>
@@ -261,7 +261,7 @@ pub fn process_mcp_notifications(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     vault_key: [u8],
     fetch: http.ClientFetchConfig,
-) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout } {
+) -> u64 needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.SseHub, agent.LiveFanout, tls.Tls } {
     let notifs = std.sync.Shared.with_mutex<agent.McpClientState, Vec<agent.McpNotification>>(state, { mut st =>
         st.poll_notifications()
     })
@@ -414,7 +414,7 @@ pub fn run_mcp_watcher(
     fetch: http.ClientFetchConfig,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     move logs: Option<FalqLogs> = .None,
-) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, http.SseHub, agent.LiveFanout } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, http.SseHub, agent.LiveFanout, tls.Tls } {
     defer { release_logs(move logs) }
     watch_files(mcp_config_files(mcp_path), stop) { changed =>
         if changed {

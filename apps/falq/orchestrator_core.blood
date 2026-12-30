@@ -1954,7 +1954,7 @@ pub struct OrchestratorAccess {
 priv const ORCHESTRATOR_TOKEN_SEC: i64 = 86_400i64
 
 /// Access for the harness of `job`; `.None` when it could not reach this server or may use none of the tools.
-priv fn orchestrator_access(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool) -> Option<OrchestratorAccess> needs { std.sys.Clock } {
+priv fn orchestrator_access(fx: FalqRuntime, job: agent.TurnJob, is_remote: bool) -> Option<OrchestratorAccess> needs { std.sys.Clock, crypto.Crypto } {
     let port = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(fx.listen_port) { p => p.load(std.sync.Ordering.Acquire) }
     let usable = agent.orchestrator_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })
         || agent.ext_tool_specs().any({ s => agent.is_tool_allowed_by_list(s.name, job.options.allowed_tools.view_of()) })

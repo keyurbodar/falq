@@ -64,7 +64,7 @@ priv fn wf_test_open_runtime(home: str) -> (
 }
 
 test "workflow_executor: idempotent start returns exact same run_id and executes step once" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -122,7 +122,7 @@ test "workflow_executor: idempotent start returns exact same run_id and executes
 }
 
 test "workflow_executor: multi-step memoization replay across ask suspension" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -197,7 +197,7 @@ test "workflow_executor: multi-step memoization replay across ask suspension" {
 }
 
 test "workflow_executor: durable sleep via wf_clocks and wf_fire_due_clock_and_advance" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -257,7 +257,7 @@ test "workflow_executor: durable sleep via wf_clocks and wf_fire_due_clock_and_a
 }
 
 test "workflow_executor: failed step retries with durable backoff clock then unwinds LIFO compensations" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -333,7 +333,7 @@ test "workflow_executor: failed step retries with durable backoff clock then unw
 }
 
 test "workflow_executor: interruptUnsafe skips compensations; linked child cancels while detached survives" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -409,7 +409,7 @@ test "workflow_executor: interruptUnsafe skips compensations; linked child cance
 }
 
 test "workflow_executor: queue concurrency pool blocks 2nd/3rd runs and wakes FIFO automatically on release" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -520,7 +520,7 @@ test "workflow_executor: TOML parser valid spec and line-numbered error diagnost
 }
 
 test "workflow_executor: token resolution, suspend_on_failure resume, JSON parser, and JS validator" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

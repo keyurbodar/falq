@@ -1473,7 +1473,7 @@ priv fn turn_is_gone(fx: FalqRuntime, turn_id: str) -> bool needs { store.FalqDb
 
 /// Runs a claimed turn to its end, settles it, and frees its thread.
 /// Needs real threads: native `Tasks.Deterministic` runs a fork inline, so the cancel watcher would never return.
-pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+pub fn execute_turn(fx: FalqRuntime, job: agent.TurnJob) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } {
     let started = store.run_store< bool>(fx.db) { mut s =>
         s.start_durable_turn(job.turn_id, job.attempts.to_i64() + 1i64, wall_ms()) ?? false
     }
@@ -1933,7 +1933,7 @@ priv layer TurnLlm(config: std.sync.Shared<std.sync.Mutex<store.Config>>, from_c
 
 /// Builds the turn's context (Tier 1 compaction + tail, Tier 2 core + brief + AGENTS.md, Tier 3 auto-preloaded recall)
 /// and drives the harness it asks for. `active` are the plugins that also hear of the turn itself.
-priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active: ActivePlugins, track: std.sync.Shared<std.sync.Mutex<TurnTrack>>) -> agent.TurnOutcome needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } fails { agent.LlmError } {
+priv fn run_agent(fx: FalqRuntime, job: agent.TurnJob, route: TurnRoute, active: ActivePlugins, track: std.sync.Shared<std.sync.Mutex<TurnTrack>>) -> agent.TurnOutcome needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } fails { agent.LlmError } {
     let id = job.thread_id.clone()
     let o = job.options.clone()
     let is_subagent = !o.parent_thread_id.is_empty()
@@ -2380,7 +2380,7 @@ priv layer RootedTools(root: str): agent.ToolRunner needs { agent.ToolRunner } {
 /// The native tools of the turn's machine, `""` being this one. One layer for both keeps a single copy
 /// of the server tools and the turn loop in the binary. `root` also covers the calls codemode makes
 /// from below [[RootedTools]].
-priv layer MachineTools(machine_id: str, endpoint: str, jwt_secret: str, root: str): agent.ToolRunner needs { std.sys.Clock, http.Client, agent.NodeTunnel, agent.ToolRunner } {
+priv layer MachineTools(machine_id: str, endpoint: str, jwt_secret: str, root: str): agent.ToolRunner needs { std.sys.Clock, http.Client, agent.NodeTunnel, agent.ToolRunner, crypto.Crypto } {
     fn execute(call: agent.ToolCall) -> str fails { agent.ToolError } {
         if machine_id.is_empty() {
             return if root.is_empty() { agent.ToolRunner.execute(call)? } else { agent.ToolRunner.execute(root_tool_call(call, root))? }

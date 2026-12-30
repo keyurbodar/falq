@@ -84,7 +84,7 @@ test "run_web_fetch refuses private hosts, odd schemes and credentials before op
 }
 
 test "run_web_fetch_pinned refuses a public name that resolves to loopback" {
-    provide { std.sys.Host, LoopbackLookup } {
+    provide { std.sys.Host, tls.Unaudited, LoopbackLookup } {
         let got = try run_web_fetch_pinned(WebFetchRequest { url: "http://rebind.example.com/" })
         assert got is .Err(e) && e.message.contains("private address")
     }

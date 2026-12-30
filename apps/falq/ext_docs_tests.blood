@@ -28,7 +28,7 @@ test "every topic of ext_docs has a page, which names all there is to name" {
 }
 
 test "ext_docs is there for Falq's own loop and for every harness, asks nobody, and is served over HTTP" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -55,7 +55,7 @@ test "ext_docs is there for Falq's own loop and for every harness, asks nobody, 
 }
 
 test "ext_new makes a plugin with the capabilities asked for, both variants of a theme, and types to check it with" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-new")?
         defer { td.close() ?? () }
         let home = td.path()
@@ -88,7 +88,7 @@ test "ext_new makes a plugin with the capabilities asked for, both variants of a
 }
 
 test "ext_check says what a theme gets wrong, and gives the compiler types to check a UI against" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-ext-check")?
         defer { td.close() ?? () }
         let home = td.path()

@@ -135,7 +135,7 @@ pub fn Store.vault_list_prefix(mut s: Store, prefix: str) -> Vec<str> needs { Fa
     out
 }
 
-pub fn mint_falq_jwt(secret: str, subject: str, scope: str, now_sec: i64, ttl_sec: i64) -> str fails { jwt.Error } {
+pub fn mint_falq_jwt(secret: str, subject: str, scope: str, now_sec: i64, ttl_sec: i64) -> str needs { crypto.Crypto } fails { jwt.Error } {
     let sb = std.bytes.of_str(secret)
     let sk = jwt.SigningKey.hs256(sb.view_of())?
     let hdr = jwt.Header.new(.HS256)
@@ -148,7 +148,7 @@ pub fn mint_falq_jwt(secret: str, subject: str, scope: str, now_sec: i64, ttl_se
     jwt.sign_typed<FalqTokenClaims>(hdr, claims, sk)?
 }
 
-pub fn verify_falq_jwt(token: str, secret: str, now_sec: i64) -> FalqTokenClaims fails { jwt.Error } {
+pub fn verify_falq_jwt(token: str, secret: str, now_sec: i64) -> FalqTokenClaims needs { crypto.Crypto } fails { jwt.Error } {
     let sb = std.bytes.of_str(secret)
     let vk = jwt.VerifyingKey.hs256(sb.view_of())?
     let val = jwt.Validation.new(.HS256, now_sec)
@@ -233,7 +233,7 @@ priv fn unmap_ipv4(ip: std.sys.IpAddr) -> std.sys.IpAddr {
 /// `true`, so a guard that asks this fails closed.
 pub fn PrivateIpTable.is_private_ip(t: PrivateIpTable, ip: str) -> bool {
     let .Ok(addr) = try std.sys.IpAddr.parse(ip) else { return true }
-    t.nets.longest_prefix_view(unmap_ipv4(addr)) is .Some(private) && private.to_owned()
+    t.nets.longest_prefix_view(unmap_ipv4(addr)) is .Some(private) && private
 }
 
 /// SHA-256 hex digest of `data` (used for content-addressed blob IDs).

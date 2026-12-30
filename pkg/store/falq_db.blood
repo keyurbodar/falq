@@ -45,12 +45,20 @@ priv enum DbOp {
     Rollback {
         tx_id: u64
     }
+    RunFile {
+        path: str
+        kind: sql.BatchKind
+        query: str
+        params: Vec<sql.Val>
+        incremental_vacuum: bool
+    }
 }
 
 @derive(Eq, Show)
 priv enum DbReply {
     Dialect(sql.Dialect)
     Run(Result<sql.BatchOut, sql.Error>)
+    RunFile(Result<(sql.BatchOut, i64), sql.Error>)
     RunBatch(Result<Vec<sql.BatchOut>, sql.Error>)
     Unit(Result<(), sql.Error>)
     TxId(Result<u64, sql.Error>)
@@ -71,6 +79,7 @@ pub shareable service FalqDb {
     fn begin(mode: sql.TxMode) -> u64 fails { sql.Error }
     fn commit(tx_id: u64) fails { sql.Error }
     fn rollback(tx_id: u64) fails { sql.Error }
+    fn run_file(path: str, kind: sql.BatchKind, s: str, params: [sql.Val], incremental_vacuum: bool = false) -> (sql.BatchOut, i64) fails { sql.Error }
 }
 
 /// Standard `sql.Db` adapter over `FalqDb` so `sql.batch()`, `sql.insert_many()`, `sql.load_many()`,
@@ -230,11 +239,32 @@ priv fn reply_and_drop(move req: DbReq, move ans: DbReply) -> bool {
     delivered
 }
 
-priv fn exec_single_op(op: DbOp) -> DbReply needs { sql.Db } {
+priv fn exec_single_op(op: DbOp) -> DbReply needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     match op {
         .Dialect => .Dialect(sql.Db.dialect())
         .Run { tx, kind, query, params, stmt_id } => {
             .Run(try sql.Db.run(tx, kind, query, params.view_of(), stmt_id))
+        }
+        .RunFile { path, kind, query, params, incremental_vacuum } => {
+            let res: Result<(sql.BatchOut, i64), sql.Error> = try {
+                provide { sql.sqlite.Open(path.clone(), sql.sqlite.OpenOptions {}) } {
+                    if incremental_vacuum {
+                        let _ = (try sql.sqlite.Sqlite.pragma_exec("auto_vacuum = INCREMENTAL")).is_ok()
+                        let _ = (try sql.sqlite.Sqlite.pragma_exec("incremental_vacuum(256)")).is_ok()
+                    }
+                    if kind == .Query {
+                        let out = sql.Db.run(.Auto, .Query, query, params.view_of(), 0u64)?
+                        (out, 0i64)
+                    } else {
+                        sql.tx_with(.Immediate) { mut tx =>
+                            let out = sql.Db.run(.In(tx.id()), .Exec, query, params.view_of(), 0u64)?
+                            let rowid = sql.sqlite.Sqlite.last_insert_rowid()?
+                            (out, rowid)
+                        }?
+                    }
+                }
+            }
+            .RunFile(res)
         }
         .RunBatch { tx, ops } => {
             .RunBatch(try sql.Db.run_batch(tx, ops.view_of()))
@@ -274,7 +304,7 @@ priv fn recv_cancel_aware(ch: std.sync.Channel<DbReq>) -> Option<DbReq> {
     }
 }
 
-priv fn db_reader_loop(pool: FalqDbPool) needs { sql.Db } {
+priv fn db_reader_loop(pool: FalqDbPool) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     loop {
         let .Some(req) = move recv_cancel_aware(pool.read_ch) else { break }
         let ans = exec_single_op(req.op.clone())
@@ -284,7 +314,7 @@ priv fn db_reader_loop(pool: FalqDbPool) needs { sql.Db } {
 
 /// Runs exclusively on `pool.tx_ch` while an active transaction holds the SQLite writer,
 /// preventing any queued `.Auto` write on `pool.write_ch` from ever contending with the transaction.
-priv fn db_tx_loop(pool: FalqDbPool, active_tx_id: u64) needs { sql.Db } {
+priv fn db_tx_loop(pool: FalqDbPool, active_tx_id: u64) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     loop {
         let .Some(req) = move recv_cancel_aware(pool.tx_ch) else {
             let _ = (try sql.Db.rollback(active_tx_id)).is_ok()
@@ -305,7 +335,7 @@ priv fn db_tx_loop(pool: FalqDbPool, active_tx_id: u64) needs { sql.Db } {
     }
 }
 
-priv fn exec_write_non_batch(pool: FalqDbPool, move req: DbReq) needs { sql.Db } {
+priv fn exec_write_non_batch(pool: FalqDbPool, move req: DbReq) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let op = req.op.clone()
     let ans = exec_single_op(op.clone())
     let started_tx: Option<u64> = match op {
@@ -326,7 +356,7 @@ priv fn exec_write_non_batch(pool: FalqDbPool, move req: DbReq) needs { sql.Db }
     }
 }
 
-priv fn db_writer_loop(pool: FalqDbPool) needs { sql.Db } {
+priv fn db_writer_loop(pool: FalqDbPool) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     loop {
         let .Some(first) = move recv_cancel_aware(pool.write_ch) else { break }
         if !is_batchable_auto_exec(first.op) {
@@ -583,11 +613,30 @@ pub layer FalqDbLive(pool: FalqDbPool): FalqDb {
             _ => fail sql.Error.Internal
         }
     }
+
+    fn run_file(path: str, kind: sql.BatchKind, s: str, params: [sql.Val], incremental_vacuum: bool) -> (sql.BatchOut, i64) fails { sql.Error } {
+        let op = DbOp.RunFile {
+            path: path.clone(),
+            kind: kind,
+            query: s.clone(),
+            params: params.to_vec(),
+            incremental_vacuum: incremental_vacuum,
+        }
+        let reply = if kind == .Query {
+            send_db_req(pool.read_ch, move op)?
+        } else {
+            send_db_req(pool.write_ch, move op)?
+        }
+        match reply {
+            .RunFile(res) => res?
+            _ => fail sql.Error.Internal
+        }
+    }
 }
 
 /// Runs `readers` (1..4) WAL reader workers + 1 single-writer Group-Commit actor against the ambient
 /// `sql.Db` until `falq_db_pool_stop(pool)` is called.
-pub fn serve_falq_db(pool: FalqDbPool, readers: u64 = 4u64) needs { sql.Db, std.tasks.Tasks } {
+pub fn serve_falq_db(pool: FalqDbPool, readers: u64 = 4u64) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let r_count = if readers == 0u64 { 1u64 } else { std.num.min(readers, 4u64) }
     scope {
         let w_task = fork { db_writer_loop(pool) }

@@ -98,7 +98,7 @@ test "routine_engine: fixed_time schedule with weekdays and timezone offset" {
 }
 
 test "routine_engine: once schedule fires at most once and disables atomically" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -148,7 +148,7 @@ test "routine_engine: once schedule fires at most once and disables atomically" 
 }
 
 test "routine_engine: circuit breaker opens at max_failures and resets on success" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -188,7 +188,7 @@ test "routine_engine: session_mode fresh vs reuse target thread resolution" {
 }
 
 test "routine_engine: guard command execution and stateful notify with routine_alert" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -286,7 +286,7 @@ test "routine_engine: webhook json-path resolution, template rendering, and all 
 }
 
 test "routine_engine: webhook gate replay dedup, coalesce window expiry, filters, and max delivery age" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -375,7 +375,7 @@ test "routine_engine: webhook gate replay dedup, coalesce window expiry, filters
 }
 
 test "routine_engine: accept_delivery enforces custom base64 HMAC, filters, and template rendering over HTTP" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

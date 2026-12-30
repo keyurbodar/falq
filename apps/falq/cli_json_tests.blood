@@ -50,7 +50,7 @@ test "cli_json plugin, theme, schedule, search, and hibernation parsers handle a
 }
 
 test "cli_json theme derive runs 100% locally offline with WCAG palette output" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             let args: Vec<str> = ["derive", "--surface", "#141821", "--accent", "#5b8cff", "--mode", "dark", "--radius", "10px", "--density", "compact", "--json"]
             let code = run_cli_theme(args.view_of())
@@ -64,7 +64,7 @@ test "cli_json theme derive runs 100% locally offline with WCAG palette output" 
 }
 
 test "cli_json theme derive returns non-zero on invalid hex color" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             let args: Vec<str> = ["derive", "--surface", "not-a-hex", "--json"]
             let code = run_cli_theme(args.view_of())
@@ -77,7 +77,7 @@ test "cli_json theme derive returns non-zero on invalid hex color" {
 }
 
 test "cli_json plugin check validates declarative panel locally and fails on invalid panels" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             let good_path = "/tmp/falq-cli-json-good-panel.json"
             let bad_path = "/tmp/falq-cli-json-bad-panel.json"
@@ -98,7 +98,7 @@ test "cli_json plugin check validates declarative panel locally and fails on inv
         }
     }
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
             let bad_path = "/tmp/falq-cli-json-bad-panel-2.json"
             std.sys.write_text(bad_path, "{\"placement\":\"bogus\",\"body\":{\"type\":\"nonexistent\"}}")?

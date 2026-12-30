@@ -130,7 +130,7 @@ priv struct QuicPeerSession {
     pub outbox_handle: u64
 }
 
-priv fn authorize_quic_hello(hello: QuicTunnelHello, jwt_secret: str, now_sec: i64) -> Result<str, str> {
+priv fn authorize_quic_hello(hello: QuicTunnelHello, jwt_secret: str, now_sec: i64) -> Result<str, str> needs { crypto.Crypto } {
     let verified: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(hello.token, jwt_secret, now_sec)
     let .Ok(claims) = verified else {
         return .Err("invalid or missing node JWT")
@@ -183,7 +183,7 @@ pub fn serve_quic_tunnels(
     db_ref: store.Store,
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout } fails { std.sys.IoError } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, pty.PtySys, std.os.Libc, http.SseHub, agent.LiveFanout, crypto.Crypto } fails { std.sys.IoError } {
     let family = match cfg.bind_addr {
         .V4 { .. } => std.sys.IpFamily.V4
         .V6 { .. } => std.sys.IpFamily.V6

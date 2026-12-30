@@ -252,7 +252,7 @@ priv fn answer_side_question(
     prior: Vec<agent.BtwTurnRecord>,
     options: agent.BtwOptions,
     abort: std.sync.Shared<std.sync.WaitFlag>,
-) -> agent.BtwResult needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+) -> agent.BtwResult needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } {
     let view = view_thread(fx, t)
     // Its id, not that of the thread's turn, holds what the tools read.
     let job = agent.TurnJob {
@@ -306,7 +306,7 @@ priv fn finish_side_turn(fx: FalqRuntime, turn: store.BtwTurnRow, result: agent.
 priv fn cancelled_answer() -> agent.BtwResult { agent.BtwResult { answer: "", inject_text: "", status: "cancelled" } }
 
 /// Answers background questions until [[stop_side_questions]]; those still waiting then end as cancelled.
-priv fn side_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+priv fn side_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     loop {
@@ -320,13 +320,13 @@ priv fn side_worker(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { 
     }
 }
 
-priv fn side_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } {
+priv fn side_workers(cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } {
     std.tasks.parallel_for(SIDE_WORKERS) { _ => side_worker(cell) }
 }
 
 /// Asks `body` about thread `id`, streams the answer to the thread's followers, and keeps it. With `async_run` a
 /// [[side_worker]] does so after the reply.
-priv fn ask_side_question(fx: FalqRuntime, id: str, body: BtwRequest) -> BtwReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder } fails { http.Answered } {
+priv fn ask_side_question(fx: FalqRuntime, id: str, body: BtwRequest) -> BtwReply needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } fails { http.Answered } {
     let t = existing_thread(fx, id)?
     let question = body.question.trim().clone()
     if question.is_empty() {

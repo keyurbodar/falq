@@ -20,7 +20,7 @@ priv layer Wave3TestApp(
 }
 
 test "wave3: ACP registry providers CRUD, url-auth consent, logout, and harness_updated events" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -107,7 +107,7 @@ test "wave3: ACP registry providers CRUD, url-auth consent, logout, and harness_
 }
 
 test "wave3: provider auth lifecycle with vault storage and install cancel/delete" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -193,7 +193,7 @@ test "wave3: pure GitHub source control auth endpoints and parser" {
     assert parsed.ok && parsed.authenticated && parsed.host == "github.com" && parsed.account == "octocat"
     assert parsed.scopes.len() == 3u64 && parsed.scopes[2u64] == "repo"
 
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -247,7 +247,7 @@ test "wave3: pure GitHub source control auth endpoints and parser" {
 }
 
 test "wave3: preview browser sessions CRUD, URL validation, profiles, and preview_event broadcast" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -325,7 +325,7 @@ test "wave3: preview browser sessions CRUD, URL validation, profiles, and previe
 }
 
 test "wave3: server probe, client-error telemetry isolation, process signaling security, otlp check, tier, modes, and wrapped history" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

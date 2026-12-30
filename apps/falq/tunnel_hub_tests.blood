@@ -14,7 +14,7 @@ priv fn run_server(
     lane: std.sync.Channel<UpgradedConn>,
     ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
     db_ref: store.Store,
-) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, crypto.Crypto } {
     let limiter = match move (try ClientLimiter.new(1000u64, 1000u64)) {
         .Ok(made) => move made
         .Err(_) => {
@@ -45,7 +45,7 @@ priv fn run_server(
 
 priv fn deadline_in(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1000000u64 }
 
-priv fn dial(port: u16, path: str, token: str) -> http.WsConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError } {
+priv fn dial(port: u16, path: str, token: str) -> http.WsConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { http.WsConnError } {
     http.WsConn.connect(
         "ws://127.0.0.1:${port}${path}",
         [("Authorization", "Bearer ${token}")],
@@ -55,7 +55,7 @@ priv fn dial(port: u16, path: str, token: str) -> http.WsConn needs { std.sys.Ne
 }
 
 /// A node that answers every RPC with its method name, and every PTY with an upper-case echo.
-priv fn fake_node(port: u16, token: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn fake_node(port: u16, token: str, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/api/v1/tunnel/ws", token)
     let conn = match move dialed {
         .Ok(c) => c
@@ -100,7 +100,7 @@ priv struct NodeToolReply {
 }
 
 /// Reads terminal output until it contains `want`, returning everything seen.
-priv fn read_until(mut c: http.WsConn, want: str, ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn read_until(mut c: http.WsConn, want: str, ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let deadline = deadline_in(ms)
     let seen = ""
     while !seen.contains(want) {
@@ -162,7 +162,7 @@ priv fn exec_remote(name: str) -> str needs { agent.NodeTunnel } {
 }
 
 /// Opens a tunnel, sends one text frame, and returns the event that ends the connection.
-priv fn send_text_frame(port: u16, token: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn send_text_frame(port: u16, token: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/api/v1/tunnel/ws", token)
     let conn = match move dialed {
         .Ok(c) => c
@@ -186,7 +186,7 @@ priv fn drive_tunnel(
     db_ref: store.Store,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
     server: http.ServerHandle,
-) -> TunnelReport needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, agent.NodeTunnel } {
+) -> TunnelReport needs { store.FalqDb, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, agent.NodeTunnel, tls.Tls } {
     defer server.shutdown()
     let report = TunnelReport {}
     report.refused_unauthenticated = is_refused(port, "/api/v1/tunnel/ws", "")
@@ -202,7 +202,7 @@ priv fn drive_tunnel(
 }
 
 test "node tunnel: scoped JWT upgrade, multiplexed tool RPC, remote terminal stream, and disconnect cleanup" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, tls.Unaudited, crypto.Unaudited } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -259,7 +259,7 @@ test "node tunnel: scoped JWT upgrade, multiplexed tool RPC, remote terminal str
     }
 }
 
-priv fn is_refused(port: u16, path: str, token: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn is_refused(port: u16, path: str, token: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, path, token)
     match move dialed {
         .Ok(c) => {
@@ -292,7 +292,7 @@ priv layer ForeignUpgrades(taken: std.sync.Shared<std.sync.Atomic<u64>>): http.E
 }
 
 /// Dials `path` and waits for the server to drop the socket.
-priv fn is_dropped(port: u16, path: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn is_dropped(port: u16, path: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, path, TEST_ACCESS_KEY)
     let conn = match move dialed {
         .Ok(c) => c
@@ -309,7 +309,7 @@ priv fn drive_strays(
     port: u16,
     taken: std.sync.Shared<std.sync.Atomic<u64>>,
     server: http.ServerHandle,
-) -> (bool, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+) -> (bool, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     defer server.shutdown()
     let dropped = is_dropped(port, "/stray")
     let after_stray = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(taken, { a => a.load(.Acquire) })
@@ -319,7 +319,7 @@ priv fn drive_strays(
 }
 
 test "an upgrade whose flight the ledger does not know is closed, and only flight 0 reaches the inner exchange" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.DnsLookup , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -364,7 +364,7 @@ test "an upgrade whose flight the ledger does not know is closed, and only fligh
 }
 
 test "UpgradeLedger.reserve counts pending flights against the limit and evicts only expired ones" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let ledger = UpgradeLedger.new()?
         let first = ledger.reserve(.NodeTunnel { machine_id: "m0" }, 0u64)
         assert first is .Some(f) && f != 0u64
@@ -396,7 +396,7 @@ priv fn terminal_upgrade(target: str) -> http.TestReq {
 }
 
 test "a terminal socket takes its token as a subprotocol, never from the URL, and the tunnel refuses the primary's own ids" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks, tls.Unaudited, crypto.Unaudited } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -447,7 +447,7 @@ test "a terminal socket takes its token as a subprotocol, never from the URL, an
     }
 }
 
-priv fn drive_remote_terminal(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn drive_remote_terminal(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/ws/terminals/r1?machine_id=vps-1&cwd=%2Ftmp", TEST_ACCESS_KEY)
     let conn = match move dialed {
         .Ok(c) => c
@@ -472,7 +472,7 @@ priv struct LocalReport {
 }
 
 /// Two clients in turn on one local shell. The second must see the first one's output on connect.
-priv fn drive_local_terminal(port: u16, server: http.ServerHandle) -> LocalReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn drive_local_terminal(port: u16, server: http.ServerHandle) -> LocalReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     defer server.shutdown()
     let first = local_client(port, ["{\"type\":\"resize\",\"rows\":31,\"cols\":97}", "{\"type\":\"input\",\"data\":\"stty size; echo mark-$$((40+2))\\n\"}"], "mark-42")
     let second = local_client(port, [], "mark-42")
@@ -486,7 +486,7 @@ priv fn drive_local_terminal(port: u16, server: http.ServerHandle) -> LocalRepor
 
 /// Sends each of `sends`, where `await <token>` instead reads until the shell prints the token, and then reads until
 /// `want`. Returns everything it read.
-priv fn local_client(port: u16, sends: [str], want: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn local_client(port: u16, sends: [str], want: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dialed: Result<http.WsConn, http.WsConnError> = try dial(port, "/ws/terminals/local-1?cwd=%2Ftmp", TEST_ACCESS_KEY)
     let conn = match move dialed {
         .Ok(c) => c
@@ -510,7 +510,7 @@ priv fn local_client(port: u16, sends: [str], want: str) -> str needs { std.sys.
 }
 
 test "local terminal socket: input, resize, signal, and an immediate screen for a reconnecting client" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, agent.NodeTunnel.None, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc, agent.NodeTunnel.None, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, tls.Unaudited, crypto.Unaudited } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -603,7 +603,7 @@ priv fn attach_pty(
 }
 
 test "a replaced connection cannot close a stream of the new one, or answer a ping on it" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc } {
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer { std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() }) }
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)

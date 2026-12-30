@@ -29,7 +29,7 @@ test "reconnect backoff doubles from 500 ms to a 30 s ceiling with equal jitter"
 }
 
 test "dispatch_rpc serves node methods, confines paths, and reports bad calls" {
-    provide { std.sys.Host, NodeApiLive("/srv/falq-root", []) } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, NodeApiLive("/srv/falq-root", []) } {
         let stats = dispatch_rpc(realtime.TunnelRpcRequest { method: "sys.stats" })
         assert stats.ok && std.json.decode<store.SysStats>(stats.result_json)?.mem_total_kb > 0u64
         let diff = dispatch_rpc(realtime.TunnelRpcRequest { method: "scm.diff", params_json: "{\"a\":\"x\\n\",\"b\":\"y\\n\"}" })
@@ -389,7 +389,7 @@ priv fn wait_until_gone(pids: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Cloc
     false
 }
 
-priv fn run_node(port: u16, root: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, server: http.ServerHandle) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+priv fn run_node(port: u16, root: str, stop: std.sync.Shared<std.sync.Atomic<bool>>, server: http.ServerHandle) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc, tls.Tls } {
     defer server.shutdown()
     let cfg = ConnectConfig { url: "ws://127.0.0.1:${port}/api/v1/tunnel/ws", machine_id: "vps-1", token: "tok-1", root: root.clone() }
     let ran: Result<(), schedule.Error> = try run_connect(cfg, stop)
@@ -398,7 +398,7 @@ priv fn run_node(port: u16, root: str, stop: std.sync.Shared<std.sync.Atomic<boo
 
 /// Runs the real client against a primary playing `script` until the node redials, and returns what
 /// the primary saw. `.None` when either side failed.
-priv fn play(script: Script, root: str) -> Option<PrimaryLog> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+priv fn play(script: Script, root: str) -> Option<PrimaryLog> needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc, tls.Tls } fails { std.sys.IoError } {
     let log = std.sync.Shared.new_mutex<PrimaryLog>(PrimaryLog {})
     defer std.sync.Shared.release_mutex<PrimaryLog>(move log)
     let stop = std.sync.Shared.new_atomic<bool>(false)
@@ -419,7 +419,7 @@ priv fn play(script: Script, root: str) -> Option<PrimaryLog> needs { std.sys.Fs
 }
 
 test "run_connect multiplexes RPCs with a live PTY on one socket and redials after a drop" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
         let .Some(l) = play(.RpcAndPty, "")? else { assert false }
         assert l.connections == 2u64
         assert l.auth == "Bearer tok-1"
@@ -431,7 +431,7 @@ test "run_connect multiplexes RPCs with a live PTY on one socket and redials aft
 }
 
 test "run_connect pipes a process's stdio, kills process groups, and refuses a cwd outside the root" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("falq-node-proc")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.join("root")?
@@ -458,7 +458,7 @@ test "run_connect pipes a process's stdio, kills process groups, and refuses a c
 }
 
 test "a truncated CBOR frame ends the connection and the node redials" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
         let .Some(l) = play(.BadCbor, "")? else { assert false }
         assert l.proc.reply(ECHO) == .Some(realtime.TunnelRpcReply { ok: true })
         assert l.hung_up && l.connections == 2u64
@@ -466,7 +466,7 @@ test "a truncated CBOR frame ends the connection and the node redials" {
 }
 
 test "a text frame ends the connection unanswered and the node redials" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
         let .Some(l) = play(.TextFrame, "")? else { assert false }
         assert l.hung_up && l.connections == 2u64
     }
@@ -483,7 +483,7 @@ test "resolve_shell_candidates prefers SHELL and falls back to /bin/bash then /b
 }
 
 test "remote PTY open honors SHELL and falls back cleanly when SHELL is missing or nologin" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("falq-node-shell")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -515,7 +515,7 @@ test "remote PTY open honors SHELL and falls back cleanly when SHELL is missing 
 }
 
 test "closing a remote PTY or tearing down a session leaves zero nohup or trapped grandchildren" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("falq-node-zero-orphan")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -554,7 +554,7 @@ test "closing a remote PTY or tearing down a session leaves zero nohup or trappe
 }
 
 test "dropping the tunnel tears down remote PTYs and their nohup grandchildren with zero orphans" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.DnsLookup, pty.PtySys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("falq-node-disconnect")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let .Some(l) = play(.PtyDisconnect, tmp.path())? else { assert false }
@@ -613,7 +613,7 @@ priv fn wait_reap_proc(h: u64) -> bool needs { std.sys.Clock } {
 }
 
 test "poll_procs marks reaped children and never signals a reaped PID, while kill_proc pins the leader until SIGKILL" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("falq-node-reap-race")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
@@ -666,7 +666,7 @@ priv layer StopInThirdSleep(slept: std.sync.Shared<std.sync.Mutex<Vec<i64>>>, st
 }
 
 test "shutting down cuts the wait for the next redial short" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let stop = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic<bool>(move stop)
         let slept = std.sync.Shared.new_mutex<Vec<i64>>([])

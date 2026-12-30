@@ -31,7 +31,7 @@ priv fn request_token(req: http.Request) -> str {
 /// A valid token must also be meant for this node, or it is answered 403: its scope has to be
 /// `node` and its subject the primary or `machine_id`. With an empty `machine_id` only the
 /// primary's tokens pass, so one issued to another machine cannot be replayed here.
-priv fn refuse_request(req: http.Request, jwt_secret: str, insecure_no_auth: bool, machine_id: str) -> Option<http.Response> needs { std.sys.Clock } {
+priv fn refuse_request(req: http.Request, jwt_secret: str, insecure_no_auth: bool, machine_id: str) -> Option<http.Response> needs { std.sys.Clock, crypto.Crypto } {
     let path = std.text.from_utf8_slice(req.path()) ?? ""
     if path == "/node/v1/health" || (jwt_secret.is_empty() && insecure_no_auth) {
         return .None
@@ -50,7 +50,7 @@ priv fn refuse_request(req: http.Request, jwt_secret: str, insecure_no_auth: boo
 }
 
 /// [[refuse_request]] on a node without a machine id: only the primary's tokens pass.
-pub layer NodeAuthMiddlewareApp(jwt_secret: str, insecure_no_auth: bool): http.App needs { http.App, std.sys.Clock } {
+pub layer NodeAuthMiddlewareApp(jwt_secret: str, insecure_no_auth: bool): http.App needs { http.App, std.sys.Clock, crypto.Crypto } {
     fn handle(mut req: http.Request) -> http.Response {
         if refuse_request(req, jwt_secret, insecure_no_auth, "") is .Some(refusal) {
             return refusal
@@ -61,7 +61,7 @@ pub layer NodeAuthMiddlewareApp(jwt_secret: str, insecure_no_auth: bool): http.A
 }
 
 /// [[refuse_request]] on the node named `machine_id`: tokens issued to that machine pass too.
-pub layer NodeAuthMiddlewareApp.ForMachine(jwt_secret: str, insecure_no_auth: bool, machine_id: str): http.App needs { http.App, std.sys.Clock } {
+pub layer NodeAuthMiddlewareApp.ForMachine(jwt_secret: str, insecure_no_auth: bool, machine_id: str): http.App needs { http.App, std.sys.Clock, crypto.Crypto } {
     fn handle(mut req: http.Request) -> http.Response {
         if refuse_request(req, jwt_secret, insecure_no_auth, machine_id) is .Some(refusal) {
             return refusal

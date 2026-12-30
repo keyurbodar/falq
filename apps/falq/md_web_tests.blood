@@ -114,7 +114,7 @@ test "math, details and tables with blank lines in them stay whole, and what nev
 test "a document of half a megabyte is parsed in linear time" {
     let part = "## Part\n\nSome *text* with a [link][a] and `code`.\n\n```rs\nlet x = 1\n```\n\n- a\n- b\n\n[a]: /a\n\n<div>\n\n$$$$\nx\n$$$$\n\n</div>\n\n"
     let src = std.text.repeat(part, 5_000u64)
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let began = std.sys.Clock.now()
         let cut = md_split_chunks_native(src, 4096u64)
         assert_covers(src, cut)
@@ -243,7 +243,7 @@ priv layer TerminalStdio: std.sys.Stdio needs { std.sys.Stdio } {
 }
 
 test "styled output needs a terminal, no --raw and no NO_COLOR, and wraps at COLUMNS" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         for (vars, raw, styled, width) in [
             ([("HOME", "/"), ("PWD", "/")], false, true, 100u64),
             ([("NO_COLOR", ""), ("COLUMNS", "72")], false, true, 72u64),
@@ -293,7 +293,7 @@ test "a turn is styled as it comes, a step ends what was held back, and escapes 
 }
 
 test "falq ask styles an answer only for a terminal" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None } {
         let ask = AskRequest { prompt: "hi", model: "main/kimi" }
         let (_, plain) = ask_output(ask)?
         assert plain.starts_with("all\ndone\nusage: ")
@@ -305,7 +305,7 @@ test "falq ask styles an answer only for a terminal" {
 }
 
 test "falq skills read styles the body for a terminal, unless it is told not to" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-md-skill")?
         defer { let _ = try td.close() }
         std.sys.Fs.make_dir_all("${td.path()}/.falq/skills/demo")?
@@ -323,7 +323,7 @@ test "falq skills read styles the body for a terminal, unless it is told not to"
 }
 
 test "a stored plan carries its title, without the secrets in it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -352,7 +352,7 @@ test "a stored plan carries its title, without the secrets in it" {
 }
 
 test "shared pages, exports and Markdown files are served to who may have them, and nothing else" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -480,7 +480,7 @@ priv fn write_long_ago(path: str, text: str) needs { std.sys.Fs, std.sys.Process
 }
 
 test "an outline is read once for each version of a file, and at once after that" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-outline")?
         defer { let _ = try td.close() }
         let root = std.sys.Fs.resolve(td.path())?

@@ -140,7 +140,7 @@ priv fn collect_workspace_files(dir: str, limit: u64, filter: FileFilter) -> Vec
         return out
     }
     let root = if dir.is_empty() { "." } else { dir.clone() }
-    let opts = walk.Options.new([root.clone()])
+    let opts = walk.Options.new([std.path.OsPath.from_str(root)])
     opts.gitignore = .Always
     opts.excludes = [walk.Glob.parse("node_modules/"), walk.Glob.parse("target/"), walk.Glob.parse(".blood/")]
     let w = walk.Walk.new(opts)
@@ -148,11 +148,12 @@ priv fn collect_workspace_files(dir: str, limit: u64, filter: FileFilter) -> Vec
         if e.kind != .File || e.rel.is_empty() {
             continue
         }
-        let path = if root == "." { e.rel.clone() } else { "${root}/${e.rel}" }
+        let rel_s = std.text.from_utf8_lossy(e.rel.view_of())
+        let path = if root == "." { rel_s.clone() } else { "${root}/${rel_s}" }
         let keep = match filter {
             .All => true
             .Substring { needle } => path.contains(needle)
-            .Pattern { glob } => glob.matches(e.rel, .File)
+            .Pattern { glob } => glob.matches(rel_s, .File)
         }
         if keep {
             out.push(path)

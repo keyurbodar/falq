@@ -81,7 +81,7 @@ test "limit_recovery: parse_usage_limit_error detects Claude, Codex, Antigravity
 }
 
 test "limit_recovery: HTTP routes persist recovery, schedule/delete routine, toggle snooze, block on pending request, and override compaction" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

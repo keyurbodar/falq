@@ -43,7 +43,7 @@ priv fn run_status(ran: Result<bool, str>) -> u8 needs { std.sys.Stdio } {
 }
 
 /// `falq serve [port] [--web-dir <path>] [--cors-origin <origin>,...]`
-priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc } {
+priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, pty.PtySys, std.os.Libc, tls.Tls, crypto.Crypto } {
     let boot = match load_falq_boot_config("${cli_cwd()}/.env") {
         .Ok((b, _)) => b
         .Err(err) => {
@@ -107,7 +107,7 @@ priv fn run_serve(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, pty.PtySys, std.os.Libc, tls.Unaudited, crypto.Unaudited } {
         let args = std.os.args()
         let rest = if args.len() > 1u64 { args.slice(1u64, args.len()) } else { [] }
         if args.is_empty() {
@@ -116,8 +116,8 @@ pub fn main() -> u8 {
         match args[0] {
             "serve" => run_serve(rest.view_of())
             "ask" => run_cli_ask(rest.view_of())
-            "bench" => run_bench(if rest.is_empty() { "." } else { rest[0] })
-            "doctor" => run_doctor(cli_has_flag(rest.view_of(), "--json"))
+            "bench" => (try { provide { sql.sqlite.Memory } { run_bench(if rest.is_empty() { "." } else { rest[0] }) } }).ok() ?? 1u8
+            "doctor" => (try { provide { sql.sqlite.Memory } { run_doctor(cli_has_flag(rest.view_of(), "--json")) } }).ok() ?? 1u8
             "openapi" => cli_status(cli_print("${build_openapi_json()}\n"))
             "config" => run_cli_config(rest.view_of())
             "harnesses" => run_cli_harnesses(rest.view_of())
@@ -243,7 +243,7 @@ pub fn format_pair_offline_instructions(server_url: str, reason: str = "") -> st
 priv fn post_pair_create(
     server_url: str,
     label: str,
-) -> Option<(u16, str)> needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
+) -> Option<(u16, str)> needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let endpoint = "${server_url}/api/v1/pairing"
     let payload = std.json.encode(protocol.PairingCreateReq {
         label: label.clone(),
@@ -273,7 +273,7 @@ priv fn post_pair_create(
 
 /// `falq pair [--url <server_url>] [--label <label>] [--json]`: creates a single-use pairing token via the local server
 /// or prints clear `falq://pair?url=...&token=...` pairing instructions when offline.
-pub fn run_cli_pair(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns } {
+pub fn run_cli_pair(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let parsed = match parse_pair_cli_args(args) {
         .Ok(p) => p
         .Err(why) => {

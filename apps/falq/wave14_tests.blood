@@ -50,7 +50,7 @@ priv fn session_with(fx: FalqRuntime, left_ms: i64) -> str needs { store.FalqDb,
 }
 
 test "one bootstrap carries pull requests, t3.json and extensions, sets a session cookie, and never waits for the writer" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -135,7 +135,7 @@ test "one bootstrap carries pull requests, t3.json and extensions, sets a sessio
 }
 
 test "a session cookie opens a terminal's WebSocket, and a revoked one does not" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -171,7 +171,7 @@ test "a session cookie opens a terminal's WebSocket, and a revoked one does not"
 }
 
 test "one call looks at many paths of a project or its worktree, and an unchanged file is not sent again" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -244,7 +244,7 @@ test "one call looks at many paths of a project or its worktree, and an unchange
 }
 
 test "the page comes precompressed and names its first chunks, a new build shows at once, and sw.js is always checked" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -312,7 +312,7 @@ test "the page comes precompressed and names its first chunks, a new build shows
 }
 
 test "the interface of an extension is kept by the browser alone, and served from memory once read" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

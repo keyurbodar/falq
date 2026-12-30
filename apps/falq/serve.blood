@@ -262,7 +262,7 @@ priv fn routine_task(
 priv fn turn_worker_task(
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
     workers: u64,
-) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } {
     let fx = FalqRuntime.from_cell(cell)
     defer FalqRuntime.close(move fx)
     scope {
@@ -274,7 +274,7 @@ priv fn turn_worker_task(
     }
 }
 
-priv fn run_turn_workers(fx: FalqRuntime, workers: u64) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder } {
+priv fn run_turn_workers(fx: FalqRuntime, workers: u64) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.tasks.Tasks, http.Client, http.SseHub, agent.LiveFanout, agent.Llm, agent.ToolRunner, agent.NodeTunnel, agent.RemoteProcTransport, agent.AcpSessions, agent.AcpTerminalBridge, agent.McpTools, WebTools, agent.Embedder, crypto.Crypto } {
     std.tasks.parallel_for(workers) { _ =>
         fx.turns.work { job => execute_turn(fx, job) }
     }
@@ -413,7 +413,7 @@ priv layer FalqServeWorker(
     ext_host: std.sync.Shared<std.sync.Mutex<ExtHostState>>,
     access_key: str,
     jwt_secret: str,
-): http.WorkerHandler needs { store.FalqDb, FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools } {
+): http.WorkerHandler needs { store.FalqDb, FalqApi, FalqOpsApi, FalqWebApi, FalqScmApi, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.SseHub, agent.LiveFanout, agent.AcpSessions, agent.McpTools, crypto.Crypto } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         provide { FalqCombinedApp } {
             .Reply(handle_falq_ext_request(cell, ext_host, access_key, jwt_secret, mut req))
@@ -698,21 +698,21 @@ priv const MAX_PEM_BYTES: u64 = 1_048_576u64
 
 /// Loads a PEM certificate chain and its private key for TLS 1.3. Fails when either cannot be read or parsed, or when
 /// they do not belong together.
-pub fn load_server_tls_config(cert_path: str, key_path: str) -> tls.TlsServer needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn load_server_tls_config(cert_path: str, key_path: str) -> tls.Server needs { std.sys.Fs, tls.Tls } fails { std.sys.IoError } {
     let chain = std.sys.Fs.read_regular_bounded(cert_path, MAX_PEM_BYTES)?
     let key = std.sys.Fs.read_regular_bounded(key_path, MAX_PEM_BYTES)?
     defer std.crypto.Wipe.wipe_in_place(mut key)
     try {
         let identity = tls.ServerIdentity.from_pem(chain.view_of(), key.view_of(), [])?
         // Clients that name a host get this certificate as well; whether it covers the name is theirs to judge.
-        tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], fallback: .Some(0u64), alpn: ["http/1.1"] })?
+        tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0u64), alpn: ["http/1.1"] })?
     } catch {
-        err => fail std.sys.IoError { kind: .Invalid, path: "tls certificate ${cert_path} with key ${key_path}: ${std.text.show(err)}" }
+        _ => fail std.sys.IoError { kind: .Invalid, path: "tls certificate ${cert_path} with key ${key_path}" }
     }
 }
 
-priv fn release_tls(move server: Option<tls.TlsServer>) {
-    if move server is .Some(t) { t.close() }
+priv fn release_tls(move server: Option<tls.Server>) needs { tls.Tls } {
+    if move server is .Some(t) { tls.Tls.close_server(move t) }
 }
 
 /// Serves HTTP, SSE and WebSocket traffic until SIGTERM or SIGINT, then drains.
@@ -720,7 +720,7 @@ pub fn serve_falq(
     settings: ServeSettings,
     shared: store.Store,
     quic_cfg: Option<QuicTunnelServerConfig> = .None,
-) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     let tls_files = tls_paths(std.os.args().view_of())?
     // Held only to block the signals before any thread starts, so that `stop_on_signal` alone sees them.
     let signals = std.sys.Signals.open([.Term, .Int])?
@@ -735,7 +735,7 @@ pub fn ask_falq(
     shared: store.Store,
     secrets_db: store.Store,
     ask: AskRequest,
-) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     run_falq(settings, shared, secrets_db, .Some(ask.clone()), .None, .None)?
 }
 
@@ -783,7 +783,7 @@ priv fn run_falq(
     ask: Option<AskRequest>,
     tls_files: Option<(str, str)>,
     quic_cfg: Option<QuicTunnelServerConfig>,
-) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, http.WorkerLimitExceeded } {
+) -> bool needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, pty.PtySys, std.os.Libc, std.tasks.Tasks, tls.Tls, crypto.Crypto } fails { std.sys.IoError, http.WorkerLimitExceeded } {
     let secure = tls_files is .Some(_)
     let otlp = OtlpSettings.from_env()
     let inotify_ok = check_linux_inotify_ready()
@@ -873,7 +873,7 @@ priv fn run_falq(
         let (srv, server) = http.BoundServer.bind(http.ServerConfig { port: settings.port, tick_ms: .Some(1000u64), config: HTTP_LIMITS })?
         defer { server.release() }
         // Nothing is accepted before `run`, so a bad certificate never leads to an answer in the clear.
-        let tls_server: Option<tls.TlsServer> = if tls_files is .Some((cert, key)) {
+        let tls_server: Option<tls.Server> = if tls_files is .Some((cert, key)) {
             match move (try load_server_tls_config(cert, key)) {
                 .Ok(loaded) => .Some(move loaded)
                 .Err(e) => {
@@ -1024,7 +1024,7 @@ priv fn run_falq(
                             .Ok(())
                         } catch {
                             std.sys.IoError { path, .. } => .Err("io error ${path}")
-                            err => .Err(std.text.show(err))
+                            _ => .Err("route conflict")
                         }
                     }
                     fx.turns.stop()
@@ -1092,7 +1092,7 @@ pub struct AskRequest {
 pub struct AskText {
     pub width: u64
     pub renderer: md.Renderer
-    pub out: md.Out
+    pub out: Vec<u8>
     /// Whether the renderer took text since it last ended.
     pub has_text: bool = false
     /// Whether any rendered bytes were actually emitted since the last flush.
@@ -1102,7 +1102,7 @@ pub struct AskText {
 }
 
 pub fn AskText.new(width: u64) -> AskText {
-    AskText { width: width, renderer: md.Renderer.ansi(width, .Gfm), out: md.Out.new(4096u64) }
+    AskText { width: width, renderer: md.Renderer.ansi(width, .Gfm), out: Vec.with_capacity<u8>(4096u64) }
 }
 
 pub fn AskText.print_out(mut t: AskText) needs { std.sys.Stdio } {

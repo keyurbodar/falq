@@ -62,7 +62,7 @@ test "formulas together stay under their limit, and those over it are shown as t
 }
 
 test "a batch of Markdown is rendered in order, each on its own, with formulas, languages and no script" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -115,7 +115,7 @@ test "a batch of Markdown is rendered in order, each on its own, with formulas, 
 }
 
 test "threads of every kind come by whole turns, and the work left out comes back word for word" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -200,7 +200,7 @@ test "threads of every kind come by whole turns, and the work left out comes bac
 }
 
 test "the work of a turn that runs is read anew, names its blobs, and is forgotten with its thread" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -282,7 +282,7 @@ priv fn boot_of(page: str) -> str {
 }
 
 test "the page of someone signed in brings the bootstrap along, is never kept, and stays static for others" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -383,7 +383,7 @@ priv fn pdf_of(texts: [str]) -> Vec<u8> {
 }
 
 test "a PDF tells its pages and where a text is, and gives out one page at a time" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -480,7 +480,7 @@ priv fn zip_with(files: [(str, str)]) -> Vec<u8> fails { zip.Error } {
 }
 
 test "documents of offices and books become plain HTML with headings and sheets, and never a script of their own" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -631,7 +631,7 @@ priv const PARQUET_HEX: str = "5041523100000000000000000000000000000000000000000
 priv const ELF_HEX: str = "7f454c4602010100000000000000000002003e00010000000010400000000000000000000000000068000000000000000000000040000000000040000300020090909090909090909090909090909090002e74657874002e73687374727461620000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000001000000060000000000000000104000000000004000000000000000100000000000000000000000000000000100000000000000000000000000000007000000030000000000000000000000000000000000000050000000000000001100000000000000000000000000000001000000000000000000000000000000"
 
 test "a Parquet file tells its columns, and a program what it is made of" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -683,7 +683,7 @@ test "a Parquet file tells its columns, and a program what it is made of" {
 }
 
 test "drawings get thumbnails, and attached pictures come smaller when asked" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -745,7 +745,7 @@ test "drawings get thumbnails, and attached pictures come smaller when asked" {
 }
 
 test "a source file tells what it declares" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

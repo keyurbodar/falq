@@ -35,7 +35,7 @@ priv fn check(name: str, status: str, core: bool, detail: str) -> DoctorCheck {
 }
 
 /// Opens the configured SQLite file via Blood's `sql.sqlite.Open(readers: 2u64)` WAL pool and confirms WAL journaling.
-priv fn doctor_db(db_path: str) -> DoctorCheck needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn doctor_db(db_path: str) -> DoctorCheck needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     try {
         provide { sql.sqlite.Open(db_path.clone(), sql.sqlite.OpenOptions { readers: 2u64, busy_ms: 5_000u64, trusted: true }) } {
             let db_pool = store.falq_db_pool_new()
@@ -86,7 +86,7 @@ priv fn doctor_harnesses(cfg: store.Config) -> Vec<agent.HarnessProbeResult> nee
     out
 }
 
-priv fn doctor_report() -> DoctorReport needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+priv fn doctor_report() -> DoctorReport needs { sql.Db, sql.sqlite.Sqlite, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let checks: Vec<DoctorCheck> = []
     let cfg_path = falq_config_path()
     let user_path = "${cli_home()}/.falq/config.toml"
@@ -179,7 +179,7 @@ priv fn render_doctor(r: DoctorReport) -> str {
     out
 }
 
-priv fn run_doctor(as_json: bool) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+priv fn run_doctor(as_json: bool) -> u8 needs { sql.Db, sql.sqlite.Sqlite, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let r = doctor_report()
     let text = if as_json { "${std.json.encode(r)}\n" } else { render_doctor(r) }
     if (try std.sys.Stdio.write_out(text)).is_err() {

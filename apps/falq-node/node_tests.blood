@@ -1,7 +1,7 @@
 namespace falq_node
 
 test "falq-node serves health, diff, and remote tool execution (bash) over zero-socket Loopback" {
-    provide { std.sys.Host, NodeApiLive("", []), NodeApi.Http.App, http.Call.Loopback } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, NodeApiLive("", []), NodeApi.Http.App, http.Call.Loopback } {
         let h_resp = http.Call.execute(http.ClientRequest.get("http://local/node/v1/health"))?
         assert h_resp.status == 200u16
         let h = std.json.decode<NodeHealth>(std.text.from_utf8_slice(h_resp.body.view_of()) ?? "")?
@@ -33,7 +33,7 @@ test "falq-node serves health, diff, and remote tool execution (bash) over zero-
 
 
 test "NodeAuthMiddlewareApp rejects unauthenticated tool/exec (401) and accepts valid HS256 JWT (200)" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let secret = "node-test-hs256-secret-32-bytes!"
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         let valid_jwt = store.mint_falq_jwt(secret, "falq-primary", "node", now_sec, 300i64)?
@@ -78,7 +78,7 @@ priv fn statuses(token: str) -> (u16, u16, u16) needs { http.Call } fails { http
 }
 
 test "NodeAuthMiddlewareApp fails closed without a secret unless --insecure-no-auth is given" {
-    provide { std.sys.Host, NodeApiLive("", []), NodeApi.Http.App } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, NodeApiLive("", []), NodeApi.Http.App } {
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         let forged = store.mint_falq_jwt("some-other-secret-32-bytes-long!", "falq-primary", "node", now_sec, 300i64)?
         provide { NodeAuthMiddlewareApp("", false) } {
@@ -99,7 +99,7 @@ priv fn run_tool(name: str, args_json: str) -> ToolExecReply needs { NodeApi } {
 }
 
 test "file endpoints and tools refuse symlink, prefix and '..' escapes from the node root" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("falq-node-root")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.join("root")?
@@ -161,7 +161,7 @@ test "file endpoints and tools refuse symlink, prefix and '..' escapes from the 
 }
 
 test "tool_exec bash does not see the daemon's secrets" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         provide { NodeApiLive("", agent.sanitized_child_env()) } {
             let out = run_tool("bash", "{\"command\":\"env\"}").output
             assert out.contains("PATH=") && out.contains("HOME=") && foreign_env_names(out).is_empty()
@@ -194,7 +194,7 @@ test "resolve_node_token prefers --token-file, then FALQ_NODE_TOKEN, then argv" 
 }
 
 test "NodeAuthMiddlewareApp accepts only node-scoped tokens of the primary or this machine" {
-    provide { std.sys.Host, NodeApiLive("", []), NodeApi.Http.App } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, NodeApiLive("", []), NodeApi.Http.App } {
         let secret = "node-test-hs256-secret-32-bytes!"
         let now_sec = std.sys.Clock.wall().ns / 1000000000i64
         // Subject, scope, status on a node named vps-1, status on a node without a machine id.
@@ -289,7 +289,7 @@ priv fn https_status(url: str, token: str) -> u16 needs { http.Call } fails { ht
 }
 
 test "falq-node serves its authenticated API over TLS 1.3 to a client that trusts the issuer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("falq-node-tls")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let cfg = NodeTlsConfig { cert_pem_path: tmp.join("cert.pem")?, key_pem_path: tmp.join("key.pem")? }
@@ -302,7 +302,7 @@ test "falq-node serves its authenticated API over TLS 1.3 to a client that trust
         let (bound, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
         defer http.ServerHandle.release(move handle)
         let port = bound.port()
-        let opened: Result<tls.TlsServer, NodeTlsError> = try open_node_tls(cfg)
+        let opened: Result<tls.Server, NodeTlsError> = try open_node_tls(cfg)
         let .Ok(server) = move opened else {
             http.BoundServer.close(move bound)
             assert false
@@ -334,7 +334,7 @@ test "falq-node serves its authenticated API over TLS 1.3 to a client that trust
 }
 
 test "archive and ast stay inside the node root, whichever argument tries to leave it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let tmp = std.r#test.TempDir.with_prefix("falq-node-archive")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.join("root")?

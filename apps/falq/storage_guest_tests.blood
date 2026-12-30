@@ -97,7 +97,7 @@ test "parse_pi_models_response parses get_available_models with contextWindow an
 }
 
 test "guest share lifecycle enforces public token auth, redaction, comment toggle, dismiss, and revoke" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -178,7 +178,7 @@ test "guest share lifecycle enforces public token auth, redaction, comment toggl
 }
 
 test "conversation-only rewind and storage stats/reclaim routes work end to end" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -255,7 +255,7 @@ test "conversation-only rewind and storage stats/reclaim routes work end to end"
 }
 
 test "guests see only what was said, and a share limits its own comments, lifetime and expiry" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -332,7 +332,7 @@ priv fn pruned_at(fx: FalqRuntime, last: std.sync.Atomic<u64>, now: u64) -> u64 
 }
 
 test "storage is pruned every interval but not at the first look, and never when the interval is 0" {
-    provide { std.sys.Host, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

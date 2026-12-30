@@ -25,7 +25,7 @@ priv fn served_as(srv: http.TestServer, path: str) -> (str, str) needs { http.Ex
 }
 
 test "only a page that html_render made runs its scripts, whatever an upload or a request says" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -84,7 +84,7 @@ test "only a page that html_render made runs its scripts, whatever an upload or 
 }
 
 test "html_render refuses what is no page, is there for every harness, and asks nobody" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.McpTools.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -182,7 +182,7 @@ while IFS= read -r line; do :; done
 "##
 
 test "a probe learns the commands of Claude and Pi, a turn learns new ones, and the first page has them all" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -261,7 +261,7 @@ priv fn catalog_of(srv: http.TestServer, query: str) -> http.TestRes needs { htt
 }
 
 test "the catalog has the skills of a project and of its person with their files, and Claude the commands of the project" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -339,7 +339,7 @@ priv layer QuietEvents: agent.EventSink {
 // ---- files ----
 
 test "the whole tree of a large project comes from one index, which search uses too and a change ends" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-index")?
         defer { let _ = try td.close() }
         let root = std.sys.Fs.resolve(td.path())?
@@ -422,7 +422,7 @@ test "work in one project leaves what is cached of another" {
 priv fn marked(entries: Vec<WorkspaceEntry>) -> str { std.text.join(["${e.path}${if e.ignored { "!" } else { "" }}" for e in entries], " ") }
 
 test "one level of a directory shows and marks what git ignores, and many directories come in one answer" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -487,7 +487,7 @@ priv fn standby_dir(terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState
 }
 
 test "a shell waits for the first terminal where the latest thread works, and is replaced once it is taken" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -535,7 +535,7 @@ priv fn name_scratch(db: store.Store, made: store.ProjectRow, name: str) -> bool
 }
 
 test "the project of threads without one is called No project, unless a person named it" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

@@ -155,7 +155,7 @@ test "github_issues: JSON parsers for issues, PR guide, PR stack, and repo looku
 }
 
 test "github_issues: full route dispatch for issues CRUD, comments, reactions, templates, and linked threads" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -306,7 +306,7 @@ test "github_issues: full route dispatch for issues CRUD, comments, reactions, t
 }
 
 test "github_issues: PR review guide head_sha caching, PR artifacts with failed logs, and PR stack" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -377,7 +377,7 @@ test "github_issues: PR review guide head_sha caching, PR artifacts with failed 
 }
 
 test "github_issues: repo lookup, publish, star GET/POST, and unknown route passthrough" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -476,7 +476,7 @@ test "github_issues: ETag 200 store -> 304 Not Modified cache hit without data l
     assert !should_use_github_direct_fast_path("ghe.corp.internal", "gho_token")
 
     // 3. End-to-end ETag 200 -> 304 hit via fake curl + Enterprise fallback to fake gh.
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

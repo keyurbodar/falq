@@ -26,7 +26,7 @@ priv fn lineage_of(fx: FalqRuntime, id: str) -> store.ThreadLineage needs { stor
 priv fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1u64 }
 
 test "a task is a thread of its own under its parent, and its record outlives it" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -62,7 +62,7 @@ test "a task is a thread of its own under its parent, and its record outlives it
 }
 
 test "a cohort wakes its parent once when all of it has ended, and `always` for each task" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -99,7 +99,7 @@ test "a cohort wakes its parent once when all of it has ended, and `always` for 
 }
 
 test "a result the parent has read wakes it no more" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -136,7 +136,7 @@ test "a result the parent has read wakes it no more" {
 }
 
 test "a task never gets more access than its caller" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -172,7 +172,7 @@ test "a task never gets more access than its caller" {
 }
 
 test "aborting or deleting a thread cancels every task below it and wakes nobody" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -203,7 +203,7 @@ test "aborting or deleting a thread cancels every task below it and wakes nobody
 }
 
 test "mode wait answers with the result, which then comes no second time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -235,7 +235,7 @@ test "mode wait answers with the result, which then comes no second time" {
 }
 
 test "a wait that runs out leaves the task running, and its result arrives as a message" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -258,7 +258,7 @@ test "a wait that runs out leaves the task running, and its result arrives as a 
 }
 
 test "a task that ended can be given more to do in the same thread" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -287,7 +287,7 @@ test "a task that ended can be given more to do in the same thread" {
 }
 
 test "after a restart a result nobody heard of is delivered, and a lost task is reported as failed" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -321,7 +321,7 @@ test "after a restart a result nobody heard of is delivered, and a lost task is 
 }
 
 test "merge_back patch puts a task's files into the caller's directory, and branch commits them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -356,7 +356,7 @@ test "merge_back patch puts a task's files into the caller's directory, and bran
 }
 
 test "an external harness reaches the tools over MCP only while its thread has a turn, and within its limits" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -403,7 +403,7 @@ test "an external harness reaches the tools over MCP only while its thread has a
 }
 
 test "threads can be read, steered and interrupted, but not against the limits of the caller" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -440,7 +440,7 @@ test "threads can be read, steered and interrupted, but not against the limits o
 }
 
 test "two threads may use the same op id, and a turn's tools work in its thread's directory" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -471,7 +471,7 @@ test "two threads may use the same op id, and a turn's tools work in its thread'
 }
 
 test "the timeline keeps what a turn said and did, also when it failed, and usage of a failed turn counts" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -496,7 +496,7 @@ test "the timeline keeps what a turn said and did, also when it failed, and usag
 }
 
 test "a card that waits for a person is listed until it is answered" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -538,7 +538,7 @@ priv fn target_error(fx: FalqRuntime, harness: str, model: str, is_remote: bool 
 }
 
 test "a task is refused a harness that is not there, a model it lacks, and a provider without a key" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -584,7 +584,7 @@ test "a task is refused a harness that is not there, a model it lacks, and a pro
 }
 
 test "events of a task name its harness, model and title" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

@@ -1541,7 +1541,7 @@ pub fn install_extension_from_source(source: str, home: str, allow_private_ips: 
         }
         let url = guard_download_url(source, allow_private_ips)?
         let file = std.path.file_name(url.path) ?? ""
-        let name = if file.ends_with(LUA_SUFFIX) { file } else { "" }
+        let name = if file.ends_with(LUA_SUFFIX) { file.clone() } else { "" }
         for suffix in DOWNLOAD_ARCHIVES {
             if name.is_empty() && std.text.ascii_lower_str(file).ends_with(suffix) {
                 name = "archive${suffix}"

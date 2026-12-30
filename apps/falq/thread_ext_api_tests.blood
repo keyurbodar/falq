@@ -31,7 +31,7 @@ priv fn wave2_test_events(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubStat
 }
 
 test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink, tool-overrides, auto-settle, session detach)" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -172,7 +172,7 @@ test "wave2: thread RPCs (feedback, handoff, mcp-app-context, issues link/unlink
 }
 
 test "wave2: GET /api/v1/mcp/discovered and GET /api/v1/mcp/icons scan configs without leaking secrets" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -255,7 +255,7 @@ test "wave2: GET /api/v1/mcp/discovered and GET /api/v1/mcp/icons scan configs w
 }
 
 test "wave2: webhook deliveries recording, bounded history, single fetch, and token rotation" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -338,7 +338,7 @@ test "wave2: webhook deliveries recording, bounded history, single fetch, and to
 }
 
 test "wave2: worktrees layout approve and custom harnesses upsert/delete" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, agent.AcpSessions.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -394,7 +394,7 @@ test "wave2: worktrees layout approve and custom harnesses upsert/delete" {
 }
 
 test "wave2 github: PR cache list-stats, filter-options, and report-state run with zero GitHub API calls" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

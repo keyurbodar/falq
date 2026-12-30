@@ -1328,26 +1328,24 @@ priv fn ul_extract_opencode_key_value(raw: str) -> str {
     trimmed
 }
 
-priv fn ul_read_opencode_db_key(db_path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn ul_read_opencode_db_key(db_path: str) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     if !(std.sys.Fs.exists(db_path) ?? false) { return "" }
-    let queried: Result<sql.BatchOut, sql.Error> = try {
-        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
-            sql.Db.run(
-                .Auto,
-                .Query,
-                "SELECT value FROM credential WHERE integration_id IN ('opencode','opencode-go') LIMIT 1",
-                [],
-                0u64,
-            )?
-        }
+    let queried: Result<(sql.BatchOut, i64), sql.Error> = try {
+        store.FalqDb.run_file(
+            db_path,
+            .Query,
+            "SELECT value FROM credential WHERE integration_id IN ('opencode','opencode-go') LIMIT 1",
+            [],
+            false,
+        )?
     }
-    let .Ok(.Rows { rows: rs }) = queried else { return "" }
+    let .Ok((.Rows { rows: rs }, _)) = queried else { return "" }
     if rs.items.is_empty() || rs.items[0].vals.is_empty() { return "" }
     let raw = store.val_text(rs.items[0].vals[0])
     ul_extract_opencode_key_value(raw)
 }
 
-priv fn ul_resolve_opencode_key(home_dir: str, env: [str]) -> str needs { std.sys.Fs, std.sys.Clock } {
+priv fn ul_resolve_opencode_key(home_dir: str, env: [str]) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
     let xdg = ul_resolve_xdg_data_home(home_dir, env)
     if !xdg.is_empty() {
         let db_key = ul_read_opencode_db_key(std.path.join(xdg, "opencode/opencode.db"))
@@ -1386,14 +1384,14 @@ priv fn ul_decode_opencode_http(res: Result<(u16, str), str>, checked_at: str, n
     }
 }
 
-priv fn ul_probe_opencode(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Clock, http.Client } {
+priv fn ul_probe_opencode(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { store.FalqDb, std.sys.Fs, std.sys.Clock, http.Client } {
     let key = ul_resolve_opencode_key(home_dir, env)
     if key.is_empty() { return ul_unavailable(checked_at, "unsupported") }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${key}"), ("User-Agent", "falq")]
     ul_decode_opencode_http(ul_http_get_client(UL_OPENCODE_USAGE_URL, headers.view_of()), checked_at, now_ms)
 }
 
-priv fn ul_probe_opencode_live(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+priv fn ul_probe_opencode_live(home_dir: str, env: [str], checked_at: str, now_ms: i64) -> ProviderUsageLimitsWire needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let key = ul_resolve_opencode_key(home_dir, env)
     if key.is_empty() { return ul_unavailable(checked_at, "unsupported") }
     let headers: Vec<(str, str)> = [("Authorization", "Bearer ${key}"), ("User-Agent", "falq")]

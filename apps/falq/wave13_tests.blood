@@ -27,7 +27,7 @@ priv layer SettleWatch(repo: str, seen: std.sync.Shared<std.sync.Mutex<Vec<str>>
 }
 
 test "both topics hear a turn start and settle, with when it ended, which is what the thread's row says too" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -57,7 +57,7 @@ test "both topics hear a turn start and settle, with when it ended, which is wha
 }
 
 test "the answer of a turn in plan mode is a proposed plan, and the next plain turn ends it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -91,7 +91,7 @@ test "the answer of a turn in plan mode is a proposed plan, and the next plain t
 }
 
 test "a turn has settled before the state of its worktree is recorded, and the next turn waits for the record" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -150,7 +150,7 @@ priv fn waits_are_told(fx: FalqRuntime) -> bool needs { std.sys.Clock, http.SseH
 }
 
 test "a request that a person answered, and a wait for another thread, are over for every client" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -185,7 +185,7 @@ test "a request that a person answered, and a wait for another thread, are over 
 }
 
 test "one bootstrap answers what a client needed a request each for, and an older page of a thread only its items" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -260,7 +260,7 @@ test "one bootstrap answers what a client needed a request each for, and an olde
 }
 
 test "a server is ended only when it listens there, and never along with falq or a terminal" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -291,7 +291,7 @@ test "a server is ended only when it listens there, and never along with falq or
 }
 
 test "a thread without a project works in a folder of its own, which goes with it or becomes a project" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

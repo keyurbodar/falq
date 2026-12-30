@@ -74,7 +74,7 @@ priv fn header_of(res: http.TestRes, name: str) -> str {
 priv fn asset(path: str, accept: str) -> http.TestReq { http.TestReq.get(path).header("Accept-Encoding", accept) }
 
 test "hashed assets are immutable, negotiate their encoding and revalidate each one apart" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -145,7 +145,7 @@ test "hashed assets are immutable, negotiate their encoding and revalidate each 
 }
 
 test "files too big for the memory cache keep their encoding, type and validators" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -200,7 +200,7 @@ test "files too big for the memory cache keep their encoding, type and validator
 }
 
 test "app routes give the page without a token, while the API keeps its own answers and its bearer check" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -262,7 +262,7 @@ test "app routes give the page without a token, while the API keeps its own answ
 }
 
 test "without a web app everything goes to the API, and a wrong directory says so" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -301,7 +301,7 @@ test "without a web app everything goes to the API, and a wrong directory says s
 }
 
 test "no path, however encoded, and no symlink reaches outside the web app" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -341,7 +341,7 @@ test "no path, however encoded, and no symlink reaches outside the web app" {
 }
 
 test "the page and its files spend no limit once they are in memory, and everything else does" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -405,7 +405,7 @@ test "configured origins may call the API and open its socket, and none may by d
     let parsed = CorsOrigins.parse(" http://127.0.0.1:5733 ,http://localhost:5733,*,null,https://a.b/path,HTTP://X,https://,")
     assert std.text.join(parsed.allowed, " ") == "http://127.0.0.1:5733 http://localhost:5733"
     assert std.text.join(parsed.invalid, " ") == "* null https://a.b/path HTTP://X https://"
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -458,7 +458,7 @@ test "configured origins may call the API and open its socket, and none may by d
 }
 
 test "large text replies are gzipped for clients that take it, from the reactor and from workers" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -496,7 +496,7 @@ test "large text replies are gzipped for clients that take it, from the reactor 
 }
 
 test "the web app and its origins are named by flag, then by environment, and an empty name turns them off" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("FALQ_WEB_DIR", "/env"), ("FALQ_CORS_ORIGIN", DEV_ORIGIN)])?) } {
             assert web_dir_setting([]) == "/env" && cors_origin_setting([]) == DEV_ORIGIN
             assert web_dir_setting(["4243", "--web-dir", "/flag"]) == "/flag" && web_dir_setting(["--web-dir=/flag"]) == "/flag"

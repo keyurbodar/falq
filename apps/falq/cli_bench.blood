@@ -2,7 +2,7 @@
 namespace falq
 
 /// `falq bench [DIR]`: in-process micro benchmarks (`git_summary` runs on `repo_dir`), then the macro ones.
-priv fn run_bench(repo_dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_bench(repo_dir: str) -> u8 needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, crypto.Crypto } {
     let t_all = std.sys.Clock.wall().ns
     let ok_bench = try {
         provide { sql.sqlite.Memory } {
@@ -302,7 +302,7 @@ priv fn bench_store_ops(mut db: store.Store, mut out: str) needs { store.FalqDb,
 }
 
 /// Macros 2 and 4 against a temporary file-backed WAL database.
-priv fn bench_sqlite(mut out: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+priv fn bench_sqlite(mut out: str) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let path = "${tmp}/falq-bench-${now_ns()}.db"
     defer {
@@ -350,7 +350,7 @@ priv fn bench_sqlite(mut out: str) needs { std.sys.Fs, std.sys.Env, std.sys.Cloc
     let _ = res
 }
 
-priv fn run_macro_benches() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_macro_benches() -> str needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let out = "BENCH_MACRO (temp WAL db, list_threads(20) reads for M2):\n"
     bench_vector_recall(mut out)
     bench_sqlite(mut out)

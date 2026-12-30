@@ -97,7 +97,7 @@ priv fn stats_of(srv: http.TestServer, body: GitDirRequest) -> Vec<str> needs { 
 }
 
 test "a diff of uncommitted changes names its files, and both sides of each can be read" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -187,7 +187,7 @@ test "a diff of uncommitted changes names its files, and both sides of each can 
 }
 
 test "a file comes with its tokens when asked, and in windows with the lines that hold a text" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -276,7 +276,7 @@ test "a search in a thread tells the item, the turn, and every place in it" {
     assert query_places("Foo foo FOObar", "foo") == [0u64, 4u64, 8u64] && query_places("aaaa", "aa") == [0u64, 2u64]
     assert query_places("the red and the blue", "blue red") == [4u64, 16u64] && query_places("x", " ").is_empty()
     assert query_places("ÄÖ äö", "äö") == [0u64, 5u64]
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -335,7 +335,7 @@ test "a search in a thread tells the item, the turn, and every place in it" {
 }
 
 test "one request answers all that a page about a pull request shows" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -388,7 +388,7 @@ test "one request answers all that a page about a pull request shows" {
 }
 
 test "the view of a pull request has a route of its own beside the operations" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -449,7 +449,7 @@ test "the checks of a pull request somebody looks at are read again, and clients
         let long = checks_delay_ms(settled, 500u64, word)
         assert long >= 150_000i64 && long <= 300_000i64
     }
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

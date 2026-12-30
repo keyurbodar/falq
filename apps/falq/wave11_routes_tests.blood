@@ -20,7 +20,7 @@ priv fn stored_project(db: store.Store, id: str) -> Option<store.ProjectRow> nee
 }
 
 test "bootstrap says where each thread comes from, and where projects and scratch threads go" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -85,7 +85,7 @@ test "bootstrap says where each thread comes from, and where projects and scratc
 }
 
 test "a snapshot has the end of a thread and all around it, and pages back without a gap" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -194,7 +194,7 @@ test "a snapshot has the end of a thread and all around it, and pages back witho
 }
 
 test "a snapshot counts the lines of a turn from its worktree checkpoints, and stops at 4 MiB of text" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -261,7 +261,7 @@ test "a snapshot counts the lines of a turn from its worktree checkpoints, and s
 }
 
 test "create-new makes a repository in a new directory only, and the scratch project is made once" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -348,7 +348,7 @@ test "only the URLs of other machines are cloned, and none names an option, a he
 }
 
 test "a clone goes on in the background, becomes a project, and leaves nothing when it fails or is cancelled" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -436,7 +436,7 @@ test "a clone goes on in the background, becomes a project, and leaves nothing w
 }
 
 test "cancelling a clone ends its git at once" {
-    provide { std.sys.Host, agent.NoopProcessTracker } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, agent.NoopProcessTracker } {
         let clones = std.sync.Shared.new_mutex<Vec<CloneJob>>([CloneJob { id: "c", url: "", path: "", name: "", is_running: true }])
         defer { std.sync.Shared.release_mutex<Vec<CloneJob>>(move clones) }
         let stop = std.sync.Shared.new_atomic<bool>(false)
@@ -457,7 +457,7 @@ test "cancelling a clone ends its git at once" {
 }
 
 test "a file opens at its line in an editor of the list, which gets it as one argument" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -524,7 +524,7 @@ test "a file opens at its line in an editor of the list, which gets it as one ar
 }
 
 test "ignored files and metadata are those of the project alone, and nothing outside it is told" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

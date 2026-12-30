@@ -30,10 +30,10 @@ priv fn below(base: str, rel: str) -> str {
 
 /// A walk below `dir` that leaves out what `.gitignore` and its like name, `.git`, and the directories `noise`.
 priv fn walk_below(dir: str, depth: u64, noise: Vec<str>) -> walk.Walk {
-    let opts = walk.Options.new([dir.clone()])
+    let opts = walk.Options.new([std.path.OsPath.from_str(dir)])
     opts.gitignore = .Always
     opts.hidden = true
-    opts.max_depth = depth
+    opts.max_depth = .Some(depth)
     opts.excludes = [walk.Glob.parse("${name}/") for name in noise]
     walk.Walk.new(opts)
 }
@@ -74,12 +74,14 @@ priv fn build_index(dir: str, generation: u64, stamp: str, now: u64) -> FileInde
     let w = walk_below(dir, 0u64, index_noise_dirs())
     while w.next() is .Some(e) {
         if e.rel.is_empty() { continue }
+        let rel_s = std.text.from_utf8_lossy(e.rel.view_of())
+        let name_s = std.text.from_utf8_lossy(e.name.view_of())
         if e.kind == .File {
             if out.files.len() >= MAX_INDEXED_FILES {
                 out.truncated = true
                 return out
             }
-            out.files.push(e.rel.clone())
+            out.files.push(rel_s.clone())
         } else {
             // A file further on may still count.
             if dirs >= MAX_INDEXED_DIRS {
@@ -88,7 +90,7 @@ priv fn build_index(dir: str, generation: u64, stamp: str, now: u64) -> FileInde
             }
             dirs += 1u64
         }
-        out.entries.push(WorkspaceEntry { name: e.name, kind: walk_kind(e.kind), path: e.rel })
+        out.entries.push(WorkspaceEntry { name: name_s, kind: walk_kind(e.kind), path: rel_s })
     }
     out
 }
@@ -195,7 +197,7 @@ priv fn kept_names(dir: str) -> Set<str> needs { std.sys.Fs } {
     let out: Set<str> = Set.new()
     let w = walk_below(dir, 1u64, [])
     while w.next() is .Some(e) {
-        if !e.rel.is_empty() { let _ = out.insert(e.name) }
+        if !e.rel.is_empty() { let _ = out.insert(std.text.from_utf8_lossy(e.name.view_of())) }
     }
     out
 }
@@ -231,7 +233,7 @@ priv fn list_entries(at: ProjectPath, limit: u64, depth: u64) -> WorkspaceEntrie
             out.truncated = true
             break
         }
-        out.entries.push(WorkspaceEntry { name: e.name, path: below(base, e.rel), kind: walk_kind(e.kind) })
+        out.entries.push(WorkspaceEntry { name: std.text.from_utf8_lossy(e.name.view_of()), path: below(base, std.text.from_utf8_lossy(e.rel.view_of())), kind: walk_kind(e.kind) })
     }
     out
 }

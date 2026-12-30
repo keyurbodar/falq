@@ -41,7 +41,7 @@ priv layer RoutinePushMockApp(sink: std.sync.Shared<std.sync.Mutex<Vec<protocol.
 }
 
 test "workflows_projections: POST /api/v1/theme activates theme live and GET /api/v1/secrets/check reports vault + 1Password" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -111,7 +111,7 @@ test "workflows_projections: POST /api/v1/theme activates theme live and GET /ap
 }
 
 test "workflows_projections: Merkle action cache helpers and voice local CLI probing" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -171,7 +171,7 @@ test "workflows_projections: Merkle action cache helpers and voice local CLI pro
 }
 
 test "workflows_projections: Workflows CRUD, lifecycle (start/answer/resume/cancel/delete), counts, and durable_steps" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -268,7 +268,7 @@ test "workflows_projections: Workflows CRUD, lifecycle (start/answer/resume/canc
 }
 
 test "workflows_projections: Home Widgets CRUD, Triage Inbox aggregation, and Storage Cleanup dry-run + execute" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-wf-proj-misc")?
         defer { td.close() ?? () }
         let home = "${td.path()}/home"
@@ -382,7 +382,7 @@ test "workflows_projections: Home Widgets CRUD, Triage Inbox aggregation, and St
 }
 
 test "workflows_projections: evaluate_stateful_routine_and_record tracks history and dispatches push alert" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -464,7 +464,7 @@ test "workflows_projections: evaluate_stateful_routine_and_record tracks history
 }
 
 test "workflows_projections: POST /api/v1/workflows/about filters accurately by issue, pullRequest, and subject" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

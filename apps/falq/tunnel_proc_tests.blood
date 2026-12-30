@@ -38,7 +38,7 @@ test "proc frames round-trip raw bytes, stderr flag, argv, env and exit codes" {
 }
 
 test "route_node_frame refuses malformed frames and frames only the primary may send" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc } {
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
@@ -51,7 +51,7 @@ test "route_node_frame refuses malformed frames and frames only the primary may 
 }
 
 test "remote proc calls are refused for a machine without a tunnel" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
         defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
         let events = std.sync.Channel.unbounded<RemoteProcEvent>()
@@ -379,7 +379,7 @@ priv fn drive_linked() -> LinkedRun needs { agent.RemoteProcTransport } fails { 
 }
 
 test "DirectTunnelProcTransport links a process on an attached machine and refuses any other" {
-    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
@@ -414,7 +414,7 @@ test "DirectTunnelProcTransport links a process on an attached machine and refus
 }
 
 test "remote proc over the tunnel registry: raw stdin/stdout, stderr, eof, exit codes, kill, root guard and disconnect" {
-    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
         let terms = std.sync.Shared.new_mutex<agent.TerminalHubState>(agent.TerminalHubState.new()?)
         defer std.sync.Shared.release_mutex_with<agent.TerminalHubState>(move terms, { move t => t.close_all() })
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
@@ -478,7 +478,7 @@ test "remote proc over the tunnel registry: raw stdin/stdout, stderr, eof, exit 
 }
 
 test "a process that started on a connection that is over never touches the stream of the same number on the next one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let registry = std.sync.Shared.new_mutex<TunnelRegistry>(TunnelRegistry.new()?)
         defer std.sync.Shared.release_mutex<TunnelRegistry>(move registry)
         let boxes: Vec<ProcStream> = []

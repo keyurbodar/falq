@@ -3,7 +3,7 @@
 namespace falq_node
 
 test "falq-node remote harnesses.list, fs.entries, and git status/diff/worktree work and enforce root confinement" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let tmp = "/tmp/falq-node-rpc-${std.sys.Clock.wall().ns}"
         std.sys.Fs.make_dir_all(tmp)?
         defer { let _ = try std.sys.Fs.remove_tree(tmp) }

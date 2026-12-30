@@ -47,7 +47,7 @@ test "evaluate_system_pressure classifies ok, warn, and critical throttling clea
 }
 
 test "sample_system_pressure reads real host procfs without failing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let snap = sample_system_pressure()
         // On Linux hosts, /proc/meminfo is always present and MemTotal > 0.
         assert snap.available && snap.mem_total_kib > 0u64
@@ -122,7 +122,7 @@ test "with_disk_space classifies healthy, warn, and critical disk headroom accur
 }
 
 test "sample_disk_space and with_disk_space read real host disk headroom" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let disk = sample_disk_space("/")
         assert disk is .Some((total, avail, mount)) && total > 0u64 && !mount.is_empty()
         if disk is .Some((total, avail, mount)) {

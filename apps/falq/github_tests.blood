@@ -73,7 +73,7 @@ priv fn links_of(fx: FalqRuntime, id: str) -> Vec<store.ThreadPrLink> needs { st
 }
 
 test "one request to GitHub answers every view of a pull request, and later ones come from what was kept" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -126,7 +126,7 @@ test "one request to GitHub answers every view of a pull request, and later ones
 }
 
 test "a pull request is changed only as asked, only when the change is meant for it, and is read again after" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -186,7 +186,7 @@ test "a review names each line once, on the side it is on" {
 }
 
 test "a diff is GitHub's patch, one file of it, or pages when GitHub finds it too large" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -230,7 +230,7 @@ test "a diff is GitHub's patch, one file of it, or pages when GitHub finds it to
 }
 
 test "threads link, watch and dismiss pull requests, and a turn links those it names but none that was dismissed" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -275,7 +275,7 @@ test "threads link, watch and dismiss pull requests, and a turn links those it n
 }
 
 test "a pull request is opened, found and checked out from the folder of its repository" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -352,7 +352,7 @@ test "what is wrong with gh is told apart, and its tokens are told to nobody" {
     assert gh_failure("{\"message\":\"API rate limit exceeded\"}", "gh: API rate limit exceeded (HTTP 403)").reason == "rate-limited"
     assert gh_failure("{\"errors\":[{\"message\":\"Could not resolve to a PullRequest\"}]}", "") == GhError { reason: "not-found", detail: "Could not resolve to a PullRequest" }
     assert gh_failure("", "gh: Must have admin rights (HTTP 403)").reason == "forbidden" && gh_failure("", "error connecting to api.github.com").reason == "unreachable"
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

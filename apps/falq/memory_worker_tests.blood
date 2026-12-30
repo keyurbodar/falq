@@ -78,7 +78,7 @@ priv layer LoggingEmbedder(texts: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ag
 test "recall embeds nothing while there are no vectors, and cuts a long query on a character boundary" {
     let texts = std.sync.Shared.new_mutex<Vec<str>>([])
     defer { std.sync.Shared.release_mutex<Vec<str>>(move texts) }
-    provide { std.sys.Host, LoggingEmbedder(texts) , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, LoggingEmbedder(texts) , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -109,7 +109,7 @@ test "recall embeds nothing while there are no vectors, and cuts a long query on
 }
 
 test "3-tier memory embeds binary f32 blobs into VectorCache, recalls semantically via RRF, and warms across restarts" {
-    provide { std.sys.Host, TopicEmbedder, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, TopicEmbedder, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("falq-mem-3tier")?
         defer { td.close() ?? () }
         let path = "${td.path()}/mem.db"
@@ -147,7 +147,7 @@ test "3-tier memory embeds binary f32 blobs into VectorCache, recalls semantical
 }
 
 test "OpenAiEmbedder calls /v1/embeddings and decodes f32 vectors over http.Client.Stub" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let headers = http.ResponseHead.new(200u16).with_header("content-type", "application/json")?.headers
         let route = http.StubRoute.ok(.Post, .Exact { path: "/v1/embeddings" }, 200u16, headers, std.bytes.of_str("{\"data\":[{\"index\":0,\"embedding\":[0.25,-0.5,1.0,0.125]}]}"))
         let cfg = http.ClientStubConfig.empty().with_route(route)
@@ -159,7 +159,7 @@ test "OpenAiEmbedder calls /v1/embeddings and decodes f32 vectors over http.Clie
 }
 
 test "run_agent injects Tier 2 core+brief and Tier 3 auto-preloaded recall, executes memory tools, and runs async indexer + Tier 1 compaction" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, TopicEmbedder , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.AcpSessions.None, agent.AcpTerminalBridge.None, agent.RemoteProcTransport.None, WebTools.None, agent.McpTools.None, TopicEmbedder , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -338,7 +338,7 @@ test "fuse_rrf_hits fuses lexical and vector ranks lock-free and hybrid recall u
     assert fused.len() == 2u64 && fused[0].id == "b" && fused[0].thread_id == "t9"
     assert fused[0].score > fused[1].score
 
-    provide { std.sys.Host, TopicEmbedder , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, TopicEmbedder , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -362,7 +362,7 @@ test "fuse_rrf_hits fuses lexical and vector ranks lock-free and hybrid recall u
 }
 
 test "recall_memory_hybrid_with_readers answers from the WAL reader pool while the writer lock is held" {
-    provide { std.sys.Host, std.tasks.PoolTasks, TopicEmbedder } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, TopicEmbedder } {
         let td = std.r#test.TempDir.with_prefix("falq-mem-readers")?
         defer { td.close() ?? () }
         let path = "${td.path()}/mem.db"
@@ -417,7 +417,7 @@ priv fn add_read(db: store.Store, n: u64, path: str, body: str) -> bool needs { 
 test "maybe_compact_thread shakes superseded read_file outputs back under budget without any LLM call" {
     let prompts = std.sync.Shared.new_mutex<Vec<str>>([])
     defer { std.sync.Shared.release_mutex<Vec<str>>(move prompts) }
-    provide { std.sys.Host, PromptLogLlm(prompts) , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, PromptLogLlm(prompts) , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -461,7 +461,7 @@ test "maybe_compact_thread shakes superseded read_file outputs back under budget
 test "maybe_compact_thread still summarizes a long thread of small events" {
     let prompts = std.sync.Shared.new_mutex<Vec<str>>([])
     defer { std.sync.Shared.release_mutex<Vec<str>>(move prompts) }
-    provide { std.sys.Host, PromptLogLlm(prompts) , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, PromptLogLlm(prompts) , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

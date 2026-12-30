@@ -34,13 +34,13 @@ priv fn orchestrator_refusal() -> http.Response {
 }
 
 /// Signs `claims` with HS256. Fails when `secret` is shorter than the 32 bytes HS256 needs.
-pub fn mint_orchestrator_token(secret: str, claims: OrchestratorClaims) -> str fails { jwt.Error } {
+pub fn mint_orchestrator_token(secret: str, claims: OrchestratorClaims) -> str needs { crypto.Crypto } fails { jwt.Error } {
     let key = jwt.SigningKey.hs256(secret)?
     jwt.sign_typed<OrchestratorClaims>(jwt.Header.with_typ(.HS256, ORCHESTRATOR_TOKEN_TYP), claims, key)?
 }
 
 /// The claims of `token`, or `None` unless it is a live orchestrator token signed with `secret` that names a thread.
-pub fn verify_orchestrator_token(secret: str, token: str, now_s: i64) -> Option<OrchestratorClaims> {
+pub fn verify_orchestrator_token(secret: str, token: str, now_s: i64) -> Option<OrchestratorClaims> needs { crypto.Crypto } {
     let verified: Result<OrchestratorClaims, jwt.Error> = try {
         let key = jwt.VerifyingKey.hs256(secret)?
         let rules = jwt.Validation { required_typ: .Some(ORCHESTRATOR_TOKEN_TYP), ..jwt.Validation.new(.HS256, now_s) }
@@ -101,7 +101,7 @@ priv layer ClaimsMcpToolProvider(claims: OrchestratorClaims): ext.McpToolProvide
 
 /// Answers one POST to the MCP endpoint: a JSON-RPC message or a batch of them,
 /// delegating MCP lifecycle & protocol framing to `ext.handle_mcp_http_payload` (`pkg/mcp`).
-pub fn handle_orchestrator_mcp_http(req: http.Request, secret: str, now_s: i64) -> http.Response needs { OrchestratorDispatch } {
+pub fn handle_orchestrator_mcp_http(req: http.Request, secret: str, now_s: i64) -> http.Response needs { OrchestratorDispatch, crypto.Crypto } {
     let .Some(claims) = verify_orchestrator_token(secret, req.bearer() ?? "", now_s) else {
         return orchestrator_refusal()
     }

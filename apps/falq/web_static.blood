@@ -517,7 +517,7 @@ priv fn WebStatic.free_reply(w: WebStatic, req: http.Request, path: WebPath, now
 
 /// Answers `GET` and `HEAD` outside the API from the web app, without a bearer token, and without a limit on how often for
 /// what [[WebStatic.free_reply]] has. Passes everything on when `web` is disabled.
-pub layer WebAppExchange(web: WebStatic, limiter: ClientLimiter, m: FalqMetrics): http.Exchange needs { http.Exchange, std.sys.Fs, std.sys.Clock } {
+pub layer WebAppExchange(web: WebStatic, limiter: ClientLimiter, m: FalqMetrics): http.Exchange needs { http.Exchange, std.sys.Fs, std.sys.Clock, crypto.Crypto } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         // `handle` answers these: a reply from here would close the connection.
         if web.owns(req) { .Proceed } else { http.Exchange.check_head(meta, req) }
@@ -614,7 +614,7 @@ pub layer WebBootExchange(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     terms: std.sync.Shared<std.sync.Mutex<agent.TerminalHubState>>,
     cell: std.sync.Shared<std.sync.Mutex<FalqRuntime>>,
-): http.Exchange needs { store.FalqDb, http.Exchange, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+): http.Exchange needs { store.FalqDb, http.Exchange, std.sys.Fs, std.sys.Clock, std.sys.Process, crypto.Crypto } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         if web.owns(req) && is_visit(req) && WebPath.parse(req.path()) is .Some(path) && web.is_page(path) {
             let is_known = admitted_cookie(req, limiter, sessions, wall_ms()) is .Some(_)

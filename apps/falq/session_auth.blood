@@ -111,7 +111,7 @@ priv fn admitted_cookie(req: http.Request, limiter: ClientLimiter, sessions: Ses
 }
 
 /// Remaining lifetime in seconds a bearer token may grant to a new browser session, capped at [[SESSION_TTL_SECS]].
-priv fn token_session_ttl_secs(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> Option<i64> {
+priv fn token_session_ttl_secs(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> Option<i64> needs { crypto.Crypto } {
     if token.is_empty() { return .None }
     if std.crypto.ct_eq(token, access_key) { return .Some(SESSION_TTL_SECS) }
     let vres: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
@@ -135,7 +135,7 @@ priv fn session_cookie(token: str, max_age: i64, secure: bool) -> str {
 
 /// Adds a session cookie to `res`, the answer to a request that proved itself by token, unless the browser has one that
 /// lasts a while yet.
-priv fn with_session_cookie(v: SessionVerifier, req: http.Request, move res: http.Response, access_key: str, jwt_secret: str, serves_tls: bool) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn with_session_cookie(v: SessionVerifier, req: http.Request, move res: http.Response, access_key: str, jwt_secret: str, serves_tls: bool) -> http.Response needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random, crypto.Crypto } {
     let now_ms = wall_ms()
     if res.status != 200u16 { return res }
     let .Some(ttl_secs) = token_session_ttl_secs(request_token(req), access_key, jwt_secret, now_ms / 1000i64) else { return res }

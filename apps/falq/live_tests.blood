@@ -89,7 +89,7 @@ priv fn stream_req(target: str) -> http.TestReq {
 }
 
 test "FalqExchange streams live turns over SSE, resumes from Last-Event-ID, resets stale epochs, and unsubscribes on close" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -173,7 +173,7 @@ priv fn ws_req(token: str) -> http.TestReq {
 }
 
 test "/ws answers the RFC 6455 handshake, and refuses bad tokens, plain requests and cross-origin pages" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.PoolTasks, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -291,7 +291,7 @@ test "WsSession joins fragments byte by byte, answers pings in between, and clos
 }
 
 test "EventHubState gives a thread one turn at a time, ignores stale tickets, and reports trimmed history" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None } {
         let st = agent.EventHubState.new("e")?
         let first = st.begin_turn("t") ?? 0u64
         assert first != 0u64 && st.begin_turn("t") is .None
@@ -320,7 +320,7 @@ test "EventHubState gives a thread one turn at a time, ignores stale tickets, an
 }
 
 /// The next text message, skipping keep-alives.
-priv fn next_text(mut c: http.WsConn, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+priv fn next_text(mut c: http.WsConn, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
     loop {
         match c.next_event(deadline)? {
             .Some(.Message(.Text(t))) => return t
@@ -331,7 +331,7 @@ priv fn next_text(mut c: http.WsConn, deadline: u64) -> str needs { std.sys.Net,
 }
 
 /// One `/ws` client session against the server on `port`; answers what went wrong, or "".
-priv fn ws_script(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn ws_script(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
     let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000u64 }
     try {
@@ -403,7 +403,7 @@ priv fn ws_script(port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.C
 }
 
 test "/ws serves JSON-RPC, live turns, abort and offset recovery over a loopback socket" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -506,7 +506,7 @@ priv fn abort_while_busy(port: u16) -> str needs { std.sys.Clock, std.tasks.Task
 }
 
 test "an abort gets through while turns hold every shared worker, and the reactor holds no handlers" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -528,6 +528,7 @@ test "an abort gets through while turns hold every shared worker, and the reacto
         defer { server.release() }
         let tcp_port = srv.port()
         provide {
+            tls.Unaudited, crypto.Unaudited,
             http.SseHub.None, agent.LiveFanout.None, agent.NodeTunnel.None, agent.RemoteProcTransport.None, OneIdleSession, agent.AcpTerminalBridge.None, agent.McpTools.None, WebTools.None, agent.Embedder.None,
             EndlessLlm, MockTurnTools, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
             FalqApiLive(f.db, resolve_vault_key_bytes(), "jwt", f.hub, f.terms, f.subagents, f.cell),

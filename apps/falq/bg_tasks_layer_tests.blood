@@ -3,7 +3,7 @@
 namespace falq
 
 test "dispatch_bg_or_schedule_tool handles manage_task lifecycle end-to-end and returns None for other tools" {
-    provide { std.sys.Host, std.sys.Threads.Live, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.sys.Threads.Live, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -77,7 +77,7 @@ test "dispatch_bg_or_schedule_tool handles manage_task lifecycle end-to-end and 
 }
 
 test "schedule persists cron_expression as store.RoutineRow, registers conditional timers, and poll_in_turn_timers wakes fx.turns" {
-    provide { std.sys.Host, std.sys.Threads.Live, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.sys.Threads.Live, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

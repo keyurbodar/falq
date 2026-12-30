@@ -183,29 +183,37 @@ pub struct LogsReply {
 /// Where the server's records go besides stderr: a bounded ring, and a queue for the OTLP exporter.
 pub struct FalqLogs {
     priv ring: std.sync.Shared<log.Ring.Buffer>
-    priv queue: std.sync.Shared<log.otlp.Queue>
+    priv queue: Option<std.sync.Shared<otel.http.Queue>>
 }
 
 /// Without a `queue_cap` nothing is kept for export.
 pub fn FalqLogs.new(queue_cap: u64 = 0u64) -> FalqLogs {
-    let queue = log.otlp.Queue.new(std.num.max(queue_cap, 1u64))
-    if queue_cap == 0u64 {
-        queue.shutdown()
+    let q_opt: Option<std.sync.Shared<otel.http.Queue>> = if queue_cap == 0u64 {
+        .None
+    } else {
+        let cap = std.num.min(queue_cap, 65_536u64)
+        match try otel.http.Queue.new(cap) {
+            .Ok(q) => .Some(std.sync.Shared.new<otel.http.Queue>(move q))
+            .Err(_) => .None
+        }
     }
     FalqLogs {
         ring: std.sync.Shared.new<log.Ring.Buffer>(log.Ring.Buffer.with_min_level(LOG_RING_CAP, .Info)),
-        queue: std.sync.Shared.new<log.otlp.Queue>(move queue),
+        queue: move q_opt,
     }
 }
 
 pub fn FalqLogs.share(l: FalqLogs) -> FalqLogs {
-    FalqLogs { ring: l.ring.share(), queue: l.queue.share() }
+    let q: Option<std.sync.Shared<otel.http.Queue>> = if l.queue is .Some(sq) { .Some(sq.share()) } else { .None }
+    FalqLogs { ring: l.ring.share(), queue: move q }
 }
 
 pub fn FalqLogs.close(move l: FalqLogs) {
     let FalqLogs { ring, queue } = move l
     std.sync.Shared.release_with<log.Ring.Buffer>(move ring) { move b => log.Ring.Buffer.close(move b) }
-    std.sync.Shared.release_with<log.otlp.Queue>(move queue) { move q => log.otlp.Queue.close(move q) }
+    if move queue is .Some(sq) {
+        std.sync.Shared.release_with<otel.http.Queue>(move sq) { move q => otel.http.Queue.close(move q) }
+    }
 }
 
 /// Sends one record through the `std.Log` sinks: stderr, and with `logs` its ring and export queue too.
@@ -222,8 +230,14 @@ pub fn log_event(
             return
         }
         std.sync.Shared.with<log.Ring.Buffer, ()>(l.ring) { ring =>
-            std.sync.Shared.with<log.otlp.Queue, ()>(l.queue) { queue =>
-                provide { log.Ring(ring), log.otlp.Exporter(queue, .Info) } {
+            if l.queue is .Some(sq) {
+                std.sync.Shared.with<otel.http.Queue, ()>(sq) { queue =>
+                    provide { log.Ring(ring), otel.http.LogSink(queue, .Info) } {
+                        std.Log.log(level, target, message, fields.view_of())
+                    }
+                }
+            } else {
+                provide { log.Ring(ring) } {
                     std.Log.log(level, target, message, fields.view_of())
                 }
             }
@@ -290,8 +304,8 @@ priv struct SpanState {
 
 /// Which signals `OTEL_EXPORTER_OTLP_*` asks to export, and what is wrong with the rest.
 pub struct OtlpSettings {
-    pub traces: Option<otel.OtlpHttpConfig> = .None
-    pub logs: Option<log.otlp.Config> = .None
+    pub traces: Option<otel.http.Config> = .None
+    pub logs: Option<otel.http.LogSink.Config> = .None
     pub resource: otel.Resource = otel.Resource.with_service_name("falq")
     pub problems: Vec<str> = []
 }
@@ -316,7 +330,7 @@ pub fn FalqTelemetry.new(inotify_ready: bool = false, otlp: OtlpSettings = OtlpS
     }
     FalqTelemetry {
         metrics: FalqMetrics.new(inotify_ready),
-        logs: FalqLogs.new(if otlp.logs is .Some(c) { c.max_queue } else { 0u64 }),
+        logs: FalqLogs.new(if otlp.logs is .Some(_) { 4096u64 } else { 0u64 }),
         spans: std.sync.Shared.new_mutex<SpanState>(SpanState {
             tracer: move tracer,
             recent: std.VecDeque.new<otel.SpanData>(),
@@ -429,7 +443,7 @@ pub fn FalqTelemetry.finish_span(
     duration_ns: u64,
 ) needs { store.FalqDb, std.sys.Fs } {
     span.set_str(ATTR_PHASE, phase)
-    span.set_status(if error.is_empty() { .Ok } else { .Error }, error)
+    span.set_status(if error.is_empty() { otel.SpanStatus.Ok } else { otel.SpanStatus.Error(error.clone()) })
     let end_ns = span.start_time_unix_nano + duration_ns
     let .Some(data) = span.finish(end_ns) else { return }
     let row = span_row(data)
@@ -453,6 +467,10 @@ priv fn span_attr(s: otel.SpanData, key: str) -> str {
 }
 
 priv fn span_row(s: otel.SpanData) -> store.TraceSpanRow {
+    let err_msg = match s.status {
+        .Error(msg) => msg.clone()
+        _ => ""
+    }
     store.TraceSpanRow {
         trace_id: s.context.span.trace_id.to_hex(),
         span_id: s.context.span.span_id.to_hex(),
@@ -461,7 +479,7 @@ priv fn span_row(s: otel.SpanData) -> store.TraceSpanRow {
         status: span_attr(s, ATTR_PHASE),
         start_ns: s.start_time_unix_nano.to_i64(),
         duration_ns: s.duration_ns(),
-        error: s.status.message.clone(),
+        error: err_msg,
     }
 }
 
@@ -498,28 +516,36 @@ pub fn OtlpSettings.from_env() -> OtlpSettings needs { std.sys.Env } {
         out.resource = otel.resource_from_env()
     }
     if shared is .Some(_) || env_set("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") is .Some(_) {
-        match (try otel.OtlpHttpConfig.from_env()) {
-            .Ok(c) => {
-                let bounded = c.clone()
-                bounded.timeout_ms = std.num.min(c.timeout_ms, EXPORT_TIMEOUT_MS)
-                bounded.max_retries = 1u32
-                out.traces = .Some(bounded)
+        try {
+            let c = otel.http.Config.from_env(.Traces)?
+            let bounded = c.clone()
+            let cap_ns = (EXPORT_TIMEOUT_MS * 1_000_000u64).to_i64()
+            if bounded.timeout.ns > cap_ns {
+                bounded.timeout = std.time.millis(EXPORT_TIMEOUT_MS.to_i64())
             }
-            .Err(e) => out.problems.push("traces are not exported: ${std.text.show(e)}")
+            bounded.max_retries = 1u32
+            out.traces = .Some(bounded)
+        } catch {
+            otel.http.Error.InvalidBatchSize => out.problems.push("traces are not exported: invalid batch size")
+            _ => out.problems.push("traces are not exported: invalid OTLP environment configuration")
         }
     }
     let own = env_set("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
     if shared is .Some(_) || own is .Some(_) {
-        let c = log.otlp.Config.from_env("falq")
-        // This variable names the signal's full URL, to which `pkg/log.otlp` adds the path itself.
-        if own is .Some(url) {
-            c.endpoint = if url.ends_with("/v1/logs") { url[0u64..url.len() - 8u64].clone() } else { url.clone() }
-        }
-        let checked: Result<(), log.otlp.ConfigError> = try c.validate()
-        if checked is .Err(e) {
-            out.problems.push("logs are not exported: ${std.text.show(e)}")
-        } else {
+        try {
+            let c = otel.http.LogSink.Config.from_env("falq")?
+            c.validate()?
             out.logs = .Some(c)
+        } catch {
+            otel.http.Error.Transport { message, .. } => out.problems.push("logs are not exported: ${message}")
+            otel.http.Error.InvalidEndpoint { endpoint } => out.problems.push("logs are not exported: invalid endpoint ${endpoint}")
+            otel.http.Error.InvalidHeader { name } => out.problems.push("logs are not exported: invalid header ${name}")
+            otel.http.Error.InvalidDuration { field } => out.problems.push("logs are not exported: invalid duration ${field}")
+            otel.http.Error.UserinfoNotAllowed => out.problems.push("logs are not exported: userinfo not allowed")
+            otel.http.Error.UnsupportedProtocol => out.problems.push("logs are not exported: unsupported protocol")
+            otel.http.Error.InvalidQueueCapacity => out.problems.push("logs are not exported: invalid queue capacity")
+            otel.http.Error.InvalidBatchSize => out.problems.push("logs are not exported: invalid batch size")
+            _ => out.problems.push("logs are not exported: invalid OTLP environment configuration")
         }
     }
     out
@@ -527,11 +553,11 @@ pub fn OtlpSettings.from_env() -> OtlpSettings needs { std.sys.Env } {
 
 /// Sends finished spans to the collector until `stop`, then what is left. Runs on a task of its own; a collector that
 /// cannot be reached costs its spans, never a turn or a request.
-pub fn run_span_export(t: FalqTelemetry, config: otel.OtlpHttpConfig, stop: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+pub fn run_span_export(t: FalqTelemetry, config: otel.http.Config, stop: std.sync.WaitFlag) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     let .Some(queue) = t.export else { return }
     let logs: Option<FalqLogs> = .Some(t.logs.share())
     defer { release_logs(move logs) }
-    let exporter = otel.OtlpHttpExporter.new(config.clone())
+    let exporter = otel.http.Exporter.new(config.clone())
     let failing = false
     let running = true
     while running {
@@ -539,21 +565,34 @@ pub fn run_span_export(t: FalqTelemetry, config: otel.OtlpHttpConfig, stop: std.
         if running && !queue.should_flush(wall_u64() / 1000000u64) {
             continue
         }
-        let sent: Result<otel.BatchStats, otel.Error> = try exporter.flush_shared_all(queue)
-        if sent is .Err(e) && !failing {
-            log_event(logs, .Warn, "falq.otel", "cannot export spans: ${std.text.show(e)}")
+        let ok_send = try {
+            let _ = exporter.flush_shared_all(queue)?
+            true
+        } catch {
+            _ => {
+                if !failing {
+                    log_event(logs, .Warn, "falq.otel", "cannot export spans to OTLP endpoint")
+                }
+                false
+            }
         }
-        failing = sent.is_err()
+        failing = !ok_send
     }
 }
 
 /// Sends log records to the collector until [[FalqLogs.stop_export]].
-pub fn run_log_export(l: FalqLogs, config: log.otlp.Config) needs { http.Client, std.sys.Clock } {
-    std.sync.Shared.with<log.otlp.Queue, ()>(l.queue) { q => log.otlp.run_worker(q, config) }
+pub fn run_log_export(l: FalqLogs, config: otel.http.LogSink.Config) needs { http.Client, std.sys.Clock } {
+    if l.queue is .Some(sq) {
+        std.sync.Shared.with<otel.http.Queue, ()>(sq) { q =>
+            let _ = (try otel.http.run_worker(q, config)).is_ok()
+        }
+    }
 }
 
 pub fn FalqLogs.stop_export(l: FalqLogs) {
-    std.sync.Shared.with<log.otlp.Queue, ()>(l.queue) { q => q.shutdown() }
+    if l.queue is .Some(sq) {
+        std.sync.Shared.with<otel.http.Queue, ()>(sq) { q => q.shutdown() }
+    }
 }
 
 pub fn share_logs(logs: Option<FalqLogs>) -> Option<FalqLogs> {

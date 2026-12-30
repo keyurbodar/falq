@@ -43,17 +43,17 @@ pub fn load_node_tls_config(cert_path: str, key_path: str) -> tls.ServerConfig n
 }
 
 /// [[load_node_tls_config]] as a server ready for [[serve_node_tls]].
-pub fn open_node_tls(cfg: NodeTlsConfig) -> tls.TlsServer needs { std.sys.Fs } fails { NodeTlsError } {
+pub fn open_node_tls(cfg: NodeTlsConfig) -> tls.Server needs { std.sys.Fs, tls.Tls } fails { NodeTlsError } {
     let loaded = load_node_tls_config(cfg.cert_pem_path, cfg.key_pem_path)?
     try {
-        tls.TlsServer.from_config(move loaded)?
+        tls.Tls.open_server(move loaded)?
     } catch {
-        err => fail NodeTlsError { message: "cannot use TLS certificate ${cfg.cert_pem_path}: ${std.text.show(err)}" }
+        _ => fail NodeTlsError { message: "cannot use TLS certificate ${cfg.cert_pem_path}: invalid TLS server configuration" }
     }
 }
 
 /// Serves the ambient `http.App` over TLS on `bound` until its handle shuts it down.
-pub fn serve_node_tls(move bound: http.BoundServer, move server: tls.TlsServer) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict } {
+pub fn serve_node_tls(move bound: http.BoundServer, move server: tls.Server) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.sys.IoError, http.RouteConflict } {
     provide { http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         bound.run_tls(move server)?
     }

@@ -49,7 +49,7 @@ test "build_blind_push_alert maps push-worthy events and ignores noisy deltas" {
 }
 
 test "dispatch_push_alert suppresses when active device is focused on thread and delivers otherwise" {
-    provide { std.sys.Host , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

@@ -9,7 +9,7 @@ priv fn started_shells(path: str, want: u64) -> Vec<str> needs { std.sys.Fs, std
 }
 
 test "each directory keeps its standby shell until a fifth one needs the place" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("falq-standby")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let shell = tmp.join("shell")?
@@ -46,7 +46,7 @@ test "each directory keeps its standby shell until a fifth one needs the place" 
 }
 
 test "exec_in waits for the output of the command, but no longer than its timeout" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc } {
         let hub = agent.TerminalHubState.new(["SHELL=/bin/sh", "HOME=/tmp"])?
         let _ = hub.open("t", "/tmp", 24u64, 80u64)?
         // With the echo off only the command itself prints, so this also waits for the shell to have started.

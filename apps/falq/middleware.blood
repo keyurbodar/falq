@@ -184,7 +184,7 @@ pub struct VerifiedAuth {
 }
 
 /// Checks `token`, which came with `req`.
-pub fn ClientLimiter.verify(l: ClientLimiter, req: http.Request, token: str, access_key: str, jwt_secret: str, now_sec: i64) -> VerifiedAuth {
+pub fn ClientLimiter.verify(l: ClientLimiter, req: http.Request, token: str, access_key: str, jwt_secret: str, now_sec: i64) -> VerifiedAuth needs { crypto.Crypto } {
     let is_owner = !token.is_empty() && std.crypto.ct_eq(token, access_key)
     if !token.is_empty() && !is_owner {
         let claims: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(token, jwt_secret, now_sec)
@@ -196,7 +196,7 @@ pub fn ClientLimiter.verify(l: ClientLimiter, req: http.Request, token: str, acc
 }
 
 /// Whose limit a request with `token` counts against; see [[VerifiedAuth]].
-pub fn ClientLimiter.client_key(l: ClientLimiter, req: http.Request, token: str, access_key: str, jwt_secret: str, now_sec: i64) -> str {
+pub fn ClientLimiter.client_key(l: ClientLimiter, req: http.Request, token: str, access_key: str, jwt_secret: str, now_sec: i64) -> str needs { crypto.Crypto } {
     l.verify(req, token, access_key, jwt_secret, now_sec).client_key
 }
 
@@ -472,7 +472,7 @@ priv fn is_pairing_redeem_call(req: http.Request) -> bool {
 }
 
 /// Counts a request that carries no credentials and spends the limit of its address; the refusal when that is used up.
-pub fn admit_anonymous(req: http.Request, limiter: ClientLimiter, m: FalqMetrics) -> Option<http.Response> needs { std.sys.Clock } {
+pub fn admit_anonymous(req: http.Request, limiter: ClientLimiter, m: FalqMetrics) -> Option<http.Response> needs { std.sys.Clock, crypto.Crypto } {
     m.requests.inc()
     if within_rate(limiter, m, limiter.client_key(req, "", "", "", 0i64)) {
         .None
@@ -490,7 +490,7 @@ priv fn admit(
     limiter: ClientLimiter,
     m: FalqMetrics,
     sessions: SessionVerifier,
-) -> Result<VerifiedAuth, http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock } {
+) -> Result<VerifiedAuth, http.Response> needs { store.FalqDb, std.sys.Fs, std.sys.Clock, crypto.Crypto } {
     m.requests.inc()
     let wall_ns = std.sys.Clock.wall().ns
     let auth = limiter.verify(req, request_token(req), access_key, jwt_secret, wall_ns / 1000000000i64)
@@ -540,7 +540,7 @@ priv fn live_stream(
 }
 
 /// Whether `token` is the access key or a live non-node JWT signed by this server.
-pub fn token_authorizes(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> bool {
+pub fn token_authorizes(token: str, access_key: str, jwt_secret: str, now_sec: i64) -> bool needs { crypto.Crypto } {
     if token.is_empty() {
         return false
     }
@@ -563,7 +563,7 @@ pub layer FalqExchange(
     hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>,
     m: FalqMetrics,
     sessions: SessionVerifier,
-): http.Exchange needs { store.FalqDb, http.Exchange, http.SseHub, WsAcceptor, std.sys.Fs, std.sys.Clock } {
+): http.Exchange needs { store.FalqDb, http.Exchange, http.SseHub, WsAcceptor, std.sys.Fs, std.sys.Clock, crypto.Crypto } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         b.add(.Get, "/api/v1/threads/{id}/stream", ROUTE_THREAD_STREAM)?

@@ -1,10 +1,10 @@
 Package {
     name: "client_mirror"
-    caps: [.Clock, .Fs, .Stdio]
-    test_caps: [.Clock, .Fs, .Stdio]
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "protocol" }
         Dep { name: "live" }
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

@@ -99,7 +99,7 @@ pub linear struct UpgradedConn {
 /// The machine a node token authorizes, or the refusal to send.
 ///
 /// The id comes from the token's subject, so a leaked node token cannot impersonate another machine.
-priv fn authorize_node(req: http.Request, jwt_secret: str, now_sec: i64) -> Result<str, http.Response> {
+priv fn authorize_node(req: http.Request, jwt_secret: str, now_sec: i64) -> Result<str, http.Response> needs { crypto.Crypto } {
     let verified: Result<store.FalqTokenClaims, jwt.Error> = try store.verify_falq_jwt(request_token(req), jwt_secret, now_sec)
     let .Ok(claims) = verified else {
         return .Err(http.Response.error_json(401u16, "unauthorized", "invalid or missing node JWT"))
@@ -133,7 +133,7 @@ priv fn terminal_protocol(req: http.Request) -> str {
 /// Terminal sockets take the API credentials, a session cookie among them. Browsers cannot set headers on a WebSocket, so the
 /// token may also arrive as a [[bearer_protocol]], never in the URL, which ends up in logs. Node
 /// tokens are refused: a node must not get a shell here.
-priv fn terminal_authorized(req: http.Request, access_key: str, jwt_secret: str, limiter: ClientLimiter, sessions: SessionVerifier, now_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs } {
+priv fn terminal_authorized(req: http.Request, access_key: str, jwt_secret: str, limiter: ClientLimiter, sessions: SessionVerifier, now_ms: i64) -> bool needs { store.FalqDb, std.sys.Fs, crypto.Crypto } {
     if access_key.is_empty() || token_authorizes(upgrade_token(req), access_key, jwt_secret, now_ms / 1000i64) {
         return true
     }
@@ -180,7 +180,7 @@ pub layer FalqGateway(
     sessions: SessionVerifier,
     ledger: std.sync.Shared<std.sync.Mutex<UpgradeLedger>>,
     lane: std.sync.Channel<UpgradedConn>,
-): http.Exchange needs { store.FalqDb, http.Exchange, std.sys.Clock, std.sys.Net, std.sys.Fs } {
+): http.Exchange needs { store.FalqDb, http.Exchange, std.sys.Clock, std.sys.Net, std.sys.Fs, crypto.Crypto } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         b.add(.Get, "/api/v1/tunnel/ws", ROUTE_TUNNEL_WS, http.RoutePolicy { route_kind: .Upgrade })?

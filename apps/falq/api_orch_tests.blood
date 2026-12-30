@@ -19,7 +19,7 @@ priv fn event_names(hub: std.sync.Shared<std.sync.Mutex<agent.EventHubState>>) -
 priv fn body_of(res: http.TestRes) -> str { std.text.from_utf8_slice(res.body.view_of()) ?? "" }
 
 test "lists hide subagents, families and usage reach across them, and a fork reports back to its parent" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -81,7 +81,7 @@ test "lists hide subagents, families and usage reach across them, and a fork rep
 }
 
 test "the timeline comes in pages with its open cards, and a blob it names cannot be deleted" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -130,7 +130,7 @@ test "the timeline comes in pages with its open cards, and a blob it names canno
 }
 
 test "threads, projects and todos announce every change on app:events" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -176,7 +176,7 @@ test "threads, projects and todos announce every change on app:events" {
 }
 
 test "git answers for untracked files, commits, ranges and worktrees, and a project's worktrees are browsable" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -270,7 +270,7 @@ test "git answers for untracked files, commits, ranges and worktrees, and a proj
 }
 
 test "Git LFS filters are let through, and nothing that only looks like them" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited } {
         let td = std.r#test.TempDir.with_prefix("falq-orch-lfs")?
         defer { let _ = try td.close() }
         let repo = td.path()
@@ -296,7 +296,7 @@ test "Git LFS filters are let through, and nothing that only looks like them" {
 }
 
 test "the orchestrator MCP route takes the token of a turn and nothing else, and terminals can be cleared" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -346,7 +346,7 @@ test "the orchestrator MCP route takes the token of a turn and nothing else, and
 }
 
 test "a configured origin may open a terminal's WebSocket from another host, and no other may" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

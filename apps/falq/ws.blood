@@ -546,7 +546,9 @@ pub fn run_ws_loop(
         }
         if !running {
             for p in mut table.peers {
-                p.session.close(http.WS_CLOSE_GOING_AWAY, "server shutting down", mut p.tx)
+                let tx_tmp = std.bytes.Bytes.new()
+                p.session.close(http.WS_CLOSE_GOING_AWAY, "server shutting down", mut tx_tmp)
+                p.tx.push_bytes(tx_tmp.view_of())
             }
         }
         for gone_id in table.flush(mut poll) {

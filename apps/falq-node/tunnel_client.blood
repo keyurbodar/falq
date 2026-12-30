@@ -191,7 +191,7 @@ priv struct Outgoing {
     pub msg: realtime.TunnelMsg
 }
 
-priv fn send_tunnel(mut conn: http.WsConn, stream_id: u64, msg: realtime.TunnelMsg) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+priv fn send_tunnel(mut conn: http.WsConn, stream_id: u64, msg: realtime.TunnelMsg) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
     conn.send_binary(realtime.encode_tunnel_cbor(stream_id, msg).view_of(), std.sys.Clock.now() + SEND_TIMEOUT_NS)?
 }
 
@@ -559,7 +559,7 @@ priv fn poll_procs(mut s: NodeSession) -> Vec<Outgoing> needs { std.sys.Process,
     out
 }
 
-priv fn NodeSession.pump_procs(mut s: NodeSession, mut conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { http.WsConnError } {
+priv fn NodeSession.pump_procs(mut s: NodeSession, mut conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, tls.Tls } fails { http.WsConnError } {
     for o in poll_procs(mut s) {
         send_tunnel(mut conn, o.stream_id, o.msg)?
     }
@@ -573,7 +573,7 @@ priv fn NodeSession.on_frame(
     stream_id: u64,
     move msg: realtime.TunnelMsg,
     root: str,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc, tls.Tls } fails { http.WsConnError } {
     match move msg {
         .RpcRequest { request } => {
             if jobs.try_send(RpcJob { generation: s.generation, stream_id: stream_id, request: request }).is_ok() {
@@ -611,7 +611,7 @@ priv fn NodeSession.on_frame(
 }
 
 /// Sends what every PTY has ready. A shell that ended closes its stream.
-priv fn NodeSession.pump_ptys(mut s: NodeSession, mut conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
+priv fn NodeSession.pump_ptys(mut s: NodeSession, mut conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, pty.PtySys, std.os.Libc, tls.Tls } fails { http.WsConnError } {
     if s.ptys.is_empty() {
         return
     }
@@ -634,7 +634,7 @@ priv fn NodeSession.pump_ptys(mut s: NodeSession, mut conn: http.WsConn) needs {
     }
 }
 
-priv fn NodeSession.flush_results(mut s: NodeSession, mut conn: http.WsConn, results: std.sync.Channel<RpcResult>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+priv fn NodeSession.flush_results(mut s: NodeSession, mut conn: http.WsConn, results: std.sync.Channel<RpcResult>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
     while results.try_recv() is .Ok(done) {
         // Results of an earlier connection have no stream here to go to.
         if done.generation == s.generation {
@@ -660,7 +660,7 @@ priv fn NodeSession.receive(
     root: str,
     deadline: u64,
     mut last_rx: u64,
-) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc, tls.Tls } fails { http.WsConnError } {
     let received: Result<Option<http.WsEvent>, http.WsConnError> = try conn.next_event(deadline)
     let event = match move received {
         .Ok(ev) => ev
@@ -691,7 +691,7 @@ priv fn NodeSession.run(
     results: std.sync.Channel<RpcResult>,
     root: str,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { http.WsConnError } {
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc, tls.Tls } fails { http.WsConnError } {
     let last_rx = std.sys.Clock.now()
     let next_ping = last_rx + PING_EVERY_NS
     while !is_set(stop) {
@@ -727,7 +727,7 @@ priv fn serve_connection(
     jobs: std.sync.Channel<RpcJob>,
     results: std.sync.Channel<RpcResult>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, pty.PtySys, std.os.Libc } {
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, pty.PtySys, std.os.Libc, tls.Tls } {
     let parsed: Result<std.url.Url, std.Malformed> = try std.url.parse(cfg.url)
     let .Ok(target) = parsed else { return "tunnel URL is not valid" }
     let dialed: Result<http.WsConn, http.WsConnError> = try http.WsConn.connect(
@@ -791,7 +791,7 @@ priv fn redial_loop(
     jobs: std.sync.Channel<RpcJob>,
     results: std.sync.Channel<RpcResult>,
     stop: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, pty.PtySys, std.os.Libc } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, pty.PtySys, std.os.Libc, tls.Tls } {
     let generation: u64 = 0u64
     while !is_set(stop) {
         generation += 1u64
@@ -811,7 +811,7 @@ priv fn redial_loop(
 }
 
 /// Keeps the tunnel to the primary up until `stop` is set.
-pub fn run_connect(cfg: ConnectConfig, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { schedule.Error } {
+pub fn run_connect(cfg: ConnectConfig, stop: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc, tls.Tls } fails { schedule.Error } {
     let backoff = schedule.Driver.new_at(reconnect_schedule()?, std.sys.Clock.now())
     let jobs = std.sync.Channel.new<RpcJob>(RPC_QUEUE)
     defer std.sync.Channel.release<RpcJob>(move jobs)

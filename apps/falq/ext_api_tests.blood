@@ -98,7 +98,7 @@ export default definePlugin({
 }
 
 test "POST/DELETE /api/v1/auth/session issues HttpOnly SameSite=Strict cookie accepted by FalqExchange and revoked on DELETE" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -174,7 +174,7 @@ test "POST/DELETE /api/v1/auth/session issues HttpOnly SameSite=Strict cookie ac
 }
 
 test "FalqExtApi fullstack bridge: list, apply, immutable UI assets, traversal/symlink refusal, RPC, HTTP header stripping, KV, Marks, Errors & 3-crash auto-quarantine" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -378,7 +378,7 @@ test "FalqExtApi fullstack bridge: list, apply, immutable UI assets, traversal/s
 }
 
 test "falq ext CLI new/info/check/apply/errors/reset and agent ext_* tools refuse workspace cap escalation" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -469,7 +469,7 @@ test "falq ext CLI new/info/check/apply/errors/reset and agent ext_* tools refus
 }
 
 test "an extension that config.toml switches on again builds, and applies from two places take turns" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None, sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -526,7 +526,7 @@ priv fn ext_test_runtime(home: str, config: str) -> FalqRuntime needs { store.Fa
 }
 
 test "v2 extensions API: ?surface=web|mobile|all filtering, /app/{id}/manifest.webmanifest, and /db shared & isolated SQLite" {
-    provide { std.sys.Host, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, http.SseHub.None, agent.LiveFanout.None, WsAcceptor.None , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

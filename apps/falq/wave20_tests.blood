@@ -19,7 +19,7 @@ priv fn stored_thread(fx: FalqRuntime, id: str) -> store.ThreadRow needs { store
 }
 
 test "a rewind and a promotion wait for a cancelled turn to be gone, and a promotion is all or nothing" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc , sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -109,7 +109,7 @@ test "a rewind and a promotion wait for a cancelled turn to be gone, and a promo
 }
 
 test "a turn that ends marks its thread unread for every client, and whoever visits it has read it" {
-    provide { std.sys.Host, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, pty.PtySys, std.os.Libc, sql.sqlite.Memory, std.tasks.PoolTasks } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -166,7 +166,7 @@ test "a turn that ends marks its thread unread for every client, and whoever vis
 }
 
 test "a turn that was cancelled or deleted leaves its thread no session, and nothing in its timeline" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -202,7 +202,7 @@ test "a turn that was cancelled or deleted leaves its thread no session, and not
 }
 
 test "a promotion takes the checkpoints of a linked scratch root and of a repository inside the folder along" {
-    provide { std.sys.Host, std.tasks.PoolTasks , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

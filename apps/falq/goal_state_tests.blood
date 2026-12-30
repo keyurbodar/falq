@@ -52,7 +52,7 @@ test "classify_turn_error_code and extract_reset_at_iso detect usage limits and 
 }
 
 test "goal lifecycle persists in SQLite, broadcasts goal_updated, updates after turn, and handles ACP goal_update" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {
@@ -112,7 +112,7 @@ test "goal lifecycle persists in SQLite, broadcasts goal_updated, updates after 
 }
 
 test "auto-title fires on Turn 1 for web-seeded threads with empty sidebar_title and never overwrites user titles" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
+    provide { std.sys.Host, tls.Unaudited, crypto.Unaudited, std.tasks.PoolTasks, http.SseHub.None, agent.LiveFanout.None , sql.sqlite.Memory } {
         let _fdb_pool = store.falq_db_pool_new()
         defer store.falq_db_pool_close(move _fdb_pool)
         scope {

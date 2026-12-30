@@ -1,11 +1,12 @@
-import type {
-  ComponentSlotId,
-  Slot,
-  SlotId,
-  SlotProps,
-  Token,
-  TokenId,
-  TokenPropsMap,
+import {
+  type ComponentSlotId,
+  type Slot,
+  type SlotId,
+  type SlotProps,
+  type Token,
+  type TokenId,
+  type TokenPropsMap,
+  useSettled,
 } from "@falq/sdk";
 import {
   Component,
@@ -88,9 +89,13 @@ export function useTokenChain<Id extends TokenId>(
   tokenKey: string | undefined,
 ): TokenChain | null {
   const registry = use(PluginRuntimeContext)?.registry;
-  return useSyncExternalStore(registry?.subscribe ?? neverChanges, () =>
+  const chain = useSyncExternalStore(registry?.subscribe ?? neverChanges, () =>
     registry ? registry.resolveToken(token, tokenKey) : null,
   );
+  // Flush React's alternate fiber tree across 2 settling commits whenever plugin bundle hashes change.
+  const versionSig = chain ? chain.layers.map((l) => `${l.id}@${l.versionHash}`).join(",") : "";
+  useSettled(versionSig);
+  return chain;
 }
 
 export function useSlotEntries<Id extends SlotId>(slot: Slot<Id>): readonly SlotEntry<Id>[] {
@@ -402,7 +407,11 @@ function TokenLayerHost(frame: LayerFrame): ReactNode {
           index: layer.kind === "replace" ? chain.layers.length : index + 1,
         },
       },
-      createElement(layer.component as ComponentType<AnyOutletProps>, { ...props, BuiltIn }),
+      createElement(layer.component as ComponentType<AnyOutletProps>, {
+        ...props,
+        BuiltIn,
+        Original: BuiltIn,
+      }),
     ),
   );
 }

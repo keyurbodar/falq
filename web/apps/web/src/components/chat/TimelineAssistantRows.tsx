@@ -21,9 +21,11 @@ import { HtmlRenderFrame } from "./HtmlRenderFrame";
 import { McpAppFrame } from "./McpAppFrame";
 import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
 import {
+  AnswerFootOutlet,
   ChatMessageFooterOutlet,
   MessageActionsSlot,
   MessagePartOutlet,
+  RunHeadOutlet,
 } from "~/plugins/chatOutlets";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { AssistantCitationSource } from "./AssistantCitationSource";
@@ -80,7 +82,12 @@ export function AssistantTimelineRow({
   return (
     <>
       <div className="relative min-w-0 px-1 py-0.5">
-        <MessageAuthorHeading>Falq</MessageAuthorHeading>
+        <RunHeadOutlet
+          runId={row.projectedItem?.item.runId ?? row.message.id}
+          status={row.message.streaming ? "running" : "idle"}
+        >
+          <MessageAuthorHeading>Falq</MessageAuthorHeading>
+        </RunHeadOutlet>
         <div
           data-thread-find-text="true"
           ref={readAloudRef}
@@ -317,7 +324,8 @@ function AssistantMessageMeta({
 
   return (
     <ChatMessageFooterOutlet message={message}>
-      <div
+      <AnswerFootOutlet message={message}>
+        <div
         className={cn(
           "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
           alwaysVisible
@@ -363,7 +371,8 @@ function AssistantMessageMeta({
             )}
           </SharedTooltipTrigger>
         )}
-      </div>
+        </div>
+      </AnswerFootOutlet>
     </ChatMessageFooterOutlet>
   );
 }

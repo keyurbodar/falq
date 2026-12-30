@@ -17,6 +17,56 @@ import type {
 import type { Slot, SlotContributionMap, SlotId } from "./slots.ts";
 import type { Token } from "./tokens.ts";
 
+export type ServiceAccessLevel = "owner" | "member" | "everyone";
+export type ServiceTargetPlane = "server" | "host";
+
+/**
+ * First-class Service Contract (`contract != package`, `get-bb/bb` + Blood service model).
+ * Decouples contract identity and SemVer from the package implementing it so any plugin can
+ * provide or swap a contract (`falq plugin use <contract> <plugin>`).
+ */
+export interface ServiceContractDef<Id extends string = string> {
+  readonly id: Id;
+  readonly version: string;
+  readonly target?: ServiceTargetPlane;
+  readonly access?: ServiceAccessLevel;
+  readonly retryable?: boolean;
+  readonly description?: string;
+}
+
+export function defineServiceContract<const Id extends string>(
+  spec: ServiceContractDef<Id>,
+): ServiceContractDef<Id> {
+  return Object.freeze({
+    target: "server",
+    access: "owner",
+    retryable: false,
+    ...spec,
+  });
+}
+
+export interface TypedPluginTableSpec<Row = Record<string, unknown>> extends PluginTableSpec {
+  readonly __rowType?: Row;
+}
+
+export function defineTable<Row = Record<string, unknown>>(
+  spec: PluginTableSpec,
+): TypedPluginTableSpec<Row> {
+  return spec;
+}
+
+export interface TypedPluginPreferenceSpec<T extends JsonValue = JsonValue>
+  extends PluginPreferenceSpec {
+  readonly defaultValue?: T;
+  readonly __valueType?: T;
+}
+
+export function definePreference<T extends JsonValue = JsonValue>(
+  spec: TypedPluginPreferenceSpec<T>,
+): TypedPluginPreferenceSpec<T> {
+  return spec;
+}
+
 export interface PluginTableSpec {
   readonly name: string;
   readonly sort_col?: string;
@@ -89,6 +139,12 @@ export interface DefinePluginSpec<
   readonly api?: string;
   readonly tables?: ReadonlyArray<PluginTableSpec>;
   readonly preferences?: ReadonlyArray<PluginPreferenceSpec>;
+  /** Service contracts this plugin implements (`contract != package`). */
+  readonly provides?: ReadonlyArray<ServiceContractDef>;
+  /** Required service contracts injected into this plugin's runtime context. */
+  readonly injects?: ReadonlyArray<ServiceContractDef>;
+  /** Optional service contracts injected when available. */
+  readonly optional?: ReadonlyArray<ServiceContractDef>;
   readonly actions?: Actions;
   readonly tokens?: ReadonlyArray<PluginTokenDeclaration<any>>;
   readonly slots?: ReadonlyArray<PluginSlotDeclaration<any>>;

@@ -15,7 +15,69 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     out.append_move(control_plane_tool_specs())
     out.append_move(schedule_tool_specs())
     out.append_move(service_tool_specs())
+    out.append_move(bg_task_and_pr_tool_specs())
     out
+}
+
+/// Background shell task management, in-turn timer/cron scheduling, and PR watch/CI MCP tools.
+pub fn bg_task_and_pr_tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "manage_task",
+            description: "Manage background shell tasks (task-N): list running tasks, inspect status and recent log output, send stdin input, or kill a task.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"status\",\"send_input\",\"kill\"]},\"task_id\":{\"type\":\"string\",\"description\":\"Task identifier (e.g. task-1) required for status, send_input, and kill.\"},\"input\":{\"type\":\"string\",\"description\":\"Stdin text to deliver for send_input.\"},\"tail_bytes\":{\"type\":\"integer\",\"description\":\"Optional max trailing bytes of log output to return for status.\"}},\"required\":[\"action\"]}",
+        },
+        ToolSpec {
+            name: "schedule",
+            description: "Schedule a one-shot timer (duration_seconds) or recurring cron (cron_expression) that wakes this thread with prompt, with optional timer_condition.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Wakeup prompt delivered when the timer or cron fires.\"},\"duration_seconds\":{\"type\":\"integer\",\"description\":\"Seconds to wait for a one-shot timer (mutually exclusive with cron_expression).\"},\"cron_expression\":{\"type\":\"string\",\"description\":\"Standard 5-field cron expression or every:<N>s|m|h for a recurring job (mutually exclusive with duration_seconds).\"},\"timer_condition\":{\"type\":\"string\",\"description\":\"One-shot timer cancellation condition: 'never' (default), 'any', or a specific sender_id.\"},\"is_daemon\":{\"type\":\"boolean\",\"description\":\"Keep a recurring cron firing after the current task finishes.\"},\"exact_timing\":{\"type\":\"boolean\",\"description\":\"Fire without jitter when exact wall-clock timing is required.\"},\"max_iterations\":{\"type\":\"integer\",\"description\":\"Maximum number of cron triggers before stopping.\"}},\"required\":[\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "watch_pull_request",
+            description: "Start watching a GitHub pull request on this thread so CI check completions and review transitions trigger a reactive wakeup.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"until\":{\"type\":\"string\",\"enum\":[\"checks\",\"merged\"]},\"thread_id\":{\"type\":\"string\"}}}",
+        },
+        ToolSpec {
+            name: "unwatch_pull_request",
+            description: "Stop watching a GitHub pull request on this thread.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"thread_id\":{\"type\":\"string\"}}}",
+        },
+        ToolSpec {
+            name: "ci_rerun",
+            description: "Rerun a GitHub Actions workflow run (by run_id, Actions URL, or failed runs on a PR).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"failed_only\":{\"type\":\"boolean\"}}}",
+        },
+        ToolSpec {
+            name: "pull_request_create",
+            description: "Push the current branch and open a GitHub pull request, automatically linking it to this thread.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"},\"base_ref\":{\"type\":\"string\"},\"draft\":{\"type\":\"boolean\"},\"thread_id\":{\"type\":\"string\"}}}",
+        },
+        ToolSpec {
+            name: "pull_request_list",
+            description: "List GitHub pull requests for a repository or checkout directory.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"state\":{\"type\":\"string\",\"enum\":[\"open\",\"closed\",\"merged\",\"all\"]},\"limit\":{\"type\":\"integer\"},\"refresh\":{\"type\":\"boolean\"}}}",
+        },
+        ToolSpec {
+            name: "pull_request_get",
+            description: "Fetch detailed metadata, checks, and optional activity or diff for a GitHub pull request.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"cwd\":{\"type\":\"string\"},\"include_diff\":{\"type\":\"boolean\"},\"include_activity\":{\"type\":\"boolean\"}}}",
+        },
+        ToolSpec {
+            name: "pull_request_merge",
+            description: "Merge a GitHub pull request (or enable auto-merge) using the repository's allowed merge method.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"merge_method\":{\"type\":\"string\",\"enum\":[\"merge\",\"squash\",\"rebase\"]},\"auto_merge\":{\"type\":\"boolean\"},\"expected_head_sha\":{\"type\":\"string\"}}}",
+        },
+        ToolSpec {
+            name: "pull_request_review",
+            description: "Submit a pull request review (comment, approve, or request-changes).",
+            params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"verdict\":{\"type\":\"string\",\"enum\":[\"comment\",\"approve\",\"request-changes\"]},\"body\":{\"type\":\"string\"},\"expected_head_sha\":{\"type\":\"string\"}},\"required\":[\"verdict\"]}",
+        },
+        ToolSpec {
+            name: "pull_request_checks",
+            description: "Read the latest CI status checks for a GitHub pull request.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"repository\":{\"type\":\"string\"},\"number\":{\"type\":\"integer\"},\"cwd\":{\"type\":\"string\"}}}",
+        },
+    ]
 }
 
 /// 1-call Neovim-style Falq app control plane tools (instant Web + Android live broadcast, zero reload).
@@ -171,8 +233,8 @@ priv fn workspace_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash",
-            description: "Run a shell command; without timeout_ms it may run 10 minutes while it keeps printing, or 60s in silence. Set cache_key (or 'auto') to cache deterministic read-only/check commands.",
-            params_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"cache_key\":{\"type\":\"string\",\"description\":\"Optional action-cache key ('auto' or custom key) for read-only/check commands.\"}},\"required\":[\"command\"]}",
+            description: "Run a shell command; set wait_ms_before_async to park long jobs as task-N, is_daemon for persistent processes, or cache_key ('auto') for read-only commands.",
+            params_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"wait_ms_before_async\":{\"type\":\"integer\",\"description\":\"Milliseconds to wait before parking a still-running command as an async background task (task-N).\"},\"is_daemon\":{\"type\":\"boolean\",\"description\":\"Set true for long-running background support processes (dev servers, watchers) that survive turn shutdown.\"},\"notification_timeout_seconds\":{\"type\":\"integer\",\"description\":\"Notify if a parked background command is still running after this many seconds.\"},\"cache_key\":{\"type\":\"string\",\"description\":\"Optional action-cache key ('auto' or custom key) for read-only/check commands.\"}},\"required\":[\"command\"]}",
         },
         ToolSpec {
             name: "glob",
@@ -553,7 +615,7 @@ priv fn deferred_tool_specs(filter: ToolSpecFilter) -> Vec<ToolSpec> {
 }
 
 /// The deferred tools by purpose, in the order the index shows them.
-priv const DEFERRED_TOOL_GROUPS: [(str, [str; 6]); 11] = [
+priv const DEFERRED_TOOL_GROUPS: [(str, [str; 6]); 14] = [
     ("code", ["ast", "syntax_search", "fuzzy_find", "", "", ""]),
     ("precise edits", ["hashline_read", "hashline_edit", "apply_patch", "", "", ""]),
     ("undo", ["checkpoint", "rewind", "", "", "", ""]),
@@ -565,6 +627,9 @@ priv const DEFERRED_TOOL_GROUPS: [(str, [str; 6]); 11] = [
     ("extensions", ["ext_list", "ext_new", "ext_check", "ext_apply", "ext_verify", "ext_errors"]),
     ("app control", ["falq_set_theme", "falq_settings_patch", "falq_open_mode", "falq_app_state", "", ""]),
     ("batch and archives", ["codemode_dag", "archive", "", "", "", ""]),
+    ("background tasks", ["manage_task", "schedule", "", "", "", ""]),
+    ("pull requests", ["pull_request_create", "pull_request_list", "pull_request_get", "pull_request_checks", "pull_request_review", "pull_request_merge"]),
+    ("pr watch and ci", ["watch_pull_request", "unwatch_pull_request", "ci_rerun", "", "", ""]),
 ]
 
 /// The deferred tools in two lines for a system prompt, or `""` when there are none. It does not change as a turn

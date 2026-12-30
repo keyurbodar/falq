@@ -1,0 +1,196 @@
+/// Unit and integration tests for `pkg/agent/bg_tasks.blood` and `bg_task_and_pr_tool_specs()`.
+namespace agent
+
+priv fn bg_wait_until(hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>, task_id: str, wanted_status: str, max_ms: u64) -> Option<BgTaskSnapshot> needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + max_ms * 1_000_000u64
+    loop {
+        if get_bg_task_status(hub, task_id, 4096u64) is .Some(snap) {
+            if snap.status == wanted_status {
+                return .Some(snap)
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            return get_bg_task_status(hub, task_id, 4096u64)
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+priv fn bg_wait_for_output(hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>, task_id: str, needle: str, max_ms: u64) -> Option<BgTaskSnapshot> needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + max_ms * 1_000_000u64
+    loop {
+        if get_bg_task_status(hub, task_id, 8192u64) is .Some(snap) {
+            if snap.recent_output.contains(needle) {
+                return .Some(snap)
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            return get_bg_task_status(hub, task_id, 8192u64)
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+test "tool_specs exposes bash async params and all 11 bg_task_and_pr_tool_specs with valid JSON schemas" {
+    let all = builtin_tool_specs()
+    let found_bash = false
+    for s in all.view_of() {
+        if s.name == "bash" {
+            found_bash = true
+            let schema = std.json.Value.parse(s.params_json)?
+            assert schema.is_object()
+            assert s.params_json.contains("\"wait_ms_before_async\":{\"type\":\"integer\"")
+            assert s.params_json.contains("\"is_daemon\":{\"type\":\"boolean\"")
+            assert s.params_json.contains("\"notification_timeout_seconds\":{\"type\":\"integer\"")
+        }
+    }
+    assert found_bash
+
+    let extras = bg_task_and_pr_tool_specs()
+    let expected = [
+        "manage_task",
+        "schedule",
+        "watch_pull_request",
+        "unwatch_pull_request",
+        "ci_rerun",
+        "pull_request_create",
+        "pull_request_list",
+        "pull_request_get",
+        "pull_request_merge",
+        "pull_request_review",
+        "pull_request_checks",
+    ]
+    assert [s.name.clone() for s in extras] == expected
+    for s in extras {
+        assert all.contains(s)
+        let schema = std.json.Value.parse(s.params_json)?
+        assert std.json.encode(schema.get("type")?) == "\"object\""
+    }
+}
+
+test "spawn_bg_task returns synchronous output when command exits within wait_ms and rejects destructive commands" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Threads.Live } {
+        let hub = std.sync.Shared.new_mutex<BgTaskHubState>(BgTaskHubState.new()?)
+        defer {
+            close_bg_task_hub(hub)
+            std.sync.Shared.release_mutex<BgTaskHubState>(move hub)
+        }
+        let log_dir = "/tmp/falq-bg-test-sync-${std.sys.Clock.wall().ns}"
+        defer { let _ = (try std.sys.Fs.remove_tree(log_dir)).is_ok() }
+
+        let ok_res = spawn_bg_task(hub, "t1", "echo hello-sync", "", false, 2000u64, 0u64, [], log_dir)
+        assert ok_res is .Ok(out) && out.trim() == "hello-sync"
+        assert list_bg_tasks(hub, "t1").is_empty()
+
+        let fail_res = spawn_bg_task(hub, "t1", "echo bad-out && exit 7", "", false, 2000u64, 0u64, [], log_dir)
+        assert fail_res is .Ok(out) && out.contains("[exit=7]") && out.contains("bad-out")
+
+        let blocked = spawn_bg_task(hub, "t1", "rm -rf /", "", false, 500u64, 0u64, [], log_dir)
+        assert blocked is .Err(msg) && msg.contains("bash_guard")
+    }
+}
+
+test "spawn_bg_task parks async task-N, writes log file, supports send_bg_task_input, kill_bg_task, and cancel_thread_bg_tasks" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Threads.Live } {
+        let hub = std.sync.Shared.new_mutex<BgTaskHubState>(BgTaskHubState.new()?)
+        defer {
+            close_bg_task_hub(hub)
+            std.sync.Shared.release_mutex<BgTaskHubState>(move hub)
+        }
+        let log_dir = "/tmp/falq-bg-test-async-${std.sys.Clock.wall().ns}"
+        defer { let _ = (try std.sys.Fs.remove_tree(log_dir)).is_ok() }
+
+        // 1. Park an interactive `cat` task with wait_ms = 0, send stdin, verify output in log & snapshot, then kill.
+        let parked = spawn_bg_task(hub, "t-main", "cat", "", false, 0u64, 0u64, [], log_dir)
+        let .Ok(parked_json) = parked else { assert false; return }
+        let payload = std.json.decode<BgTaskSpawnPayload>(parked_json)?
+        assert payload.task_id == "task-1"
+        assert payload.status == "running"
+        assert !payload.is_daemon
+        assert payload.log_path == "${log_dir}/task-1.log"
+        assert payload.pid > 0u64
+
+        let sent = send_bg_task_input(hub, "task-1", "ping-from-stdin\n")
+        assert sent == .Ok(true)
+
+        let seen = bg_wait_for_output(hub, "task-1", "ping-from-stdin", 3000u64)
+        assert seen is .Some(snap) && snap.status == "running" && snap.recent_output.contains("ping-from-stdin")
+        let log_text = std.sys.Fs.read_text(payload.log_path)?
+        assert log_text.contains("ping-from-stdin")
+
+        let killed = kill_bg_task(hub, "task-1")
+        assert killed is .Ok(ks) && ks.status == "killed" && ks.finished_at_ms > 0i64
+
+        // Sending stdin to a killed task fails cleanly.
+        assert send_bg_task_input(hub, "task-1", "late\n") is .Err(_)
+
+        // 2. Natural exit updates status to "exited" with exit_code.
+        let short_async = spawn_bg_task(hub, "t-main", "sleep 0.12 && echo finished-ok", "", false, 10u64, 0u64, [], log_dir)
+        let .Ok(short_json) = short_async else { assert false; return }
+        let short_payload = std.json.decode<BgTaskSpawnPayload>(short_json)?
+        assert short_payload.task_id == "task-2"
+        let exited = bg_wait_until(hub, "task-2", "exited", 4000u64)
+        assert exited is .Some(es) && es.status == "exited" && es.exit_code == 0i64 && es.recent_output.contains("finished-ok")
+
+        // 3. cancel_thread_bg_tasks kills non-daemon tasks on that thread while sparing daemons and other threads.
+        let non_daemon = spawn_bg_task(hub, "t-cancel", "sleep 30", "", false, 0u64, 0u64, [], log_dir)
+        let daemon = spawn_bg_task(hub, "t-cancel", "sleep 30", "", true, 0u64, 0u64, [], log_dir)
+        let other_thr = spawn_bg_task(hub, "t-other", "sleep 30", "", false, 0u64, 0u64, [], log_dir)
+        let .Ok(nd_json) = non_daemon else { assert false; return }
+        let .Ok(dm_json) = daemon else { assert false; return }
+        let .Ok(ot_json) = other_thr else { assert false; return }
+        let nd_id = std.json.decode<BgTaskSpawnPayload>(nd_json)?.task_id
+        let dm_id = std.json.decode<BgTaskSpawnPayload>(dm_json)?.task_id
+        let ot_id = std.json.decode<BgTaskSpawnPayload>(ot_json)?.task_id
+
+        assert list_bg_tasks(hub, "t-cancel").len() == 2u64
+        cancel_thread_bg_tasks(hub, "t-cancel")
+
+        assert get_bg_task_status(hub, nd_id) is .Some(s) && s.status == "killed"
+        assert get_bg_task_status(hub, dm_id) is .Some(s) && s.status == "running" && s.is_daemon
+        assert get_bg_task_status(hub, ot_id) is .Some(s) && s.status == "running"
+    }
+}
+
+test "InTurnTimerHub handles one-shot, recurring max_iterations, and TimerCondition early cancellation" {
+    provide { std.sys.Random.Live } {
+        let hub = InTurnTimerHub.new()?
+        let t_never = hub.schedule_timer("thr-1", "always fire", 10_000i64, "", "never", false, 1i64)
+        let t_any = hub.schedule_timer("thr-1", "cancel on any", 10_000i64, "", "any", false, 1i64)
+        let t_sender = hub.schedule_timer("thr-1", "cancel on task-1", 10_000i64, "", "task-1", false, 1i64)
+        let t_other_sender = hub.schedule_timer("thr-1", "cancel on task-2", 10_000i64, "", "task-2", false, 1i64)
+        let t_other_thr = hub.schedule_timer("thr-2", "other thread", 10_000i64, "", "any", false, 1i64)
+
+        assert hub.list_timers("thr-1").len() == 4u64
+        assert hub.list_timers("thr-2").len() == 1u64
+
+        // Incoming message from "task-1" on "thr-1" cancels t_any and t_sender, leaves t_never, t_other_sender, and thr-2 intact.
+        let cancelled = hub.cancel_matching_timers("thr-1", "task-1")
+        assert cancelled == 2u64
+
+        // Manual cancel on t_other_sender succeeds once, then returns false.
+        assert hub.cancel_timer(t_other_sender.timer_id)
+        assert !hub.cancel_timer(t_other_sender.timer_id)
+
+        // Claiming before fire_at_ms yields nothing.
+        assert hub.claim_due_timers(9_999i64).is_empty()
+
+        // Claiming at 10_000ms fires only t_never and t_other_thr, and marks both cancelled (one-shot).
+        let fired = hub.claim_due_timers(10_000i64)
+        assert [f.timer_id.clone() for f in fired] == [t_never.timer_id.clone(), t_other_thr.timer_id.clone()]
+        assert fired[0].fired_count == 1i64
+        assert hub.claim_due_timers(20_000i64).is_empty()
+
+        // Recurring interval timer advances and stops at max_iterations = 2.
+        let rec = hub.schedule_timer("thr-1", "heartbeat", 1000i64, "every:5s", "never", true, 2i64)
+        let f1 = hub.claim_due_timers(1000i64)
+        assert f1.len() == 1u64 && f1[0].timer_id == rec.timer_id && f1[0].fired_count == 1i64
+        assert hub.claim_due_timers(5999i64).is_empty()
+        let f2 = hub.claim_due_timers(6000i64)
+        assert f2.len() == 1u64 && f2[0].fired_count == 2i64
+        assert hub.claim_due_timers(20_000i64).is_empty()
+
+        let _ = t_any
+        let _ = t_sender
+    }
+}

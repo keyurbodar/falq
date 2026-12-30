@@ -1,0 +1,974 @@
+/// Background shell tasks (`task-N`), `manage_task`, and in-turn `schedule` timers (`TimerCondition`).
+/// 100% Pure Blood: zero `unsafe`, zero `.Env`, zero `Map.new` (`std.SecureMap` only).
+namespace agent
+
+/// Maximum rolling in-memory output kept per background task snapshot.
+priv const BG_RECENT_MAX_BYTES: u64 = 16_384u64
+/// Default tail bytes returned by `get_bg_task_status` when `tail_bytes` is 0.
+priv const BG_DEFAULT_TAIL_BYTES: u64 = 8_192u64
+/// Poll slice in milliseconds while waiting synchronously or draining a background task.
+priv const BG_POLL_SLICE_MS: u64 = 10u64
+/// Maximum number of queued stdin chunks per background task.
+priv const BG_STDIN_QUEUE_CAP: u64 = 64u64
+/// Grace window in milliseconds between `SIGTERM` and `SIGKILL` when killing a background task.
+priv const BG_KILL_GRACE_MS: u64 = 200u64
+/// Maximum minutes scanned ahead when computing the next cron fire timestamp.
+priv const CRON_LOOKAHEAD_MINS: u64 = 527_040u64
+
+@derive(std.Json, Eq, Show)
+pub struct BgTaskSnapshot {
+    pub task_id: str
+    pub thread_id: str
+    pub command: str
+    pub cwd: str
+    pub is_daemon: bool
+    /// `"running" | "exited" | "killed"`
+    pub status: str
+    pub exit_code: i64
+    pub pid: u64
+    pub started_at_ms: i64
+    pub finished_at_ms: i64
+    pub recent_output: str
+    pub log_path: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BgTaskSpawnPayload {
+    pub task_id: str
+    pub status: str
+    pub log_path: str
+    pub is_daemon: bool
+    pub pid: u64
+    pub notification_timeout_s: u64 = 0u64
+}
+
+priv struct BgTaskEntry {
+    pub seq: u64
+    pub snapshot: BgTaskSnapshot
+    pub stdin_open: bool
+    pub stdin_sink_box: u64
+    pub kill_box: u64
+    pub thread_box: u64
+    pub notification_deadline_ms: i64 = 0i64
+    pub notification_fired: bool = false
+}
+
+/// Thread-safe hub state for background shell tasks, backed by `std.SecureMap`.
+pub struct BgTaskHubState {
+    priv next_seq: u64 = 0u64
+    pub tasks: std.SecureMap<str, BgTaskEntry>
+}
+
+pub fn BgTaskHubState.new() -> BgTaskHubState needs { std.sys.Random } fails { std.sys.IoError } {
+    BgTaskHubState {
+        next_seq: 0u64,
+        tasks: std.SecureMap.new()?,
+    }
+}
+
+priv fn bg_wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn exit_to_i64(ex: std.sys.Exit) -> i64 {
+    match ex {
+        .Code { code } => code.to_i64()
+        .Signal { number } => -number.to_i64()
+        .Unknown => -1i64
+    }
+}
+
+priv fn append_capped_tail(existing: str, chunk: str, max_bytes: u64) -> str {
+    if chunk.is_empty() {
+        return existing.clone()
+    }
+    let combined = "${existing}${chunk}"
+    if combined.len() <= max_bytes {
+        return combined
+    }
+    let cut = ceil_char_boundary(combined, combined.len() - max_bytes)
+    combined[cut..combined.len()].clone()
+}
+
+priv fn append_log_file(path: str, text: str) needs { std.sys.Fs } {
+    if path.is_empty() || text.is_empty() {
+        return
+    }
+    if (try std.sys.Fs.open(path, .Append)) is .Ok(fd) {
+        let _ = (try std.sys.Fs.write_all(fd, text)).is_ok()
+        let _ = (try std.sys.Fs.close(move fd)).is_ok()
+        return
+    }
+    let _ = (try std.sys.write_text(path, text)).is_ok()
+}
+
+priv fn read_log_tail(path: str, tail_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .None
+    }
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return .None
+    let cap = if tail_bytes == 0u64 { BG_DEFAULT_TAIL_BYTES } else { tail_bytes }
+    if text.len() <= cap {
+        return .Some(text)
+    }
+    let start = ceil_char_boundary(text, text.len() - cap)
+    .Some(text[start..text.len()].clone())
+}
+
+priv fn release_stdin_box(box_id: u64) {
+    if box_id == 0u64 {
+        return
+    }
+    if std.hot.try_box_take<std.sync.Sink<Vec<u8>>>(box_id) is .Some(sink) {
+        std.sync.Sink.close<Vec<u8>>(sink)
+        std.sync.Sink.release<Vec<u8>>(move sink)
+    }
+}
+
+priv fn release_kill_box(box_id: u64) {
+    if box_id == 0u64 {
+        return
+    }
+    if std.hot.try_box_take<std.sync.Shared<std.sync.Atomic<bool>>>(box_id) is .Some(flag) {
+        std.sync.Shared.release_atomic<bool>(move flag)
+    }
+}
+
+priv fn join_thread_box(box_id: u64) {
+    if box_id == 0u64 {
+        return
+    }
+    if std.hot.try_box_take<std.sys.Thread<()>>(box_id) is .Some(th) {
+        std.sys.Thread.join<()>(move th)
+    }
+}
+
+priv fn try_join_finished_thread_box(box_id: u64) -> bool {
+    if box_id == 0u64 {
+        return true
+    }
+    let done = std.hot.try_with_box<std.sys.Thread<()>, bool>(box_id, { th => th.is_finished() }) ?? true
+    if !done {
+        return false
+    }
+    join_thread_box(box_id)
+    true
+}
+
+priv fn drain_nonblocking(mut child: std.sys.IoChild, mut out_buf: std.bytes.Bytes, mut err_buf: std.bytes.Bytes, wait_ms: u64) -> (bool, bool, bool) {
+    let got_any = false
+    let stdout_eof = false
+    let stderr_eof = false
+    match try child.read_stdout_within(mut out_buf, wait_ms * 1_000_000u64) {
+        .Ok(0u64) => stdout_eof = true
+        .Ok(_) => got_any = true
+        .Err(std.sys.IoError { kind, .. }) => if kind != .TimedOut && kind != .WouldBlock { stdout_eof = true }
+    }
+    for _ in 0u64..16u64 {
+        match try child.read_stderr_within(mut err_buf, 0u64) {
+            .Ok(0u64) => {
+                stderr_eof = true
+                break
+            }
+            .Ok(_) => got_any = true
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind != .TimedOut && kind != .WouldBlock {
+                    stderr_eof = true
+                }
+                break
+            }
+        }
+    }
+    (got_any, stdout_eof, stderr_eof)
+}
+
+priv linear struct BgWorkerArg {
+    pub hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>
+    pub task_id: str
+    pub log_path: str
+    pub child: std.sys.IoChild
+    pub stdin_ch: std.sync.Channel<Vec<u8>>
+    pub kill_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    pub pid: u32
+}
+
+priv fn flush_worker_stdin(mut child: std.sys.IoChild, stdin_ch: std.sync.Channel<Vec<u8>>, mut stdin_ok: bool) {
+    if !stdin_ok {
+        return
+    }
+    let pending: Vec<Vec<u8>> = []
+    let _ = stdin_ch.drain(mut pending)
+    for chunk in pending {
+        if chunk.is_empty() {
+            continue
+        }
+        if (try child.write_all(chunk.view_of())).is_err() {
+            stdin_ok = false
+            return
+        }
+    }
+}
+
+priv fn record_bg_chunk(
+    hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
+    task_id: str,
+    log_path: str,
+    chunk: str,
+) needs { std.sys.Fs } {
+    if chunk.is_empty() {
+        return
+    }
+    append_log_file(log_path, chunk)
+    std.sync.Shared.with_mutex<BgTaskHubState, ()>(hub) { mut st =>
+        if st.tasks.index_of_str_opt(task_id) is .Some(idx) {
+            st.tasks.with_value_mut(idx) { mut e =>
+                e.snapshot.recent_output = append_capped_tail(e.snapshot.recent_output, chunk, BG_RECENT_MAX_BYTES)
+            }
+        }
+    }
+}
+
+priv fn finish_bg_entry(
+    hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
+    task_id: str,
+    status: str,
+    exit_code: i64,
+    finished_at_ms: i64,
+) {
+    let sink_box = std.sync.Shared.with_mutex<BgTaskHubState, u64>(hub) { mut st =>
+        let taken_sink = 0u64
+        if st.tasks.index_of_str_opt(task_id) is .Some(idx) {
+            st.tasks.with_value_mut(idx) { mut e =>
+                if e.snapshot.status == "running" {
+                    e.snapshot.status = status.clone()
+                    e.snapshot.exit_code = exit_code
+                    e.snapshot.finished_at_ms = finished_at_ms
+                }
+                e.stdin_open = false
+                taken_sink = e.stdin_sink_box
+                e.stdin_sink_box = 0u64
+            }
+        }
+        taken_sink
+    }
+    release_stdin_box(sink_box)
+}
+
+priv fn run_bg_worker(move arg: BgWorkerArg) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let BgWorkerArg { hub, task_id, log_path, child, stdin_ch, kill_flag, pid } = move arg
+    defer std.sync.Shared.release_mutex<BgTaskHubState>(move hub)
+    defer std.sync.Channel.release<Vec<u8>>(move stdin_ch)
+    defer std.sync.Shared.release_atomic<bool>(move kill_flag)
+
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let stdin_ok = true
+    let stdout_open = true
+    let killed = false
+    let exit_opt: Option<std.sys.Exit> = .None
+
+    loop {
+        let wants_kill = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(kill_flag) { a => a.load(std.sync.Ordering.Acquire) }
+        if wants_kill {
+            killed = true
+            break
+        }
+
+        flush_worker_stdin(mut child, stdin_ch, mut stdin_ok)
+
+        out_buf.clear()
+        err_buf.clear()
+        if stdout_open {
+            let (_, out_eof, _) = drain_nonblocking(mut child, mut out_buf, mut err_buf, BG_POLL_SLICE_MS)
+            if out_eof {
+                stdout_open = false
+            }
+        } else {
+            let _ = drain_nonblocking(mut child, mut out_buf, mut err_buf, 0u64)
+        }
+
+        let out_str = if out_buf.is_empty() { "" } else { strip_ansi(std.text.from_utf8_lossy(out_buf.view_of())) }
+        let err_str = if err_buf.is_empty() { "" } else { strip_ansi(std.text.from_utf8_lossy(err_buf.view_of())) }
+        let combined = join_bash_streams(out_str, err_str)
+        if !combined.is_empty() {
+            record_bg_chunk(hub, task_id, log_path, combined)
+        }
+
+        let wait_res = if stdout_open {
+            try child.try_wait()
+        } else {
+            try child.wait_within(BG_POLL_SLICE_MS * 1_000_000u64)
+        }
+        match wait_res {
+            .Ok(.Some(ex)) => {
+                exit_opt = .Some(ex)
+                break
+            }
+            .Ok(.None) => ()
+            .Err(_) => {
+                exit_opt = .Some(.Unknown)
+                break
+            }
+        }
+    }
+
+    let was_killed = killed || std.sync.Shared.with<std.sync.Atomic<bool>, bool>(kill_flag) { a => a.load(std.sync.Ordering.Acquire) }
+    if was_killed {
+        terminate_process_group(pid, BG_KILL_GRACE_MS)
+        std.sys.IoChild.abort(move child)
+        finish_bg_entry(hub, task_id, "killed", -9i64, bg_wall_ms())
+        return
+    }
+
+    let final_code = match try std.sys.IoChild.close(move child) {
+        .Ok(final_out) => {
+            let tail_out = strip_ansi(final_out.stdout)
+            let tail_err = strip_ansi(final_out.stderr)
+            let tail_joined = join_bash_streams(tail_out, tail_err)
+            if !tail_joined.is_empty() {
+                record_bg_chunk(hub, task_id, log_path, tail_joined)
+            }
+            exit_to_i64(final_out.status)
+        }
+        .Err(_) => match exit_opt {
+            .Some(ex) => exit_to_i64(ex)
+            .None => -1i64
+        }
+    }
+    finish_bg_entry(hub, task_id, "exited", final_code, bg_wall_ms())
+}
+
+priv fn format_sync_output(stdout: str, stderr: str, exit_code: i64) -> str {
+    let combined = join_bash_streams(strip_ansi(stdout), strip_ansi(stderr))
+    if exit_code == 0i64 {
+        combined
+    } else if combined.is_empty() {
+        "[exit=${exit_code}]"
+    } else {
+        "[exit=${exit_code}]\n${combined}"
+    }
+}
+
+/// Spawns a shell command: returns its synchronous output if it finishes within `wait_ms`,
+/// OR parks it as `"task-N"`, writes output to `<log_dir>/task-N.log`, spawns a clean
+/// background reader/waiter thread, and returns a structured JSON payload containing
+/// `task_id`, `status: "running"`, `log_path`, and `is_daemon`.
+pub fn spawn_bg_task(
+    hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
+    thread_id: str,
+    command: str,
+    cwd: str,
+    is_daemon: bool,
+    wait_ms: u64,
+    notification_timeout_s: u64,
+    base_env: Vec<str>,
+    log_dir: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } {
+    let verdict = classify_bash_command(command)
+    if verdict.risk == .Destructive {
+        return .Err("blocked by bash_guard: ${verdict.reason}")
+    }
+    let child = match try std.sys.spawn_io(
+        std.sys.Command {
+            program: "/bin/sh",
+            args: ["-c", command.clone()],
+            cwd: cwd.clone(),
+            env: .Some(merge_child_env(base_env.view_of(), [])),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 0u64,
+        },
+        std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true },
+    ) {
+        .Ok(c) => move c
+        .Err(e) => return .Err("failed to spawn background command: ${e.kind.message()}")
+    }
+
+    let pid = child.pid()
+    let started_at_ms = bg_wall_ms()
+    let start_mono = std.sys.Clock.now()
+    let deadline_mono = start_mono + wait_ms * 1_000_000u64
+
+    let sync_out = std.bytes.Bytes.new()
+    let sync_err = std.bytes.Bytes.new()
+    let sync_exit: Option<std.sys.Exit> = .None
+    let stdout_open = true
+
+    if wait_ms > 0u64 {
+        loop {
+            let now_mono = std.sys.Clock.now()
+            let rem_ms = if now_mono >= deadline_mono {
+                0u64
+            } else {
+                std.num.min<u64>((deadline_mono - now_mono) / 1_000_000u64, BG_POLL_SLICE_MS)
+            }
+            if stdout_open {
+                let (_, out_eof, _) = drain_nonblocking(mut child, mut sync_out, mut sync_err, rem_ms)
+                if out_eof {
+                    stdout_open = false
+                }
+            } else {
+                let _ = drain_nonblocking(mut child, mut sync_out, mut sync_err, 0u64)
+            }
+            let wait_res = if stdout_open {
+                try child.try_wait()
+            } else {
+                try child.wait_within(rem_ms * 1_000_000u64)
+            }
+            if wait_res is .Ok(.Some(ex)) {
+                sync_exit = .Some(ex)
+                break
+            }
+            if std.sys.Clock.now() >= deadline_mono {
+                break
+            }
+        }
+    }
+
+    if sync_exit is .Some(ex) {
+        match try std.sys.IoChild.close(move child) {
+            .Ok(rest) => {
+                sync_out.push_str(rest.stdout)
+                sync_err.push_str(rest.stderr)
+                let code = exit_to_i64(rest.status)
+                return .Ok(format_sync_output(
+                    std.text.from_utf8_lossy(sync_out.view_of()),
+                    std.text.from_utf8_lossy(sync_err.view_of()),
+                    code,
+                ))
+            }
+            .Err(_) => {
+                return .Ok(format_sync_output(
+                    std.text.from_utf8_lossy(sync_out.view_of()),
+                    std.text.from_utf8_lossy(sync_err.view_of()),
+                    exit_to_i64(ex),
+                ))
+            }
+        }
+    }
+
+    let eff_log_dir = if log_dir.trim().is_empty() { "/tmp/falq-bg-tasks" } else { log_dir.trim() }
+    if (try std.sys.Fs.make_dir_all(eff_log_dir)).is_err() {
+        terminate_process_group(pid, BG_KILL_GRACE_MS)
+        std.sys.IoChild.abort(move child)
+        return .Err("failed to create log directory '${eff_log_dir}'")
+    }
+
+    let initial_text = join_bash_streams(
+        strip_ansi(std.text.from_utf8_lossy(sync_out.view_of())),
+        strip_ansi(std.text.from_utf8_lossy(sync_err.view_of())),
+    )
+
+    let stdin_ch = std.sync.Channel.new<Vec<u8>>(BG_STDIN_QUEUE_CAP)
+    let stdin_sink = std.sync.Channel.sink<Vec<u8>>(stdin_ch)
+    let stdin_sink_box = match std.hot.try_box_new_shared<std.sync.Sink<Vec<u8>>>(move stdin_sink) {
+        .Ok(b) => b
+        .Err(back) => {
+            std.sync.Sink.release<Vec<u8>>(move back)
+            std.sync.Channel.release<Vec<u8>>(move stdin_ch)
+            terminate_process_group(pid, BG_KILL_GRACE_MS)
+            std.sys.IoChild.abort(move child)
+            return .Err("too many live background tasks")
+        }
+    }
+
+    let kill_flag = std.sync.Shared.new_atomic<bool>(false)
+    let kill_flag_worker = kill_flag.share()
+    let kill_box = match std.hot.try_box_new_shared<std.sync.Shared<std.sync.Atomic<bool>>>(move kill_flag) {
+        .Ok(b) => b
+        .Err(back) => {
+            std.sync.Shared.release_atomic<bool>(move back)
+            std.sync.Shared.release_atomic<bool>(move kill_flag_worker)
+            release_stdin_box(stdin_sink_box)
+            std.sync.Channel.release<Vec<u8>>(move stdin_ch)
+            terminate_process_group(pid, BG_KILL_GRACE_MS)
+            std.sys.IoChild.abort(move child)
+            return .Err("too many live background tasks")
+        }
+    }
+
+    let notif_deadline = if notification_timeout_s > 0u64 && !is_daemon {
+        started_at_ms + notification_timeout_s.to_i64() * 1000i64
+    } else {
+        0i64
+    }
+
+    let (task_id, log_path) = std.sync.Shared.with_mutex<BgTaskHubState, (str, str)>(hub) { mut st =>
+        st.next_seq += 1u64
+        let seq = st.next_seq
+        let tid = "task-${seq}"
+        let lp = std.path.join(eff_log_dir, "${tid}.log")
+        let snap = BgTaskSnapshot {
+            task_id: tid.clone(),
+            thread_id: thread_id.clone(),
+            command: command.clone(),
+            cwd: cwd.clone(),
+            is_daemon: is_daemon,
+            status: "running",
+            exit_code: 0i64,
+            pid: pid.to_u64(),
+            started_at_ms: started_at_ms,
+            finished_at_ms: 0i64,
+            recent_output: append_capped_tail("", initial_text, BG_RECENT_MAX_BYTES),
+            log_path: lp.clone(),
+        }
+        st.tasks.insert(tid.clone(), BgTaskEntry {
+            seq: seq,
+            snapshot: snap,
+            stdin_open: true,
+            stdin_sink_box: stdin_sink_box,
+            kill_box: kill_box,
+            thread_box: 0u64,
+            notification_deadline_ms: notif_deadline,
+        })
+        (tid, lp)
+    }
+
+    let _ = (try std.sys.write_text(log_path, initial_text)).is_ok()
+
+    let worker_arg = BgWorkerArg {
+        hub: hub.share(),
+        task_id: task_id.clone(),
+        log_path: log_path.clone(),
+        child: move child,
+        stdin_ch: move stdin_ch,
+        kill_flag: move kill_flag_worker,
+        pid: pid,
+    }
+    match std.sys.Thread.spawn<BgWorkerArg, ()>(
+        move worker_arg,
+        std.sys.Thread.Options { name: .Some("bg-${task_id}") },
+        { move a => run_bg_worker(move a) },
+    ) {
+        .Ok(th) => {
+            match std.hot.try_box_new_shared<std.sys.Thread<()>>(move th) {
+                .Ok(tbox) => {
+                    std.sync.Shared.with_mutex<BgTaskHubState, ()>(hub) { mut st =>
+                        if st.tasks.index_of_str_opt(task_id) is .Some(idx) {
+                            st.tasks.with_value_mut(idx) { mut e => e.thread_box = tbox }
+                        }
+                    }
+                }
+                .Err(back_th) => {
+                    std.sys.Thread.join<()>(move back_th)
+                }
+            }
+        }
+        .Err(spawn_err) => {
+            let BgWorkerArg { hub: h_back, child: c_back, stdin_ch: ch_back, kill_flag: kf_back, .. } = move spawn_err.arg
+            terminate_process_group(pid, BG_KILL_GRACE_MS)
+            std.sys.IoChild.abort(move c_back)
+            std.sync.Channel.release<Vec<u8>>(move ch_back)
+            std.sync.Shared.release_atomic<bool>(move kf_back)
+            std.sync.Shared.release_mutex<BgTaskHubState>(move h_back)
+            let (sbox, kbox) = std.sync.Shared.with_mutex<BgTaskHubState, (u64, u64)>(hub) { mut st =>
+                if st.tasks.remove(task_id) is .Some(removed) {
+                    (removed.stdin_sink_box, removed.kill_box)
+                } else {
+                    (0u64, 0u64)
+                }
+            }
+            release_stdin_box(sbox)
+            release_kill_box(kbox)
+            return .Err("failed to spawn background watcher thread: ${spawn_err.error.kind.message()}")
+        }
+    }
+
+    let payload = BgTaskSpawnPayload {
+        task_id: task_id,
+        status: "running",
+        log_path: log_path,
+        is_daemon: is_daemon,
+        pid: pid.to_u64(),
+        notification_timeout_s: notification_timeout_s,
+    }
+    .Ok(std.json.encode(payload))
+}
+
+priv fn reap_finished_threads(hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>) {
+    let candidates: Vec<(str, u64)> = std.sync.Shared.with_mutex<BgTaskHubState, Vec<(str, u64)>>(hub) { mut st =>
+        let out: Vec<(str, u64)> = []
+        for e in st.tasks.values_view() {
+            if e.snapshot.status != "running" && e.thread_box != 0u64 {
+                out.push((e.snapshot.task_id.clone(), e.thread_box))
+            }
+        }
+        out
+    }
+    for (tid, tbox) in candidates {
+        if try_join_finished_thread_box(tbox) {
+            std.sync.Shared.with_mutex<BgTaskHubState, ()>(hub) { mut st =>
+                if st.tasks.index_of_str_opt(tid) is .Some(idx) {
+                    st.tasks.with_value_mut(idx) { mut e =>
+                        if e.thread_box == tbox {
+                            e.thread_box = 0u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Lists all background tasks for `thread_id` (or every task when `thread_id` is empty), sorted by spawn order.
+pub fn list_bg_tasks(
+    hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
+    thread_id: str,
+) -> Vec<BgTaskSnapshot> {
+    reap_finished_threads(hub)
+    let filter_tid = thread_id.trim()
+    let pairs: Vec<(u64, BgTaskSnapshot)> = std.sync.Shared.with_mutex<BgTaskHubState, Vec<(u64, BgTaskSnapshot)>>(hub) { mut st =>
+        let out: Vec<(u64, BgTaskSnapshot)> = []
+        for e in st.tasks.values_view() {
+            if filter_tid.is_empty() || e.snapshot.thread_id == filter_tid {
+                out.push((e.seq, e.snapshot.clone()))
+            }
+        }
+        out
+    }
+    pairs.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    [p.1.clone() for p in pairs]
+}
+
+/// Returns the live status snapshot of `task_id` with up to `tail_bytes` of recent log output.
+pub fn get_bg_task_status(
+    hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
+    task_id: str,
+    tail_bytes: u64 = BG_DEFAULT_TAIL_BYTES,
+) -> Option<BgTaskSnapshot> needs { std.sys.Fs } {
+    reap_finished_threads(hub)
+    let snap = std.sync.Shared.with_mutex<BgTaskHubState, Option<BgTaskSnapshot>>(hub) { mut st =>
+        match st.tasks.get_view_str(task_id) {
+            .Some(e) => .Some(e.snapshot.clone())
+            .None => .None
+        }
+    }
+    let .Some(found) = snap else { return .None }
+    if read_log_tail(found.log_path, tail_bytes) is .Some(tail) {
+        return .Some(BgTaskSnapshot { recent_output: tail, ..found })
+    }
+    .Some(found)
+}
+
+/// Writes `input` to the open stdin pipe of running background task `task_id`.
+pub fn send_bg_task_input(
+    hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
+    task_id: str,
+    input: str,
+) -> Result<bool, str> {
+    let lookup = std.sync.Shared.with_mutex<BgTaskHubState, Result<u64, str>>(hub) { mut st =>
+        let .Some(e) = st.tasks.get_view_str(task_id) else {
+            return .Err("background task '${task_id}' not found")
+        }
+        if e.snapshot.status != "running" || !e.stdin_open || e.stdin_sink_box == 0u64 {
+            return .Err("background task '${task_id}' is not accepting stdin (status: ${e.snapshot.status})")
+        }
+        .Ok(e.stdin_sink_box)
+    }
+    let sink_box = match lookup {
+        .Ok(b) => b
+        .Err(why) => return .Err(why)
+    }
+    let bytes = std.bytes.of_str(input)
+    let sent = std.hot.try_with_box<std.sync.Sink<Vec<u8>>, Result<(), str>>(sink_box, { sink =>
+        match std.sync.Sink.try_send<Vec<u8>>(sink, move bytes) {
+            .Ok(_) => .Ok(())
+            .Err(.Full { .. }) => .Err("stdin queue for '${task_id}' is full")
+            .Err(.Closed { .. }) => .Err("stdin pipe for '${task_id}' is closed")
+        }
+    }) ?? .Err("stdin pipe for '${task_id}' is closed")
+    match sent {
+        .Ok(_) => .Ok(true)
+        .Err(why) => .Err(why)
+    }
+}
+
+/// Terminates a background task (process group + reader thread) and returns its final snapshot.
+pub fn kill_bg_task(
+    hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
+    task_id: str,
+) -> Result<BgTaskSnapshot, str> needs { std.sys.Process, std.sys.Clock } {
+    let target = std.sync.Shared.with_mutex<BgTaskHubState, Option<(u64, u64, u64, BgTaskSnapshot)>>(hub) { mut st =>
+        let .Some(idx) = st.tasks.index_of_str_opt(task_id) else { return .None }
+        let out: (u64, u64, u64, BgTaskSnapshot) = (0u64, 0u64, 0u64, BgTaskSnapshot {
+            task_id: "", thread_id: "", command: "", cwd: "", is_daemon: false, status: "",
+            exit_code: 0i64, pid: 0u64, started_at_ms: 0i64, finished_at_ms: 0i64, recent_output: "", log_path: "",
+        })
+        st.tasks.with_value_mut(idx) { mut e =>
+            let tbox = e.thread_box
+            e.thread_box = 0u64
+            let kbox = e.kill_box
+            let pid = e.snapshot.pid
+            out = (pid, kbox, tbox, e.snapshot.clone())
+        }
+        .Some(out)
+    }
+    let .Some((pid, kbox, tbox, prev_snap)) = target else {
+        return .Err("background task '${task_id}' not found")
+    }
+    if kbox != 0u64 {
+        let _ = std.hot.try_with_box<std.sync.Shared<std.sync.Atomic<bool>>, ()>(kbox, { flag =>
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag) { a => a.store(true, std.sync.Ordering.Release) }
+        })
+    }
+    if prev_snap.status == "running" && pid > 1u64 {
+        terminate_process_group(pid.to_u32(), BG_KILL_GRACE_MS)
+    }
+    join_thread_box(tbox)
+    let (final_snap, take_kbox, take_sbox) = std.sync.Shared.with_mutex<BgTaskHubState, (BgTaskSnapshot, u64, u64)>(hub) { mut st =>
+        let snap = prev_snap.clone()
+        let rk = 0u64
+        let rs = 0u64
+        if st.tasks.index_of_str_opt(task_id) is .Some(idx) {
+            st.tasks.with_value_mut(idx) { mut e =>
+                if e.snapshot.status == "running" {
+                    e.snapshot.status = "killed"
+                    e.snapshot.exit_code = -9i64
+                    e.snapshot.finished_at_ms = bg_wall_ms()
+                }
+                e.stdin_open = false
+                rk = e.kill_box
+                e.kill_box = 0u64
+                rs = e.stdin_sink_box
+                e.stdin_sink_box = 0u64
+                snap = e.snapshot.clone()
+            }
+        }
+        (snap, rk, rs)
+    }
+    release_kill_box(take_kbox)
+    release_stdin_box(take_sbox)
+    .Ok(final_snap)
+}
+
+/// Cleanly shuts down all running non-daemon background tasks belonging to `thread_id`.
+/// Daemon tasks (`is_daemon == true`) survive turn/thread shutdown.
+pub fn cancel_thread_bg_tasks(
+    hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
+    thread_id: str,
+) needs { std.sys.Process, std.sys.Clock } {
+    let ids: Vec<str> = std.sync.Shared.with_mutex<BgTaskHubState, Vec<str>>(hub) { mut st =>
+        let out: Vec<str> = []
+        for e in st.tasks.values_view() {
+            if e.snapshot.thread_id == thread_id && e.snapshot.status == "running" && !e.snapshot.is_daemon {
+                out.push(e.snapshot.task_id.clone())
+            }
+        }
+        out
+    }
+    for tid in ids {
+        let _ = kill_bg_task(hub, tid)
+    }
+}
+
+/// Claims tasks whose `notification_timeout_s` deadline has elapsed while still running (each notifies at most once).
+pub fn claim_due_bg_notifications(
+    hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>,
+    now_ms: i64,
+) -> Vec<BgTaskSnapshot> {
+    std.sync.Shared.with_mutex<BgTaskHubState, Vec<BgTaskSnapshot>>(hub) { mut st =>
+        let due: Vec<BgTaskSnapshot> = []
+        let keys = st.tasks.keys()
+        for k in keys {
+            if st.tasks.index_of_str_opt(k) is .Some(idx) {
+                st.tasks.with_value_mut(idx) { mut e =>
+                    if e.snapshot.status == "running"
+                        && !e.snapshot.is_daemon
+                        && !e.notification_fired
+                        && e.notification_deadline_ms > 0i64
+                        && e.notification_deadline_ms <= now_ms
+                    {
+                        e.notification_fired = true
+                        due.push(e.snapshot.clone())
+                    }
+                }
+            }
+        }
+        due
+    }
+}
+
+/// Kills every running task (including daemons) and joins all background reader threads cleanly on shutdown.
+pub fn close_bg_task_hub(hub: std.sync.Shared<std.sync.Mutex<BgTaskHubState>>) needs { std.sys.Process, std.sys.Clock } {
+    let all_ids: Vec<str> = std.sync.Shared.with_mutex<BgTaskHubState, Vec<str>>(hub) { mut st =>
+        st.tasks.keys()
+    }
+    for tid in all_ids {
+        let _ = kill_bg_task(hub, tid)
+    }
+}
+
+// ---- In-Turn Schedule & Conditional Timers (`TimerCondition`) ----
+
+@derive(std.Json, Eq, Show)
+pub struct InTurnTimerRecord {
+    pub timer_id: str
+    pub thread_id: str
+    pub prompt: str
+    pub fire_at_ms: i64
+    pub cron_expr: str
+    /// `"never" | "any" | <sender_id>`
+    pub timer_condition: str
+    pub is_daemon: bool
+    pub max_iterations: i64
+    pub fired_count: i64
+    pub cancelled: bool
+}
+
+/// Thread-safe in-turn timer hub backed by `std.SecureMap` (zero `Map.new`).
+pub struct InTurnTimerHub {
+    priv next_seq: u64 = 0u64
+    pub timers: std.SecureMap<str, InTurnTimerRecord>
+}
+
+pub fn InTurnTimerHub.new() -> InTurnTimerHub needs { std.sys.Random } fails { std.sys.IoError } {
+    InTurnTimerHub {
+        next_seq: 0u64,
+        timers: std.SecureMap.new()?,
+    }
+}
+
+priv fn next_recurring_fire_ms(cron_expr: str, after_ms: i64) -> i64 {
+    let base_ms = if after_ms < 0i64 { 0u64 } else { after_ms.to_u64() }
+    match parse_routine_schedule(cron_expr, 0i64) {
+        .Every { period_ms } => (base_ms + period_ms).to_i64()
+        .Once { at_ms } => if at_ms > base_ms { at_ms.to_i64() } else { 0i64 }
+        .Cron { expr } => {
+            let start_min = (base_ms / 60_000u64) + 1u64
+            for step in 0u64..CRON_LOOKAHEAD_MINS {
+                let candidate_ms = (start_min + step) * 60_000u64
+                if durable.cron_matches(expr, utc_cron_time_from_ms(candidate_ms)) {
+                    return candidate_ms.to_i64()
+                }
+            }
+            0i64
+        }
+        .Never => 0i64
+    }
+}
+
+/// Registers a one-shot or recurring in-turn timer with optional `timer_condition` (`"never"|"any"|<sender_id>`).
+pub fn InTurnTimerHub.schedule_timer(
+    mut hub: InTurnTimerHub,
+    thread_id: str,
+    prompt: str,
+    fire_at_ms: i64,
+    cron_expr: str = "",
+    timer_condition: str = "never",
+    is_daemon: bool = false,
+    max_iterations: i64 = 1i64,
+) -> InTurnTimerRecord {
+    hub.next_seq += 1u64
+    let tid = "timer-${hub.next_seq}"
+    let cond = if timer_condition.trim().is_empty() { "never" } else { timer_condition.trim() }
+    let rec = InTurnTimerRecord {
+        timer_id: tid.clone(),
+        thread_id: thread_id.clone(),
+        prompt: prompt.clone(),
+        fire_at_ms: fire_at_ms,
+        cron_expr: cron_expr.trim(),
+        timer_condition: cond,
+        is_daemon: is_daemon,
+        max_iterations: max_iterations,
+        fired_count: 0i64,
+        cancelled: false,
+    }
+    hub.timers.insert(tid, rec.clone())
+    rec
+}
+
+/// Cancels active timers on `thread_id` whose `timer_condition` is `"any"` or matches `sender_id`.
+/// Timers with `timer_condition == "never"` are untouched. Returns how many timers were cancelled.
+pub fn InTurnTimerHub.cancel_matching_timers(mut hub: InTurnTimerHub, thread_id: str, sender_id: str) -> u64 {
+    let clean_sender = sender_id.trim()
+    let cancelled: u64 = 0u64
+    let keys = hub.timers.keys()
+    for k in keys {
+        if hub.timers.index_of_str_opt(k) is .Some(idx) {
+            hub.timers.with_value_mut(idx) { mut r =>
+                if r.cancelled || r.thread_id != thread_id {
+                    return
+                }
+                if r.timer_condition == "any" || (!clean_sender.is_empty() && r.timer_condition == clean_sender) {
+                    r.cancelled = true
+                    cancelled += 1u64
+                }
+            }
+        }
+    }
+    cancelled
+}
+
+/// Claims all active timers whose `fire_at_ms <= now_ms`. One-shot timers and timers reaching
+/// `max_iterations` are marked cancelled after claiming; recurring timers advance to their next tick.
+pub fn InTurnTimerHub.claim_due_timers(mut hub: InTurnTimerHub, now_ms: i64) -> Vec<InTurnTimerRecord> {
+    let due: Vec<InTurnTimerRecord> = []
+    let keys = hub.timers.keys()
+    for k in keys {
+        if hub.timers.index_of_str_opt(k) is .Some(idx) {
+            hub.timers.with_value_mut(idx) { mut r =>
+                if r.cancelled || r.fire_at_ms <= 0i64 || r.fire_at_ms > now_ms {
+                    return
+                }
+                r.fired_count += 1i64
+                let snapshot = r.clone()
+                if r.cron_expr.is_empty() || (r.max_iterations > 0i64 && r.fired_count >= r.max_iterations) {
+                    r.cancelled = true
+                } else {
+                    let next_ms = next_recurring_fire_ms(r.cron_expr, now_ms)
+                    if next_ms <= 0i64 {
+                        r.cancelled = true
+                    } else {
+                        r.fire_at_ms = next_ms
+                    }
+                }
+                due.push(snapshot)
+            }
+        }
+    }
+    due.sort_by { a, b =>
+        if a.fire_at_ms < b.fire_at_ms {
+            .Less
+        } else if a.fire_at_ms > b.fire_at_ms {
+            .Greater
+        } else if a.timer_id < b.timer_id {
+            .Less
+        } else if a.timer_id > b.timer_id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    due
+}
+
+/// Lists all timers belonging to `thread_id` (or all timers when `thread_id` is empty).
+pub fn InTurnTimerHub.list_timers(hub: InTurnTimerHub, thread_id: str = "") -> Vec<InTurnTimerRecord> {
+    let filter_tid = thread_id.trim()
+    let out: Vec<InTurnTimerRecord> = []
+    for r in hub.timers.values_view() {
+        if filter_tid.is_empty() || r.thread_id == filter_tid {
+            out.push(r.clone())
+        }
+    }
+    out.sort_by { a, b =>
+        if a.timer_id < b.timer_id { .Less } else if a.timer_id > b.timer_id { .Greater } else { .Equal }
+    }
+    out
+}
+
+/// Cancels a single timer by `timer_id`. Returns `true` if an active timer was cancelled.
+pub fn InTurnTimerHub.cancel_timer(mut hub: InTurnTimerHub, timer_id: str) -> bool {
+    let did_cancel = false
+    if hub.timers.index_of_str_opt(timer_id) is .Some(idx) {
+        hub.timers.with_value_mut(idx) { mut r =>
+            if !r.cancelled {
+                r.cancelled = true
+                did_cancel = true
+            }
+        }
+    }
+    did_cancel
+}

@@ -26,8 +26,13 @@ describe("Tokens and Slots", () => {
       "shell.workspaceLayout",
       "shell.sidebar",
       "shell.sidebarRow",
+      "shell.railView",
+      "shell.railFoot",
       "shell.header",
       "shell.headerAction",
+      "shell.titleBarView",
+      "shell.paneTab",
+      "shell.sessionStripView",
       "shell.rightPanel",
       "shell.statusBar",
       "shell.commandPalette",
@@ -47,6 +52,11 @@ describe("Tokens and Slots", () => {
       "ui.icon",
     ]);
     expect(Object.keys(RoamTokens)).toEqual([
+      "RailView",
+      "RailFoot",
+      "TitleBarView",
+      "PaneTab",
+      "SessionStripView",
       "RunHead",
       "RunLine",
       "AnswerFoot",
@@ -57,6 +67,11 @@ describe("Tokens and Slots", () => {
       "HeaderAction",
     ]);
     expect(PI_ROAM_TOKEN_IDS).toEqual([
+      "shell.railView",
+      "shell.railFoot",
+      "shell.titleBarView",
+      "shell.paneTab",
+      "shell.sessionStripView",
       "chat.runHead",
       "chat.runLine",
       "chat.answerFoot",

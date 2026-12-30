@@ -14,5 +14,6 @@ export * from "./definePlugin.ts";
 export * from "./liveHooks.ts";
 export * from "./roamTokens.ts";
 export * from "./slots.ts";
+export * from "./things.ts";
 export * from "./tokens.ts";
 export * from "./ui.ts";

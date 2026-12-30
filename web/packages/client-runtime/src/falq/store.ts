@@ -500,6 +500,24 @@ export class FalqStore {
       case "doc_updated": this.#coalescer?.invalidate("/api/v1/docs"); return;
       case "memory_updated": this.#coalescer?.invalidate("/api/v1/memory/"); return;
       case "live_splice": this.#coalescer?.invalidate("/api/v1/live/"); fire(this.#liveSpliceListeners, event.data); return;
+      case "plugin_prefs_updated": this.#coalescer?.invalidate("/api/v1/live/"); this.#coalescer?.invalidate("/api/v1/extensions/"); return;
+      case "bg_task_killed": case "bg_task_still_running": case "in_turn_timer_fired": case "in_turn_timer_scheduled":
+        if (event.data.thread_id) this.#emitThread(event.data.thread_id);
+        return;
+      case "pr_watch_triggered":
+        this.#coalescer?.invalidate("/api/v1/pull-requests");
+        if (event.data.thread_id) this.#emitThread(event.data.thread_id);
+        return;
+      case "schedule_created":
+        this.#coalescer?.invalidate("/api/v1/routines");
+        this.#emitConfig();
+        return;
+      case "thread_hibernated":
+        if (event.data.thread_id) {
+          this.#coalescer?.invalidate(`/api/v1/threads/${encodeURIComponent(event.data.thread_id)}`);
+          this.#emitThread(event.data.thread_id);
+        }
+        return;
       case "config_reloaded": {
         this.#coalescer?.invalidate("/api/v1/bootstrap"); this.#coalescer?.invalidate("/api/v1/settings");
         const next = event.data.settings_json !== "" ? decodeFalqSettingsJson(event.data.settings_json) : null;

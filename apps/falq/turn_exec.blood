@@ -937,7 +937,44 @@ priv fn record_saved_secret_keys(fx: FalqRuntime, turn_id: str, call_id: str, sa
     }
 }
 
-/// Seals a human-supplied secret (single value or atomic multi-field values) into AES-256-GCM Vault and resumes the waiting turn.
+priv fn deliver_secret_side_effects(
+    fx: FalqRuntime,
+    vault_key: [u8],
+    thread_id: str,
+    card: Option<PendingCard>,
+    entries: [(str, str)],
+) needs { store.FalqDb, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(c) = card else { return }
+    let delivery = card_payload_str(c.payload_json, "delivery").trim().lower()
+    if delivery == "env" {
+        for (k, v) in entries {
+            let env_vault_key = "thread_env:${thread_id}:${k}"
+            let _ = seal_secret(fx.db, vault_key, env_vault_key, v)
+        }
+    } else if delivery == "file" {
+        let target_rel = card_payload_str(c.payload_json, "file_path").trim()
+        let raw_path = if !target_rel.is_empty() { target_rel } else { card_payload_str(c.payload_json, "path").trim() }
+        if raw_path.is_empty() || raw_path.contains("\0") { return }
+        let thread_cwd = store.run_store<str>(fx.db) { mut s =>
+            if (s.get_thread(thread_id) ?? .None) is .Some(t) { t.cwd.trim() } else { "" }
+        }
+        if thread_cwd.is_empty() { return }
+        let abs_path = if std.path.is_abs(raw_path) { raw_path } else { std.path.join(thread_cwd, raw_path) }
+        if !path_is_confined_under(abs_path, thread_cwd) { return }
+        let content = ""
+        if entries.len() == 1u64 {
+            content = entries[0u64].1.clone()
+        } else {
+            for (k, v) in entries {
+                content.push("${k}=${v}\n")
+            }
+        }
+        let _ = (try std.sys.write_text(abs_path, content)).is_ok()
+    }
+}
+
+/// Seals a human-supplied secret (single value or atomic multi-field values) into AES-256-GCM Vault
+/// (plus optional `env` / workspace-confined `file` delivery modes) and resumes the waiting turn.
 pub fn answer_secret_thread(
     fx: FalqRuntime,
     vault_key: [u8],
@@ -974,6 +1011,7 @@ pub fn answer_secret_thread(
             saved_keys.push(vault_name)
         }
         record_saved_secret_keys(fx, turn_id, named_call_id, saved_keys)
+        deliver_secret_side_effects(fx, vault_key, thread_id, card.clone(), entries.view_of())
         if card is .Some(c) && is_mcp_card(c.call_id) {
             let all_sealed = for (k, v) in entries {
                 if !seal_secret(fx.db, vault_key, k, v).ok { break false }
@@ -985,7 +1023,11 @@ pub fn answer_secret_thread(
             agent.deliver_secret_values(fx.turns, fx.db, vault_key, agent.parked_call(thread_id, turn_id, named_call_id), entries.view_of(), wall_ms())
         }
     } else {
-        if !base_key.is_empty() { record_saved_secret_keys(fx, turn_id, named_call_id, [base_key.clone()]) }
+        if !base_key.is_empty() {
+            record_saved_secret_keys(fx, turn_id, named_call_id, [base_key.clone()])
+            let single_entry: Vec<(str, str)> = [(base_key.clone(), body.value.clone())]
+            deliver_secret_side_effects(fx, vault_key, thread_id, card.clone(), single_entry.view_of())
+        }
         if card is .Some(c) && is_mcp_card(c.call_id) {
             seal_secret(fx.db, vault_key, base_key, body.value).ok
                 && answer_mcp_card(fx, c, agent.secret_topic(c.call_id), agent.SECRET_SAVED)

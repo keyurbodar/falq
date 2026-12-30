@@ -2470,6 +2470,17 @@ function ContextCompactionTimelineRow({
   row: Extract<TimelineRow, { kind: "context-compaction" }>;
 }) {
   const gt = useGT();
+  const ctx = use(TimelineRowCtx);
+  const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn, { reportFailure: false });
+  const ref = parseScopedThreadKey(ctx.routeThreadKey);
+  const [overriding, setOverriding] = useState(false);
+  const handleOverride = () => {
+    if (!ref || overriding) return;
+    setOverriding(true);
+    void interruptTurn({ environmentId: ref.environmentId, input: { threadId: ref.threadId } }).finally(() => {
+      setOverriding(false);
+    });
+  };
   const label =
     row.title && row.compacted
       ? row.tokenCounts
@@ -2531,10 +2542,22 @@ function ContextCompactionTimelineRow({
     >
       <div
         ref={row.active ? observeVisibleAnimation : undefined}
-        className="relative w-fit max-w-full overflow-hidden"
+        className="relative flex w-fit max-w-full items-center gap-2 overflow-hidden"
       >
-        {renderRow(false)}
-        {row.active ? <ActivityShimmerOverlay>{renderRow(true)}</ActivityShimmerOverlay> : null}
+        <div className="relative overflow-hidden">
+          {renderRow(false)}
+          {row.active ? <ActivityShimmerOverlay>{renderRow(true)}</ActivityShimmerOverlay> : null}
+        </div>
+        {row.active && ref ? (
+          <button
+            type="button"
+            disabled={overriding}
+            onClick={handleOverride}
+            className="shrink-0 rounded border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+          >
+            {overriding ? <T>Overriding…</T> : <T>Override</T>}
+          </button>
+        ) : null}
       </div>
     </div>
   );

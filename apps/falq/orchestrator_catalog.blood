@@ -563,8 +563,178 @@ priv fn deferred_catalog_entries() -> Vec<DeferredToolEntry> {
             top_level_only: false,
             spec: agent.ToolSpec {
                 name: "preview_screenshot",
-                description: "Capture a PNG screenshot of a URL using headless Chromium into output_path.",
+                description: "Capture a PNG screenshot of a URL using headless Chromium into a workspace-confined output_path.",
                 params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"output_path\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"}},\"required\":[\"url\",\"output_path\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "preview",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "preview_click",
+                description: "Click a CSS selector inside a headless Chromium preview page.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"width\":{\"type\":\"integer\"},\"height\":{\"type\":\"integer\"}},\"required\":[\"url\",\"selector\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "preview",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "preview_type",
+                description: "Type text into a CSS selector inside a headless Chromium preview page.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"url\",\"selector\",\"text\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "preview",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "preview_console",
+                description: "Capture console output messages from a headless Chromium preview page.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "preview",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "preview_network",
+                description: "Capture network requests and responses from a headless Chromium preview page.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "preview",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "preview_eval",
+                description: "Evaluate a JavaScript expression inside a headless Chromium preview page and return JSON.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"}},\"required\":[\"url\",\"script\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "devices",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "device_list",
+                description: "List connected Android (adb) and iOS simulator devices available on this host.",
+                params_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "devices",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "device_screenshot",
+                description: "Capture a screenshot from a connected Android (adb) device.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"device_id\":{\"type\":\"string\"}},\"required\":[\"device_id\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "devices",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "device_tap",
+                description: "Tap (x, y) coordinates on a connected Android (adb) device.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"device_id\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}},\"required\":[\"device_id\",\"x\",\"y\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "devices",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "device_type",
+                description: "Type text on a connected Android (adb) device.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"device_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"device_id\",\"text\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "devices",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "device_key",
+                description: "Send an Android keyevent code to a connected Android (adb) device.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"device_id\":{\"type\":\"string\"},\"keycode\":{\"type\":\"string\"}},\"required\":[\"device_id\",\"keycode\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "devices",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "device_swipe",
+                description: "Swipe from (x1, y1) to (x2, y2) on a connected Android (adb) device.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"device_id\":{\"type\":\"string\"},\"x1\":{\"type\":\"integer\"},\"y1\":{\"type\":\"integer\"},\"x2\":{\"type\":\"integer\"},\"y2\":{\"type\":\"integer\"},\"duration_ms\":{\"type\":\"integer\"}},\"required\":[\"device_id\",\"x1\",\"y1\",\"x2\",\"y2\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "devices",
+            mutating: true,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "device_shell",
+                description: "Run a read-only or inspected adb shell command on a connected Android device.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"device_id\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"}},\"required\":[\"device_id\",\"command\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "devices",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "device_logs",
+                description: "Read recent logcat lines from a connected Android (adb) device.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"device_id\":{\"type\":\"string\"},\"lines\":{\"type\":\"integer\"}},\"required\":[\"device_id\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "environment",
+            mutating: false,
+            top_level_only: false,
+            spec: agent.ToolSpec {
+                name: "t3_environment_links",
+                description: "List linked remote Falq environments and machines.",
+                params_json: "{\"type\":\"object\",\"properties\":{}}",
+            },
+        },
+        DeferredToolEntry {
+            category: "environment",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "t3_environment_link",
+                description: "Link a remote Falq environment or machine by endpoint URL and label.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"endpoint\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"access\":{\"type\":\"string\"}},\"required\":[\"endpoint\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "environment",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "t3_environment_unlink",
+                description: "Unlink a previously linked remote Falq environment by id.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"environment_id\":{\"type\":\"string\"}},\"required\":[\"environment_id\"]}",
+            },
+        },
+        DeferredToolEntry {
+            category: "environment",
+            mutating: true,
+            top_level_only: true,
+            spec: agent.ToolSpec {
+                name: "t3_thread_handoff",
+                description: "Initiate a thread handoff summary and transfer record to another linked machine/environment.",
+                params_json: "{\"type\":\"object\",\"properties\":{\"thread_id\":{\"type\":\"string\"},\"target_machine_id\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}},\"required\":[\"target_machine_id\"]}",
             },
         },
         DeferredToolEntry {
@@ -773,7 +943,19 @@ priv fn execute_deferred_entry(
         "machines_list" => run_deferred_machines_list(fx)
         "preview_status" => run_deferred_preview_status(fx)
         "preview_snapshot" => run_deferred_preview_snapshot(fx, call)?
-        "preview_screenshot" => run_deferred_preview_screenshot(fx, call)?
+        "preview_screenshot" => run_deferred_preview_screenshot(fx, job, call)?
+        "preview_click" => run_deferred_preview_driver_action(fx, call, "click")?
+        "preview_type" => run_deferred_preview_driver_action(fx, call, "type")?
+        "preview_console" => run_deferred_preview_driver_action(fx, call, "console")?
+        "preview_network" => run_deferred_preview_driver_action(fx, call, "network")?
+        "preview_eval" => run_deferred_preview_driver_action(fx, call, "eval")?
+        "device_list" | "device_screenshot" | "device_tap" | "device_type" | "device_key" | "device_swipe" | "device_shell" | "device_logs" => {
+            run_deferred_device_tool(fx, call)?
+        }
+        "t3_environment_links" => run_deferred_machines_list(fx)
+        "t3_environment_link" => run_deferred_env_link(fx, call)?
+        "t3_environment_unlink" => run_deferred_env_unlink(fx, call)?
+        "t3_thread_handoff" => run_deferred_thread_handoff(fx, job, call)?
         "html_preview" => run_deferred_html_preview(fx, job, call)?
         "html_render" => run_html_render(fx, call)?
         "request_secret" => run_request_secret(fx, job, call, .None)?
@@ -1932,13 +2114,20 @@ priv fn run_deferred_preview_snapshot(fx: FalqRuntime, call: agent.ToolCall) -> 
     "{\"ok\":true,\"url\":${std.json.encode(url)},\"dom\":${std.json.encode(dom)}}"
 }
 
-priv fn run_deferred_preview_screenshot(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+priv fn run_deferred_preview_screenshot(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
     let a = tool_args(call)?
     let url = agent.arg_req_str(a, "url")?.trim()
     if !valid_preview_url(url) { fail tool_error(call.name, "url must be a valid http:// or https:// URL") }
     let out_path = agent.arg_req_str(a, "output_path")?.trim()
     if !std.path.is_abs(out_path) || out_path.contains("\0") {
         fail tool_error(call.name, "'output_path' must be an absolute path")
+    }
+    let thread_cwd = store.run_store<str>(fx.db) { mut s =>
+        if (s.get_thread(job.thread_id) ?? .None) is .Some(t) { t.cwd.trim() } else { "" }
+    }
+    let allowed_root = if !thread_cwd.is_empty() { thread_cwd } else { fx.home_dir.trim() }
+    if !path_is_confined_under(out_path, allowed_root) && !path_is_confined_under(out_path, "/tmp") {
+        fail tool_error(call.name, "screenshot output_path '${out_path}' must stay inside workspace '${allowed_root}' or /tmp")
     }
     let width = agent.arg_i64(a, "width", 1280i64)?
     let height = agent.arg_i64(a, "height", 800i64)?
@@ -1965,6 +2154,155 @@ priv fn run_deferred_preview_screenshot(fx: FalqRuntime, call: agent.ToolCall) -
         _ => fail tool_error(call.name, "headless browser terminated abnormally")
     }
     "{\"ok\":true,\"url\":${std.json.encode(url)},\"path\":${std.json.encode(out_path)}}"
+}
+
+priv fn run_deferred_preview_driver_action(fx: FalqRuntime, call: agent.ToolCall, action: str) -> str needs { std.sys.Fs, std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let url = agent.arg_req_str(a, "url")?.trim()
+    if !valid_preview_url(url) { fail tool_error(call.name, "url must be a valid http:// or https:// URL") }
+    let selector = agent.arg_str(a, "selector")?.trim()
+    let text = agent.arg_str(a, "text")?
+    let script = agent.arg_str(a, "script")?
+    let width = agent.arg_i64(a, "width", 1280i64)?
+    let height = agent.arg_i64(a, "height", 800i64)?
+    let payload = "{\"url\":${std.json.encode(url)},\"width\":${width},\"height\":${height},\"action\":${std.json.encode(action)},\"selector\":${std.json.encode(selector)},\"text\":${std.json.encode(text)},\"script\":${std.json.encode(script)}}"
+    let ran = try {
+        std.sys.Process.run_status(std.sys.Command {
+            program: "node",
+            args: ["scripts/falq_preview_driver.mjs", payload],
+            cwd: "",
+            env: .Some(fx.base_child_env.clone()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 20_000_000_000u64,
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail tool_error(call.name, "could not launch preview driver")
+    }
+    if !ran.stdout.trim().is_empty() {
+        return ran.stdout.trim()
+    }
+    fail tool_error(call.name, clipped(if ran.stderr.trim().is_empty() { "preview driver returned empty output" } else { ran.stderr }, 512u64))
+}
+
+priv fn safe_adb_serial(serial: str) -> bool {
+    if serial.is_empty() || serial.len() > 128u64 { return false }
+    for b in std.bytes.of_str(serial) {
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 58u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn run_deferred_device_tool(fx: FalqRuntime, call: agent.ToolCall) -> str needs { std.sys.Process } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let adb_args: Vec<str> = []
+    if call.name == "device_list" {
+        adb_args = ["devices", "-l"]
+    } else {
+        let dev = agent.arg_req_str(a, "device_id")?.trim()
+        if !safe_adb_serial(dev) { fail tool_error(call.name, "invalid device_id '${dev}'") }
+        adb_args.push("-s")
+        adb_args.push(dev)
+        match call.name {
+            "device_screenshot" => { adb_args.push("exec-out"); adb_args.push("screencap"); adb_args.push("-p") }
+            "device_tap" => {
+                let x = agent.arg_i64(a, "x", 0i64)?
+                let y = agent.arg_i64(a, "y", 0i64)?
+                adb_args.push("shell"); adb_args.push("input"); adb_args.push("tap"); adb_args.push("${x}"); adb_args.push("${y}")
+            }
+            "device_type" => {
+                let txt = agent.arg_req_str(a, "text")?
+                adb_args.push("shell"); adb_args.push("input"); adb_args.push("text"); adb_args.push(txt)
+            }
+            "device_key" => {
+                let kc = agent.arg_req_str(a, "keycode")?.trim()
+                adb_args.push("shell"); adb_args.push("input"); adb_args.push("keyevent"); adb_args.push(kc)
+            }
+            "device_swipe" => {
+                let x1 = agent.arg_i64(a, "x1", 0i64)?
+                let y1 = agent.arg_i64(a, "y1", 0i64)?
+                let x2 = agent.arg_i64(a, "x2", 0i64)?
+                let y2 = agent.arg_i64(a, "y2", 0i64)?
+                let dur = agent.arg_i64(a, "duration_ms", 250i64)?
+                adb_args.push("shell"); adb_args.push("input"); adb_args.push("swipe")
+                adb_args.push("${x1}"); adb_args.push("${y1}"); adb_args.push("${x2}"); adb_args.push("${y2}"); adb_args.push("${dur}")
+            }
+            "device_shell" => {
+                let cmd = agent.arg_req_str(a, "command")?.trim()
+                adb_args.push("shell"); adb_args.push(cmd)
+            }
+            "device_logs" => {
+                let lines = std.num.min(std.num.max(agent.arg_i64(a, "lines", 80i64)?, 1i64), 500i64)
+                adb_args.push("logcat"); adb_args.push("-d"); adb_args.push("-t"); adb_args.push("${lines}")
+            }
+            _ => fail tool_error(call.name, "unsupported device tool")
+        }
+    }
+    let out = try {
+        std.sys.Process.run_status(std.sys.Command {
+            program: "adb",
+            args: adb_args,
+            cwd: "",
+            env: .Some(fx.base_child_env.clone()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 15_000_000_000u64,
+        })?
+    } catch {
+        std.sys.IoError { .. } => fail tool_error(call.name, "adb is not installed or unavailable on PATH")
+    }
+    let ok = out.status is .Code { code: 0u8 }
+    if !ok {
+        fail tool_error(call.name, clipped(if out.stderr.trim().is_empty() { out.stdout } else { out.stderr }, 512u64))
+    }
+    if call.name == "device_screenshot" {
+        return "{\"ok\":true,\"mime\":\"image/png\",\"base64\":${std.json.encode(std.enc.base64_str(std.bytes.of_str(out.stdout).view_of(), .Standard))}}"
+    }
+    "{\"ok\":true,\"output\":${std.json.encode(clipped(out.stdout, 16_384u64))}}"
+}
+
+priv fn run_deferred_env_link(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let endpoint = agent.arg_req_str(a, "endpoint")?.trim()
+    if !valid_preview_url(endpoint) { fail tool_error(call.name, "endpoint must be an http:// or https:// URL") }
+    let label = agent.arg_str(a, "label")?.trim()
+    let now_ms = wall_ms()
+    let id = "env-${now_ms}"
+    let saved = store.run_store<bool>(fx.db) { mut s =>
+        (try s.upsert_machine(store.MachineRow {
+            id: id.clone(),
+            name: if label.is_empty() { endpoint.clone() } else { label.clone() },
+            endpoint: endpoint.clone(),
+            status: "linked",
+            enabled: true,
+            updated_at: now_ms,
+        })).is_ok()
+    }
+    if !saved { fail tool_error(call.name, "failed to persist linked environment") }
+    "{\"ok\":true,\"environment_id\":${std.json.encode(id)},\"endpoint\":${std.json.encode(endpoint)},\"label\":${std.json.encode(label)}}"
+}
+
+priv fn run_deferred_env_unlink(fx: FalqRuntime, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let env_id = agent.arg_req_str(a, "environment_id")?.trim()
+    let deleted = store.run_store<bool>(fx.db) { mut _s =>
+        let params: Vec<sql.Val> = [.Text(env_id.clone())]
+        ((try store.db_exec("DELETE FROM machines WHERE id = ?", params.view_of())).ok() ?? 0i64) > 0i64
+    }
+    "{\"ok\":true,\"environment_id\":${std.json.encode(env_id)},\"removed\":${deleted}}"
+}
+
+priv fn run_deferred_thread_handoff(fx: FalqRuntime, job: agent.TurnJob, call: agent.ToolCall) -> str needs { store.FalqDb, std.sys.Fs, std.sys.Clock } fails { agent.ToolError } {
+    let a = tool_args(call)?
+    let target = agent.arg_req_str(a, "target_machine_id")?.trim()
+    let raw_tid = agent.arg_str(a, "thread_id")?.trim()
+    let tid = if raw_tid.is_empty() { job.thread_id.clone() } else { raw_tid }
+    let summary = agent.arg_str(a, "summary")?.trim()
+    let now_ms = wall_ms()
+    let handoff_json = "{\"thread_id\":${std.json.encode(tid)},\"target_machine_id\":${std.json.encode(target)},\"summary\":${std.json.encode(summary)},\"created_at_ms\":${now_ms}}"
+    let _ = store.run_store<bool>(fx.db) { mut s => (try s.set_meta("thread_handoff:${tid}", handoff_json)).is_ok() }
+    "{\"ok\":true,\"thread_id\":${std.json.encode(tid)},\"target_machine_id\":${std.json.encode(target)},\"handoff\":${handoff_json}}"
 }
 
 // ---- Dynamic Bidirectional `phone_*` MCP Bridge & Reverse RPC Queue ----

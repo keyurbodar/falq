@@ -30,8 +30,13 @@ export interface TokenCatalog {
   readonly WorkspaceLayout: Token<"shell.workspaceLayout">;
   readonly Sidebar: Token<"shell.sidebar">;
   readonly SidebarRow: Token<"shell.sidebarRow">;
+  readonly RailView: Token<"shell.railView">;
+  readonly RailFoot: Token<"shell.railFoot">;
   readonly Header: Token<"shell.header">;
   readonly HeaderAction: Token<"shell.headerAction">;
+  readonly TitleBarView: Token<"shell.titleBarView">;
+  readonly PaneTab: Token<"shell.paneTab">;
+  readonly SessionStripView: Token<"shell.sessionStripView">;
   readonly RightPanel: Token<"shell.rightPanel">;
   readonly StatusBar: Token<"shell.statusBar">;
   readonly CommandPalette: Token<"shell.commandPalette">;
@@ -64,8 +69,13 @@ export const Tokens: TokenCatalog = Object.freeze({
   WorkspaceLayout: token("shell.workspaceLayout", false),
   Sidebar: token("shell.sidebar", false),
   SidebarRow: token("shell.sidebarRow", false),
+  RailView: token("shell.railView", false),
+  RailFoot: token("shell.railFoot", false),
   Header: token("shell.header", false),
   HeaderAction: headerActionToken,
+  TitleBarView: token("shell.titleBarView", false),
+  PaneTab: token("shell.paneTab", false),
+  SessionStripView: token("shell.sessionStripView", false),
   RightPanel: token("shell.rightPanel", false),
   StatusBar: token("shell.statusBar", false),
   CommandPalette: token("shell.commandPalette", false),

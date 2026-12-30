@@ -33,6 +33,11 @@ export function namedContext<T>(name: string, defaultValue: T): Context<T> {
 }
 
 export interface RoamTokenCatalog {
+  readonly RailView: Token<"shell.railView">;
+  readonly RailFoot: Token<"shell.railFoot">;
+  readonly TitleBarView: Token<"shell.titleBarView">;
+  readonly PaneTab: Token<"shell.paneTab">;
+  readonly SessionStripView: Token<"shell.sessionStripView">;
   readonly RunHead: Token<"chat.runHead">;
   readonly RunLine: Token<"chat.runLine">;
   readonly AnswerFoot: Token<"chat.answerFoot">;
@@ -45,6 +50,11 @@ export interface RoamTokenCatalog {
 
 /** Canonical Pi Roam semantic UI tokens supported on both Web and Android. */
 export const RoamTokens: RoamTokenCatalog = Object.freeze({
+  RailView: Tokens.RailView,
+  RailFoot: Tokens.RailFoot,
+  TitleBarView: Tokens.TitleBarView,
+  PaneTab: Tokens.PaneTab,
+  SessionStripView: Tokens.SessionStripView,
   RunHead: Tokens.RunHead,
   RunLine: Tokens.RunLine,
   AnswerFoot: Tokens.AnswerFoot,

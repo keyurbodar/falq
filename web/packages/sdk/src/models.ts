@@ -105,6 +105,42 @@ export interface HeaderActionProps {
   readonly onPress?: () => void;
 }
 
+export interface RailViewProps {
+  readonly threads: readonly ThreadSummary[];
+  readonly projects: readonly ProjectSummary[];
+  readonly activeThreadId: string | null;
+  readonly collapsed: boolean;
+  readonly openThread: (threadId: string) => void;
+}
+
+export interface RailFootProps {
+  readonly connectionState?: "connected" | "connecting" | "disconnected";
+  readonly accountLabel?: string | null;
+  readonly version?: string | null;
+}
+
+export interface TitleBarViewProps {
+  readonly title: string;
+  readonly thread: ThreadSummary | null;
+  readonly project: ProjectSummary | null;
+  readonly connectionState?: "connected" | "connecting" | "disconnected";
+}
+
+export interface PaneTabProps {
+  readonly id: string;
+  readonly label: string;
+  readonly active: boolean;
+  readonly dirty?: boolean;
+  readonly onSelect: () => void;
+  readonly onClose?: () => void;
+}
+
+export interface SessionStripViewProps {
+  readonly threads: readonly ThreadSummary[];
+  readonly activeThreadId: string | null;
+  readonly openThread: (threadId: string) => void;
+}
+
 export interface RunHeadProps {
   readonly threadId: string;
   readonly runId: string;
@@ -263,8 +299,13 @@ export interface TokenPropsMap {
   readonly "shell.workspaceLayout": WorkspaceLayoutProps;
   readonly "shell.sidebar": SidebarProps;
   readonly "shell.sidebarRow": SidebarRowProps;
+  readonly "shell.railView": RailViewProps;
+  readonly "shell.railFoot": RailFootProps;
   readonly "shell.header": HeaderProps;
   readonly "shell.headerAction": HeaderActionProps;
+  readonly "shell.titleBarView": TitleBarViewProps;
+  readonly "shell.paneTab": PaneTabProps;
+  readonly "shell.sessionStripView": SessionStripViewProps;
   readonly "shell.rightPanel": RightPanelProps;
   readonly "shell.statusBar": StatusBarProps;
   readonly "shell.commandPalette": CommandPaletteProps;

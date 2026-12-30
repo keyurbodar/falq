@@ -1196,6 +1196,14 @@ const eventParsers = {
   preview_event: struct(() => ({ action: S, session_id: FN((o) => str(o, "session_id") || str(o, "sessionId") || str(o, "id")), session: FN((o) => isObj(o.session) ? o.session : null), status: FN((o) => isObj(o.status) ? o.status : null), raw: FN((o) => o) })),
   peer_links_updated: struct(() => ({ action: S, peer_id: FN((o) => str(o, "peer_id") || str(o, "peerId") || str(o, "environment_id") || str(o, "environmentId")), thread_id: FN((o) => str(o, "thread_id") || str(o, "threadId")), raw: FN((o) => o) })),
   device_state_updated: struct(() => ({ action: S, device_id: FN((o) => str(o, "device_id") || str(o, "deviceId") || str(o, "id")), host_id: FN((o) => str(o, "host_id") || str(o, "hostId")), revision: Nd(0), raw: FN((o) => o) })),
+  bg_task_killed: struct(() => ({ task_id: S, thread_id: S, command: S })),
+  bg_task_still_running: struct(() => ({ task_id: S, thread_id: S, command: S, elapsed_ms: N })),
+  in_turn_timer_fired: struct(() => ({ timer_id: S, thread_id: S, prompt: S })),
+  in_turn_timer_scheduled: struct(() => ({ timer_id: S, thread_id: S, fire_at_ms: N, condition: S })),
+  plugin_prefs_updated: struct(() => ({ plugin_id: FN((o) => str(o, "plugin_id") || str(o, "ext_id")), key: S, value_json: S })),
+  pr_watch_triggered: struct(() => ({ thread_id: S, repository: S, number: N, state: S, summary: S })),
+  schedule_created: struct(() => ({ id: S, thread_id: S, schedule: S, prompt: S })),
+  thread_hibernated: struct(() => ({ thread_id: S, reason: S, hibernated_at_ms: N })),
   workflow_runs_changed: (raw: unknown) => {
     const o = obj(raw);
     const closed = arr(o, "closed", (item) => {

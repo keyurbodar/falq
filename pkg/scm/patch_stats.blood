@@ -1,0 +1,145 @@
+/// Pure-Blood unified patch file-stat parser and git diff helper utilities.
+namespace scm
+
+@derive(std.Json, Eq, Show)
+pub struct PatchFileStat {
+    pub path: str
+    pub old_path: str = ""
+    pub additions: u64 = 0u64
+    pub deletions: u64 = 0u64
+    pub binary: bool = false
+}
+
+priv fn unquote_name(text: str, at: u64) -> (u64, str) {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i = at + 1u64
+    while i < raw.len() && raw[i] != '"' {
+        if raw[i] != '\\' || i + 1u64 == raw.len() {
+            out.push_byte(raw[i])
+            i += 1u64
+            continue
+        }
+        let c = raw[i + 1u64]
+        i += 2u64
+        if c >= '0' && c <= '3' && i + 1u64 < raw.len() {
+            let code = (c - 48u8).to_u64() * 64u64 + (raw[i] & 7u8).to_u64() * 8u64 + (raw[i + 1u64] & 7u8).to_u64()
+            out.push_byte((code & 255u64).to_u8())
+            i += 2u64
+            continue
+        }
+        out.push_byte(match c {
+            'a' => 7u8
+            'b' => 8u8
+            't' => 9u8
+            'n' => 10u8
+            'v' => 11u8
+            'f' => 12u8
+            'r' => 13u8
+            _ => c
+        })
+    }
+    (std.num.min(i + 1u64, raw.len()), std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn patch_file_name(text: str) -> str {
+    if text.starts_with("\"") { return unquote_name(text, 0u64).1 }
+    if text.ends_with("\t") { text[0u64..text.len() - 1u64].clone() } else { text.clone() }
+}
+
+priv fn without_side(name: str) -> str { if name.len() > 2u64 { name[2u64..name.len()].clone() } else { "" } }
+
+priv fn header_file_name(names: str) -> str {
+    if names.starts_with("\"") { return without_side(unquote_name(names, 0u64).1) }
+    without_side(names[0u64..names.len() / 2u64])
+}
+
+/// Parses the files of a unified patch produced by git, in order, with additions/deletions/binary flags.
+pub fn parse_patch_stats(patch: str) -> Vec<PatchFileStat> {
+    let out: Vec<PatchFileStat> = []
+    let signs = 0u64
+    let pos = 0u64
+    while pos < patch.len() {
+        let end = patch.find_from("\n", pos) ?? patch.len()
+        let line = patch[pos..end]
+        pos = end + 1u64
+        if line.starts_with("diff --git ") || line.starts_with("diff --cc ") || line.starts_with("diff --combined ") {
+            let path = if line.starts_with("diff --git ") {
+                header_file_name(line[11u64..line.len()].clone())
+            } else {
+                patch_file_name(line[(if line.starts_with("diff --cc ") { 10u64 } else { 16u64 })..line.len()].clone())
+            }
+            out.push(PatchFileStat { path: path })
+            signs = 0u64
+            continue
+        }
+        if out.is_empty() { continue }
+        let at = out.len() - 1u64
+        if line.starts_with("@@") {
+            signs = 0u64
+            while signs + 1u64 < line.len() && line.byte(signs + 1u64) == '@' { signs += 1u64 }
+        } else if signs > 0u64 {
+            let mark = line[0u64..std.num.min(signs, line.len())]
+            if mark.contains("\\") { continue }
+            if mark.contains("+") { out[at].additions += 1u64 } else if mark.contains("-") { out[at].deletions += 1u64 }
+        } else if line.starts_with("rename from ") {
+            out[at].old_path = patch_file_name(line[12u64..line.len()].clone())
+        } else if line.starts_with("copy from ") {
+            out[at].old_path = patch_file_name(line[10u64..line.len()].clone())
+        } else if line.starts_with("rename to ") {
+            out[at].path = patch_file_name(line[10u64..line.len()].clone())
+        } else if line.starts_with("copy to ") {
+            out[at].path = patch_file_name(line[8u64..line.len()].clone())
+        } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+            out[at].binary = true
+        }
+    }
+    out
+}
+
+/// Arguments that keep repository diff config out of a whitespace-ignoring patch.
+pub fn plain_diff_args(command: Vec<str>, rest: Vec<str>) -> Vec<str> {
+    let out = command.clone()
+    out.append_move(["-w", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"])
+    out.append_cloned(rest)
+    out.push("--")
+    out
+}
+
+/// 16-hex-digit `durable.content_hash64` of `patch`.
+pub fn patch_hash_of(patch: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    out.push_hex(durable.content_hash64(patch), 16u64, .Lower)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Cache kind string for a branch pull request.
+pub fn branch_kind(branch: str) -> str { "branch:${branch}" }
+
+/// Validates a repo-relative file path (no NUL, not absolute, no `..`/`.`/empty segments, not inside `.git`).
+pub fn validate_repo_rel_path(path: str) -> Result<(), str> {
+    let bytes: [u8] = path
+    if path.is_empty() || std.path.is_abs(path) || bytes.any({ b => b == 0u8 }) || path.ends_with("/") {
+        return .Err("'path' must name a file relative to the root of the repository")
+    }
+    for part in path.split("/") {
+        if part is "" | "." | ".." {
+            return .Err("'path' must not contain '..', '.' or an empty name")
+        }
+    }
+    let low = path.lower()
+    if low == ".git" || low.starts_with(".git/") || low.contains("/.git/") || low.ends_with("/.git") {
+        return .Err("files in .git are git's own")
+    }
+    .Ok(())
+}
+
+/// Decodes an optional byte buffer into `.Some(.Some(utf8))`, `.Some(.None)` if absent, or `.None` if binary.
+pub fn side_text(side: Option<Vec<u8>>) -> Option<Option<str>> {
+    let .Some(data) = side else { return .Some(.None) }
+    if data.view_of().any({ b => b == 0u8 }) { return .None }
+    match try std.text.from_utf8_slice(data.view_of()) {
+        .Ok(text) => .Some(.Some(text))
+        .Err(_) => .None
+    }
+}

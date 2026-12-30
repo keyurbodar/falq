@@ -1,0 +1,14 @@
+Package {
+    name: "devices"
+    caps: [.Clock, .Fs, .Process, .Random]
+    test_caps: [.Clock, .Fs, .Process, .Random]
+    deps: [
+        Dep { name: "protocol" }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "cache", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

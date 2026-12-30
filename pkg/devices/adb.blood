@@ -1,0 +1,448 @@
+/// Pure-Blood Android/ADB device controller, strict argument/shell-injection validators,
+/// session state transitions, and binary-safe screenshot capture.
+namespace devices
+
+// ---- Strict ADB Security Validators ----
+
+/// Strictly validates a device ID or host ID: ASCII alphanumeric plus `._:-` only,
+/// non-empty, <= 128 bytes, never starting with `-` (prevents adb option injection).
+pub fn is_valid_device_id(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 128u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(raw)
+    if bytes[0u64] == 45u8 {
+        return false
+    }
+    for b in bytes {
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 46u8 || b == 95u8 || b == 58u8 || b == 45u8
+        if !(is_upper || is_lower || is_digit || is_punct) {
+            return false
+        }
+    }
+    !raw.contains("..")
+}
+
+/// Strictly validates an Android package name: ASCII alphanumeric plus `._-` only,
+/// non-empty, <= 128 bytes, never starting with `-` or `.`.
+pub fn is_valid_package_name(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 128u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(raw)
+    if bytes[0u64] == 45u8 || bytes[0u64] == 46u8 {
+        return false
+    }
+    for b in bytes {
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 46u8 || b == 95u8 || b == 45u8
+        if !(is_upper || is_lower || is_digit || is_punct) {
+            return false
+        }
+    }
+    !raw.contains("..")
+}
+
+/// Strictly validates an Android keycode: digits only (e.g. `"66"`) or `KEYCODE_[A-Z0-9_]+`.
+pub fn is_valid_keycode(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 64u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(raw)
+    let all_digits = true
+    for b in bytes {
+        if !(b >= 48u8 && b <= 57u8) {
+            all_digits = false
+        }
+    }
+    if all_digits {
+        return true
+    }
+    if !raw.starts_with("KEYCODE_") || raw.len() <= 8u64 {
+        return false
+    }
+    for b in bytes {
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        if !(is_upper || is_digit || b == 95u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates and sanitizes text for `adb shell input text`: rejects control characters
+/// and shell metacharacters, replacing spaces with `%s`.
+pub fn sanitize_adb_text(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > MAX_TEXT_LEN {
+        return .None
+    }
+    for b in std.bytes.of_str(raw) {
+        if b < 32u8 || b == 127u8 {
+            return .None
+        }
+    }
+    for bad in [";", "|", "&", "$", "`", "<", ">", "\\", "\"", "'", "(", ")", "{", "}", "[", "]", "*", "?", "~", "#", "!"] {
+        if raw.contains(bad) {
+            return .None
+        }
+    }
+    .Some(raw.replace(" ", "%s"))
+}
+
+// ---- Device Models ----
+
+@derive(std.Json, Eq, Show)
+pub struct DeviceHost {
+    pub id: str
+    pub name: str
+    pub address: str = ""
+    pub kind: str = "local"
+    pub enabled: bool = true
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeviceEntry {
+    pub id: str
+    pub host_id: str = "local"
+    pub name: str
+    pub platform: str = "android"
+    pub state: str = "device"
+    pub model: str = ""
+    pub open: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DeviceDetail {
+    pub device_id: str
+    pub model: str = ""
+    pub os_version: str = ""
+    pub abi: str = ""
+    pub state: str = "offline"
+}
+
+// ---- ADB Execution & Parsing ----
+
+/// Runs `adb` directly with a `Vec<str>` argument list and 3s timeout (never via `sh -c`).
+pub fn run_adb(
+    base_child_env: Vec<str>,
+    args: Vec<str>,
+) -> Result<std.sys.Output, std.sys.IoError> needs { std.sys.Process } {
+    try std.sys.Process.run_status(std.sys.Command {
+        program: "adb",
+        args: args.clone(),
+        cwd: "",
+        env: .Some(base_child_env.clone()),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: ADB_TIMEOUT_NS,
+    })
+}
+
+/// Parses `adb devices -l` stdout into structured [[DeviceEntry]] items.
+pub fn parse_adb_devices_output(stdout: str, open_set: Set<str>) -> Vec<DeviceEntry> {
+    let devices: Vec<DeviceEntry> = []
+    for raw_line in stdout.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("List of devices") || line.starts_with("*") {
+            continue
+        }
+        let tokens: Vec<str> = []
+        for part in line.split(" ") {
+            for sub in part.split("\t") {
+                let t = sub.trim()
+                if !t.is_empty() {
+                    tokens.push(t)
+                }
+            }
+        }
+        if tokens.len() < 2u64 {
+            continue
+        }
+        let serial = tokens[0u64]
+        if !is_valid_device_id(serial) {
+            continue
+        }
+        let state = tokens[1u64].clone()
+        let model = ""
+        let dev_code = ""
+        let idx = 2u64
+        while idx < tokens.len() {
+            let tok = tokens[idx]
+            if tok.starts_with("model:") && tok.len() > 6u64 {
+                model = tok[6u64..tok.len()].clone()
+            } else if tok.starts_with("device:") && tok.len() > 7u64 {
+                dev_code = tok[7u64..tok.len()].clone()
+            }
+            idx += 1u64
+        }
+        let name = if !model.is_empty() {
+            model.clone()
+        } else if !dev_code.is_empty() {
+            dev_code
+        } else {
+            serial.clone()
+        }
+        devices.push(DeviceEntry {
+            id: serial.clone(),
+            host_id: "local",
+            name: name,
+            platform: "android",
+            state: state,
+            model: model,
+            open: open_set.contains(serial),
+        })
+    }
+    devices
+}
+
+/// Probes `adb devices -l` and returns `(adb_available, devices)`.
+pub fn list_local_adb_devices(
+    base_child_env: Vec<str>,
+    open_ids: [str],
+) -> (bool, Vec<DeviceEntry>) needs { std.sys.Process } {
+    let open_set: Set<str> = Set.new()
+    for id in open_ids {
+        let _ = open_set.insert(id.clone())
+    }
+    match run_adb(base_child_env, ["devices", "-l"]) {
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } {
+                (true, parse_adb_devices_output(out.stdout, open_set))
+            } else {
+                (false, [])
+            }
+        }
+        .Err(_) => (false, [])
+    }
+}
+
+/// Parses and validates a `hosts` JSON array from `/api/v1/devices/configure`.
+pub fn parse_device_hosts_json(body: std.json.Value) -> Result<Vec<DeviceHost>, str> {
+    let hosts: Vec<DeviceHost> = []
+    if body.get_view("hosts") is .Some(.List { items }) {
+        for item in items.view_of() {
+            if !item.is_object() {
+                return .Err("each host entry must be an object")
+            }
+            let id = if item.get_view("id") is .Some(v) { (v.as_str() ?? "").trim() } else { "" }
+            let name = if item.get_view("name") is .Some(v) { (v.as_str() ?? "").trim() } else { "" }
+            let address = if item.get_view("address") is .Some(v) { (v.as_str() ?? "").trim() } else { "" }
+            let kind = if item.get_view("kind") is .Some(v) { (v.as_str() ?? "local").trim() } else { "local" }
+            let enabled = if item.get_view("enabled") is .Some(v) { v.as_bool() ?? true } else { true }
+            if !is_valid_device_id(id) {
+                return .Err("invalid host id '${id}'")
+            }
+            let display_name = if name.is_empty() { id.clone() } else { name }
+            hosts.push(DeviceHost {
+                id: id,
+                name: display_name,
+                address: address,
+                kind: if kind.is_empty() { "local" } else { kind },
+                enabled: enabled,
+            })
+        }
+    } else if body.get_view("hosts") is .Some(_) {
+        return .Err("hosts must be an array")
+    }
+    .Ok(hosts)
+}
+
+/// Probes ADB host availability via `adb version`. Returns `(reachable, detail)`.
+pub fn test_adb_host(base_child_env: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    match run_adb(base_child_env, ["version"]) {
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } {
+                let first_line = out.stdout.trim()
+                for l in out.stdout.split("\n") {
+                    let lt = l.trim()
+                    if !lt.is_empty() {
+                        first_line = lt
+                        break
+                    }
+                }
+                (true, first_line)
+            } else {
+                (false, "adb exited with non-zero status")
+            }
+        }
+        .Err(_) => (false, "adb is not installed or unavailable")
+    }
+}
+
+pub fn add_open_device_id(open_ids: [str], device_id: str) -> (Vec<str>, bool) {
+    let out: Vec<str> = [id.clone() for id in open_ids]
+    if out.contains(device_id) {
+        return (out, false)
+    }
+    out.push(device_id.clone())
+    (out, true)
+}
+
+pub fn remove_open_device_id(open_ids: [str], device_id: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for existing in open_ids {
+        if existing != device_id {
+            kept.push(existing.clone())
+        }
+    }
+    kept
+}
+
+pub fn shutdown_emulator_if_applicable(base_child_env: Vec<str>, device_id: str) -> bool needs { std.sys.Process } {
+    if !device_id.starts_with("emulator-") {
+        return false
+    }
+    if run_adb(base_child_env, ["-s", device_id.clone(), "emu", "kill"]) is .Ok(out) {
+        return out.status is .Code { code: 0u8 }
+    }
+    false
+}
+
+priv fn adb_getprop(base_child_env: Vec<str>, device_id: str, prop: str) -> Option<str> needs { std.sys.Process } {
+    match run_adb(base_child_env, ["-s", device_id.clone(), "shell", "getprop", prop.clone()]) {
+        .Ok(out) => if out.status is .Code { code: 0u8 } { .Some(out.stdout.trim()) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+pub fn query_device_detail(base_child_env: Vec<str>, device_id: str) -> DeviceDetail needs { std.sys.Process } {
+    let model = adb_getprop(base_child_env, device_id, "ro.product.model")
+    if model is .None {
+        return DeviceDetail { device_id: device_id.clone(), state: "offline" }
+    }
+    let os_version = adb_getprop(base_child_env, device_id, "ro.build.version.release") ?? ""
+    let abi = adb_getprop(base_child_env, device_id, "ro.product.cpu.abi") ?? ""
+    DeviceDetail {
+        device_id: device_id.clone(),
+        model: model ?? "",
+        os_version: os_version,
+        abi: abi,
+        state: "device",
+    }
+}
+
+priv fn dev_json_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(f) && f.as_str() is .Some(s) { s.clone() } else { "" }
+}
+
+priv fn dev_json_opt_i64(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(f) { f.as_i64() } else { .None }
+}
+
+/// Builds validated `adb` argument vector for a device action, or returns `(error_code, message)`.
+pub fn build_device_action_args(
+    device_id: str,
+    body: std.json.Value,
+) -> Result<(str, Vec<str>), (str, str)> {
+    let action = dev_json_str(body, "action").trim()
+    match action {
+        "tap" => {
+            let .Some(x) = dev_json_opt_i64(body, "x") else {
+                return .Err(("bad_request", "tap requires integer x and y"))
+            }
+            let .Some(y) = dev_json_opt_i64(body, "y") else {
+                return .Err(("bad_request", "tap requires integer x and y"))
+            }
+            if x < 0i64 || x > MAX_COORD || y < 0i64 || y > MAX_COORD {
+                return .Err(("bad_request", "coordinates out of bounds"))
+            }
+            .Ok((action, ["-s", device_id.clone(), "shell", "input", "tap", "${x}", "${y}"]))
+        }
+        "swipe" => {
+            let .Some(x) = dev_json_opt_i64(body, "x") else {
+                return .Err(("bad_request", "swipe requires integer x, y, x2, y2"))
+            }
+            let .Some(y) = dev_json_opt_i64(body, "y") else {
+                return .Err(("bad_request", "swipe requires integer x, y, x2, y2"))
+            }
+            let .Some(x2) = dev_json_opt_i64(body, "x2") else {
+                return .Err(("bad_request", "swipe requires integer x, y, x2, y2"))
+            }
+            let .Some(y2) = dev_json_opt_i64(body, "y2") else {
+                return .Err(("bad_request", "swipe requires integer x, y, x2, y2"))
+            }
+            if x < 0i64 || x > MAX_COORD || y < 0i64 || y > MAX_COORD || x2 < 0i64 || x2 > MAX_COORD || y2 < 0i64 || y2 > MAX_COORD {
+                return .Err(("bad_request", "coordinates out of bounds"))
+            }
+            .Ok((action, ["-s", device_id.clone(), "shell", "input", "swipe", "${x}", "${y}", "${x2}", "${y2}"]))
+        }
+        "text" => {
+            let raw_text = dev_json_str(body, "text")
+            let .Some(safe_text) = sanitize_adb_text(raw_text) else {
+                return .Err(("bad_request", "text is empty, too long, or contains disallowed characters"))
+            }
+            .Ok((action, ["-s", device_id.clone(), "shell", "input", "text", safe_text]))
+        }
+        "keyevent" => {
+            let kc = dev_json_str(body, "keycode").trim()
+            if kc.is_empty() {
+                if dev_json_opt_i64(body, "keycode") is .Some(n) {
+                    if n >= 0i64 && n <= 1000i64 {
+                        kc = "${n}"
+                    }
+                }
+            }
+            if !is_valid_keycode(kc) {
+                return .Err(("bad_request", "keyevent requires valid numeric or KEYCODE_* keycode"))
+            }
+            .Ok((action, ["-s", device_id.clone(), "shell", "input", "keyevent", kc]))
+        }
+        "screenshot" => {
+            .Ok((action, ["-s", device_id.clone(), "exec-out", "screencap", "-p"]))
+        }
+        "launch_app" => {
+            let pkg = dev_json_str(body, "package").trim()
+            if !is_valid_package_name(pkg) {
+                return .Err(("bad_request", "launch_app requires a valid package name"))
+            }
+            .Ok((action, ["-s", device_id.clone(), "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"]))
+        }
+        _ => .Err(("invalid_action", "unsupported device action '${action}'"))
+    }
+}
+
+/// Binary-safe screenshot capture via device tmp file + `adb pull`.
+/// Returns PNG bytes or `(http_status, error_code, detail)`.
+pub fn capture_device_screenshot_bytes(
+    base_child_env: Vec<str>,
+    home_dir: str,
+    device_id: str,
+) -> Result<Vec<u8>, (u16, str, str)> needs { std.sys.Fs, std.sys.Process } {
+    let remote_tmp = "/data/local/tmp/falq_shot_${std.sync.next_unique_id()}.png"
+    let local_dir = std.path.join(if home_dir.is_empty() { "/tmp" } else { home_dir }, ".falq")
+    let _ = (try std.sys.Fs.make_dir_all(local_dir)).is_ok()
+    let local_tmp = std.path.join(local_dir, "adb-shot-${std.sync.next_unique_id()}.png")
+    defer {
+        let _ = (try std.sys.Fs.remove(local_tmp)).is_ok()
+    }
+    match run_adb(base_child_env, ["-s", device_id.clone(), "shell", "screencap", "-p", remote_tmp.clone()]) {
+        .Err(_) => return .Err((503u16, "adb_unavailable", "adb is not installed or unavailable"))
+        .Ok(cap_out) => {
+            if !(cap_out.status is .Code { code: 0u8 }) {
+                let detail = cap_out.stderr.trim()
+                return .Err((502u16, "adb_error", if detail.is_empty() { "adb screencap failed" } else { detail }))
+            }
+        }
+    }
+    let pull_res = run_adb(base_child_env, ["-s", device_id.clone(), "pull", remote_tmp.clone(), local_tmp.clone()])
+    let _ = run_adb(base_child_env, ["-s", device_id.clone(), "shell", "rm", "-f", remote_tmp])
+    match pull_res {
+        .Err(_) => return .Err((503u16, "adb_unavailable", "adb pull failed"))
+        .Ok(pull_out) => {
+            if !(pull_out.status is .Code { code: 0u8 }) {
+                let detail = pull_out.stderr.trim()
+                return .Err((502u16, "adb_error", if detail.is_empty() { "adb pull screenshot failed" } else { detail }))
+            }
+        }
+    }
+    let png_bytes = std.sys.Fs.read(local_tmp) catch {
+        err => return .Err((500u16, "io_error", std.text.show(err)))
+    }
+    .Ok(png_bytes)
+}

@@ -1,0 +1,469 @@
+/// Pure-Blood reliability engine: restart-safe hook endpoint writer, 7-gate hibernation evaluator,
+/// stall-watchdog hang diagnostics ring buffer, and cross-host fuzzy session search ranker.
+namespace workflows
+
+pub const HIBERNATION_POLICY_META_KEY: str = "hibernation_policy_json"
+pub const HANG_INCIDENTS_META_KEY: str = "hang_incidents_json"
+pub const HANG_RING_BUFFER_MAX: u64 = 50u64
+pub const HIBERNATION_SWEEP_INTERVAL_MS: u64 = 60_000u64
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct HibernationPolicy {
+    pub enabled: bool = false
+    pub idle_minutes: u64 = 30u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HibernationKeptItem {
+    pub thread_id: str
+    pub reason: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HibernationThreadInput {
+    pub id: str
+    pub status: str
+    pub harness: str
+    pub machine_id: str
+    pub updated_at: i64
+    pub last_run_completed_at_ms: i64
+    pub last_visited_at_ms: i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HangIncident {
+    pub id: str
+    pub component: str
+    pub duration_ms: i64
+    pub tier: str
+    pub stack_summary: str = ""
+    pub thread_id: str = ""
+    pub timestamp_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionSearchInput {
+    pub thread_id: str
+    pub title: str
+    pub brief: str
+    pub cwd: str
+    pub harness: str
+    pub model: str
+    pub machine_id: str
+    pub branch: str
+    pub updated_at: i64
+    pub fts_snippet: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionSearchMatch {
+    pub thread_id: str
+    pub title: str
+    pub cwd: str
+    pub harness: str
+    pub model: str
+    pub machine_id: str
+    pub branch: str = ""
+    pub updated_at_ms: i64
+    pub first_prompt: str
+    pub snippet: str
+    pub score: i64 = 0i64
+}
+
+// ---- Restart-Safe Hook Endpoint Env Writer ----
+
+priv fn strip_newlines(s: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s.trim()) {
+        if b != '\n' && b != '\r' {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// Atomically writes `<home>/.falq/agent-hooks/endpoint.env` so restart-safe
+/// external hooks always discover the live Falq server URL and bearer token.
+pub fn write_hook_endpoint_env(home: str, base_url: str, token: str) -> Result<str, str> needs { std.sys.Fs } {
+    let clean_home = home.trim()
+    let clean_url = strip_newlines(base_url)
+    let clean_token = strip_newlines(token)
+    if clean_home.is_empty() {
+        return .Err("home directory must not be empty")
+    }
+    if clean_url.is_empty() {
+        return .Err("base_url must not be empty")
+    }
+    let hooks_dir = std.path.join(std.path.join(clean_home, ".falq"), "agent-hooks")
+    if (try std.sys.Fs.make_dir_all(hooks_dir)) is .Err(e) {
+        return .Err("failed to create agent-hooks dir: ${std.text.show(e)}")
+    }
+    let final_path = std.path.join(hooks_dir, "endpoint.env")
+    let tmp_path = std.path.join(hooks_dir, ".endpoint.env.tmp")
+    let body = "FALQ_ENDPOINT_URL=${clean_url}\nFALQ_API_TOKEN=${clean_token}\n"
+    if (try std.sys.write_text(tmp_path, body)) is .Err(e) {
+        return .Err("failed to write temp endpoint.env: ${std.text.show(e)}")
+    }
+    if (try std.sys.Fs.rename(tmp_path, final_path)) is .Err(e) {
+        return .Err("failed to atomically rename endpoint.env: ${std.text.show(e)}")
+    }
+    .Ok(final_path)
+}
+
+// ---- Hibernation policy & 7-gate evaluator ----
+
+pub fn clamp_idle_minutes(mins: u64) -> u64 {
+    if mins < 1u64 { 1u64 } else if mins > 1440u64 { 1440u64 } else { mins }
+}
+
+pub fn decode_hibernation_policy(raw: Option<str>) -> HibernationPolicy {
+    let text = raw ?? ""
+    if text.trim().is_empty() {
+        return HibernationPolicy {}
+    }
+    let decoded = std.json.decode<HibernationPolicy>(text) catch {
+        std.json.Bad { .. } => return HibernationPolicy {}
+    }
+    HibernationPolicy {
+        enabled: decoded.enabled,
+        idle_minutes: clamp_idle_minutes(decoded.idle_minutes),
+    }
+}
+
+pub fn is_resumable_harness(harness: str) -> bool {
+    match harness.trim().lower() {
+        "claude" | "codex" | "gemini" | "antigravity" | "opencode" | "pi" | "droid" | "grok" | "devin" => true
+        _ => false
+    }
+}
+
+pub fn normalize_ts_ms(ts: i64) -> i64 {
+    if ts <= 0i64 {
+        0i64
+    } else if ts < 10_000_000_000i64 {
+        ts * 1000i64
+    } else {
+        ts
+    }
+}
+
+priv fn slice_contains_str(xs: [str], needle: str) -> bool {
+    xs.any({ x => x == needle })
+}
+
+/// Evaluates the 7 hibernation gates + host-boundary rule on `threads`.
+/// Returns `(hibernated_ids, kept_items)`.
+pub fn evaluate_hibernation_candidates(
+    pol: HibernationPolicy,
+    force_enable: bool,
+    now_ms: i64,
+    threads: [HibernationThreadInput],
+    fg_threads: [str],
+    active_child_threads: Set<str>,
+    unsettled_threads: Set<str>,
+    extra_unsettled: [str],
+    extra_keystrokes: [str],
+    online_machines: Set<str>,
+) -> (Vec<str>, Vec<HibernationKeptItem>) {
+    let idle_threshold_ms = (pol.idle_minutes * 60_000u64).to_i64()
+    let to_hibernate: Vec<str> = []
+    let kept: Vec<HibernationKeptItem> = []
+
+    for t in threads {
+        if !pol.enabled && !force_enable {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "hibernation_disabled" })
+            continue
+        }
+        // Gate 1: session status is `done`
+        if t.status.trim().lower() != "done" {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "status_not_done" })
+            continue
+        }
+        // Gate 2: not visible on any foreground Web or Mobile device
+        if slice_contains_str(fg_threads, t.id) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "foreground_visible" })
+            continue
+        }
+        // Gate 3: idle duration >= idle_minutes
+        let last_activity_ms = normalize_ts_ms(t.updated_at)
+        let last_done_ms = normalize_ts_ms(t.last_run_completed_at_ms)
+        let ref_ms = if last_done_ms > last_activity_ms { last_done_ms } else { last_activity_ms }
+        let idle_ms = now_ms - ref_ms
+        if idle_ms < idle_threshold_ms {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "idle_below_threshold" })
+            continue
+        }
+        // Gate 4: harness is resumable
+        if !is_resumable_harness(t.harness) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "harness_not_resumable" })
+            continue
+        }
+        // Gate 5 & Gate 6: active child subagents & unsettled dispatches
+        if active_child_threads.contains(t.id) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "active_child_subagents" })
+            continue
+        }
+        if unsettled_threads.contains(t.id) || slice_contains_str(extra_unsettled, t.id) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "unsettled_dispatches" })
+            continue
+        }
+        // Gate 7: no recent keystrokes since `done`
+        let done_ref_ms = if last_done_ms > 0i64 { last_done_ms } else { ref_ms }
+        let visited_after_done = done_ref_ms > 0i64 && normalize_ts_ms(t.last_visited_at_ms) > done_ref_ms
+        if visited_after_done || slice_contains_str(extra_keystrokes, t.id) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "recent_keystrokes" })
+            continue
+        }
+        // Host boundary gate: unreachable remote hosts are ALWAYS `unverifiable` (never `exited`).
+        let mid = t.machine_id.trim()
+        let is_local_host = mid.is_empty() || mid.lower() == "local"
+        if !is_local_host && !online_machines.contains(mid) {
+            kept.push(HibernationKeptItem { thread_id: t.id.clone(), reason: "host_unverifiable" })
+            continue
+        }
+        to_hibernate.push(t.id.clone())
+    }
+    (to_hibernate, kept)
+}
+
+// ---- Hang diagnostics ring buffer & validation ----
+
+/// Classifies a hang duration into `"warning"`, `"stall"`, or `"fatal"`, or validates an explicit tier.
+pub fn resolve_hang_tier(raw_tier: str, duration_ms: i64) -> Result<str, str> {
+    let low = raw_tier.trim().lower()
+    if low.is_empty() {
+        if duration_ms >= 30_000i64 {
+            .Ok("fatal")
+        } else if duration_ms >= 5_000i64 {
+            .Ok("stall")
+        } else {
+            .Ok("warning")
+        }
+    } else if low == "warning" || low == "stall" || low == "fatal" {
+        .Ok(low)
+    } else {
+        .Err("tier must be 'warning', 'stall', or 'fatal'")
+    }
+}
+
+/// Appends a `HangIncident` onto a bounded ring buffer capped at `max_entries`.
+pub fn append_hang_ring_buffer(
+    existing: [HangIncident],
+    inc: HangIncident,
+    max_entries: u64 = HANG_RING_BUFFER_MAX,
+) -> Vec<HangIncident> {
+    let all: Vec<HangIncident> = [x.clone() for x in existing]
+    all.push(inc.clone())
+    if all.len() > max_entries {
+        let drop_n = all.len() - max_entries
+        [all[i].clone() for i in drop_n..all.len()]
+    } else {
+        all
+    }
+}
+
+// ---- Query parsing & Cross-Host Fuzzy Session Search ----
+
+priv fn decode_query_component(raw: str) -> str {
+    let replaced: Vec<u8> = []
+    for b in std.bytes.of_str(raw) {
+        replaced.push(if b == '+' { ' ' } else { b })
+    }
+    let decoded = std.enc.percent_decode_bytes(replaced.view_of()) ?? return raw.clone()
+    std.text.from_utf8_slice(decoded.view_of()) ?? raw.clone()
+}
+
+pub fn parse_query_params(raw_query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if raw_query.is_empty() {
+        return out
+    }
+    for part in raw_query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let (k_raw, v_raw): (str, str) = if (try part.split_once("=")) is .Ok(kv) {
+            (kv.before.clone(), kv.after.clone())
+        } else {
+            (part.clone(), "")
+        }
+        let k = decode_query_component(k_raw)
+        let v = decode_query_component(v_raw)
+        if !k.is_empty() {
+            let replaced = for i in 0u64..out.len() {
+                if out[i].0 == k {
+                    out[i] = (k.clone(), v.clone())
+                    break true
+                }
+            } else { false }
+            if !replaced {
+                out.push((k, v))
+            }
+        }
+    }
+    out
+}
+
+pub fn lookup_query_param(params: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in params {
+        if k == key {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_substr_index(haystack_lower: str, needle_lower: str) -> Option<u64> {
+    if needle_lower.is_empty() || needle_lower.len() > haystack_lower.len() {
+        return .None
+    }
+    let hb = std.bytes.of_str(haystack_lower)
+    let nb = std.bytes.of_str(needle_lower)
+    let limit = hb.len() - nb.len()
+    for i in 0u64..=limit {
+        let matched = for j in 0u64..nb.len() {
+            if hb[i + j] != nb[j] {
+                break false
+            }
+        } else { true }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn build_match_snippet(text: str, query_lower: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let max_len = 180u64
+    if query_lower.is_empty() || trimmed.len() <= max_len {
+        return if trimmed.len() > max_len { "${trimmed[0u64..max_len]}..." } else { trimmed }
+    }
+    let lower = trimmed.lower()
+    if find_substr_index(lower, query_lower) is .Some(idx) {
+        let start = if idx > 40u64 { idx - 40u64 } else { 0u64 }
+        let end = if start + max_len < trimmed.len() { start + max_len } else { trimmed.len() }
+        let prefix = if start > 0u64 { "..." } else { "" }
+        let suffix = if end < trimmed.len() { "..." } else { "" }
+        return "${prefix}${trimmed[start..end]}${suffix}"
+    }
+    "${trimmed[0u64..max_len]}..."
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SessionSearchQuery {
+    pub query: str = ""
+    pub project: str = ""
+    pub harness: str = ""
+    pub branch: str = ""
+    pub limit: u64 = 25u64
+}
+
+/// Ranks and filters cross-host session search candidates using exact + FTS5 + `pkg/fuzzy` scoring.
+/// Returns `(total_matches, trimmed_matches)`.
+pub fn rank_session_search(
+    rows: [SessionSearchInput],
+    req: SessionSearchQuery,
+) -> (u64, Vec<SessionSearchMatch>) {
+    let q = req.query
+    let filter_project = req.project
+    let filter_harness = req.harness
+    let filter_branch = req.branch
+    let limit = req.limit
+    let q_lower = q.lower()
+    let fuzzy_matcher = fuzzy.Matcher.new(.Smart)
+    let matches: Vec<SessionSearchMatch> = []
+
+    for t in rows {
+        if !filter_project.is_empty() && !t.cwd.lower().contains(filter_project) {
+            continue
+        }
+        if !filter_harness.is_empty() && t.harness.trim().lower() != filter_harness {
+            continue
+        }
+        if !filter_branch.is_empty() && !t.branch.lower().contains(filter_branch) {
+            continue
+        }
+        let first_prompt = if !t.brief.is_empty() { t.brief.clone() } else { t.title.clone() }
+        let score: i64 = 0i64
+        let snippet = ""
+        if q_lower.is_empty() {
+            score = 1i64
+            snippet = build_match_snippet(first_prompt, "")
+        } else {
+            if t.title.lower().contains(q_lower) {
+                score += 100i64
+                snippet = build_match_snippet(t.title, q_lower)
+            }
+            if !t.fts_snippet.is_empty() {
+                score += 80i64
+                if snippet.is_empty() {
+                    snippet = build_match_snippet(t.fts_snippet, q_lower)
+                }
+            }
+            if t.brief.lower().contains(q_lower) {
+                score += 50i64
+                if snippet.is_empty() {
+                    snippet = build_match_snippet(t.brief, q_lower)
+                }
+            }
+            if score == 0i64 {
+                let probe_lines: Vec<str> = [t.title.clone(), first_prompt.clone(), t.brief.clone(), t.branch.clone()]
+                let ranked = fuzzy_matcher.rank_lines(q, probe_lines.view_of(), 1u64, .Fuzzy)
+                if !ranked.is_empty() {
+                    let fscore = ranked[0u64].score
+                    score = if fscore > 0i64 { std.num.min(fscore, 75i64) } else { 25i64 }
+                    let hit_text = probe_lines[ranked[0u64].index].clone()
+                    snippet = build_match_snippet(hit_text, q_lower)
+                }
+            }
+            if t.machine_id.lower().contains(q_lower) || t.cwd.lower().contains(q_lower) {
+                score += 15i64
+                if snippet.is_empty() {
+                    snippet = build_match_snippet(first_prompt, q_lower)
+                }
+            }
+            if score == 0i64 {
+                continue
+            }
+        }
+        matches.push(SessionSearchMatch {
+            thread_id: t.thread_id.clone(),
+            title: t.title.clone(),
+            cwd: t.cwd.clone(),
+            harness: t.harness.clone(),
+            model: t.model.clone(),
+            machine_id: if t.machine_id.is_empty() { "local" } else { t.machine_id.clone() },
+            branch: t.branch.clone(),
+            updated_at_ms: normalize_ts_ms(t.updated_at),
+            first_prompt: if !t.fts_snippet.is_empty() { t.fts_snippet.clone() } else { first_prompt },
+            snippet: snippet,
+            score: score,
+        })
+    }
+
+    matches.sort_by({ (a: SessionSearchMatch, b: SessionSearchMatch) -> Ordering =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.updated_at_ms > b.updated_at_ms {
+            .Less
+        } else if a.updated_at_ms < b.updated_at_ms {
+            .Greater
+        } else {
+            a.thread_id.cmp(b.thread_id)
+        }
+    })
+
+    let total = matches.len()
+    let trimmed: Vec<SessionSearchMatch> = if matches.len() > limit {
+        [matches[i].clone() for i in 0u64..limit]
+    } else {
+        matches
+    }
+    (total, trimmed)
+}

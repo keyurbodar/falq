@@ -11,6 +11,9 @@ Package {
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "ext", caps: [.Clock, .Fs, .Process, .Random] }
+        Dep { name: "workflows", caps: [.Clock, .Fs, .Process, .Random] }
+        Dep { name: "scm", caps: [.Clock, .Fs, .Process], allow_ffi: true }
+        Dep { name: "devices", caps: [.Clock, .Fs, .Process, .Random] }
         Dep { name: "agent", caps: [.Clock, .Fs, .Net, .Process, .Env, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "realtime", caps: [.Clock, .Random] }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }

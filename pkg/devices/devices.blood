@@ -1,0 +1,64 @@
+/// Pure-Blood `pkg/devices` package: cross-machine peer link pairing, git handoff context,
+/// Android/ADB device controller, and `pkg/semver` OS/ADB version compatibility checks.
+namespace devices
+
+pub const PACKAGE_READY: bool = true
+
+pub const META_PEER_LINKS: str = "peer_links_json"
+pub const META_PEER_PAIRING_CODES: str = "peer_pairing_codes_json"
+pub const META_DEVICE_HOSTS: str = "device_hosts_json"
+pub const META_OPEN_DEVICE_SESSIONS: str = "open_device_sessions_json"
+
+pub const PAIRING_TTL_MS: i64 = 600_000i64
+pub const ADB_TIMEOUT_NS: u64 = 3_000_000_000u64
+pub const MAX_COORD: i64 = 100_000i64
+pub const MAX_TEXT_LEN: u64 = 512u64
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Normalizes lenient device/OS version strings (e.g. `"14"`, `"14.1"`, `"1.0.41"`) into a
+/// Blood `semver.Version`.
+pub fn parse_semver_lenient(raw: str) -> Option<semver.Version> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if (try semver.Version.parse(trimmed)) is .Ok(v) {
+        return .Some(v)
+    }
+    // Accept `"14"` -> `"14.0.0"` and `"14.1"` -> `"14.1.0"`.
+    let parts = trimmed.split(".")
+    if parts.len() == 1u64 {
+        return (try semver.Version.parse("${trimmed}.0.0")).ok()
+    }
+    if parts.len() == 2u64 {
+        return (try semver.Version.parse("${parts[0u64]}.${parts[1u64]}.0")).ok()
+    }
+    .None
+}
+
+/// Extracts and parses the semver from `adb version` output (e.g. `"Android Debug Bridge version 1.0.41"`).
+pub fn parse_adb_version(adb_stdout: str) -> Option<semver.Version> {
+    for raw_line in adb_stdout.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        for tok in line.split(" ") {
+            let clean = tok.trim()
+            if clean.is_empty() || !is_ascii_digit(clean.byte(0u64)) { continue }
+            if parse_semver_lenient(clean) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Checks whether a device's OS version string (e.g. `"14"`, `"13.0"`) satisfies a `semver.VersionReq`
+/// constraint (e.g. `">=12.0.0"`).
+pub fn device_meets_os_requirement(os_version: str, requirement: str) -> bool {
+    let .Some(ver) = parse_semver_lenient(os_version) else {
+        return false
+    }
+    let req = (try semver.VersionReq.parse(requirement.trim())).ok() ?? return false
+    req.matches(ver)
+}

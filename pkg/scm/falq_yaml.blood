@@ -1,0 +1,1052 @@
+/// Strictly bounded `falq.yaml` and `.worktreeinclude` repo contract parser and materializer.
+namespace scm
+
+priv const FALQ_YAML_MAX_BYTES: u64 = 262_144u64
+priv const FALQ_YAML_MAX_STRING_BYTES: u64 = 65_536u64
+priv const FALQ_YAML_MAX_ALIASES: u64 = 100u64
+priv const FALQ_YAML_MAX_SHARED_DIRS: u64 = 100u64
+priv const FALQ_YAML_MAX_DEFAULT_TABS: u64 = 256u64
+
+priv const WORKTREE_INCLUDE_MAX_BYTES: u64 = 262_144u64
+priv const WORKTREE_INCLUDE_MAX_LITERALS: u64 = 1000u64
+
+pub const WORKTREE_MATERIALIZE_DEFAULT_MAX_BYTES: u64 = 2_147_483_648u64
+pub const WORKTREE_MATERIALIZE_DEFAULT_MAX_ENTRIES: u64 = 50_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct FalqDefaultTab {
+    pub title: str = ""
+    pub command: str = ""
+    pub kind: str = "terminal"
+    pub cwd: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FalqYamlConfig {
+    pub setup_script: str = ""
+    pub archive_script: str = ""
+    pub setup_agent_startup_policy: str = "start-immediately"
+    pub shared_directories: Vec<str> = []
+    pub default_tabs: Vec<FalqDefaultTab> = []
+    pub warnings: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeIncludeRule {
+    pub pattern: str
+    pub is_negated: bool = false
+    pub is_literal: bool = false
+    pub dir_only: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorktreeMaterializeReport {
+    pub ok: bool = true
+    pub copied_files: u64 = 0u64
+    pub copied_bytes: u64 = 0u64
+    pub symlinked_dirs: Vec<str> = []
+    pub skipped_tracked: u64 = 0u64
+    pub skipped_budget: u64 = 0u64
+    pub warnings: Vec<str> = []
+}
+
+// ---- YAML parsing helpers ----
+
+priv fn yaml_count_indent(line: str) -> u64 {
+    let bytes: [u8] = line
+    let i = 0u64
+    while i < bytes.len() && bytes[i] == ' ' {
+        i += 1u64
+    }
+    i
+}
+
+priv fn yaml_strip_comment(line: str) -> str {
+    let bytes: [u8] = line
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else {
+            if b == '"' {
+                in_double = true
+            } else if b == '\'' {
+                in_single = true
+            } else if b == '#' && (i == 0u64 || bytes[i - 1u64] == ' ' || bytes[i - 1u64] == '\t') {
+                return line[0u64..i].trim_end().clone()
+            }
+        }
+    }
+    line.trim_end().clone()
+}
+
+priv fn yaml_is_alias_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn yaml_count_aliases(raw: str) -> u64 {
+    let lines = std.text.split(raw, "\n")
+    let count = 0u64
+    for raw_line in lines {
+        let line = yaml_strip_comment(raw_line)
+        let bytes: [u8] = line
+        let in_single = false
+        let in_double = false
+        let escaped = false
+        for i in 0u64..bytes.len() {
+            let b = bytes[i]
+            if in_double {
+                if escaped {
+                    escaped = false
+                } else if b == '\\' {
+                    escaped = true
+                } else if b == '"' {
+                    in_double = false
+                }
+            } else if in_single {
+                if b == '\'' {
+                    in_single = false
+                }
+            } else {
+                if b == '"' {
+                    in_double = true
+                } else if b == '\'' {
+                    in_single = true
+                } else if b == '*' {
+                    let prev_ok = i == 0u64 || bytes[i - 1u64] == ' ' || bytes[i - 1u64] == '\t' || bytes[i - 1u64] == '[' || bytes[i - 1u64] == ',' || bytes[i - 1u64] == ':'
+                    let next_ok = i + 1u64 < bytes.len() && yaml_is_alias_char(bytes[i + 1u64])
+                    if prev_ok && next_ok {
+                        count += 1u64
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn yaml_unquote_scalar(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.len() >= 2u64 && s.starts_with("\"") && s.ends_with("\"") {
+        let inner = s[1u64..s.len() - 1u64]
+        let out = ""
+        let bytes: [u8] = inner
+        let i = 0u64
+        while i < bytes.len() {
+            if bytes[i] == '\\' && i + 1u64 < bytes.len() {
+                let nxt = bytes[i + 1u64]
+                match nxt {
+                    'n' => out.push("\n")
+                    'r' => out.push("\r")
+                    't' => out.push("\t")
+                    '"' => out.push("\"")
+                    '\\' => out.push("\\")
+                    _ => out.push(inner[i..i + 2u64])
+                }
+                i += 2u64
+            } else {
+                out.push(inner[i..i + 1u64])
+                i += 1u64
+            }
+        }
+        return out
+    }
+    if s.len() >= 2u64 && s.starts_with("'") && s.ends_with("'") {
+        let inner = s[1u64..s.len() - 1u64].clone()
+        return std.text.replace(inner, "''", "'").clone()
+    }
+    s
+}
+
+priv fn yaml_split_kv(text: str) -> Option<(str, str)> {
+    let bytes: [u8] = text
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else {
+            if b == '"' {
+                in_double = true
+            } else if b == '\'' {
+                in_single = true
+            } else if b == ':' && (i + 1u64 == bytes.len() || bytes[i + 1u64] == ' ' || bytes[i + 1u64] == '\t') {
+                let k = yaml_unquote_scalar(text[0u64..i])
+                let v = if i + 1u64 < bytes.len() { text[i + 1u64..bytes.len()].trim().clone() } else { "" }
+                return .Some((k, v))
+            }
+        }
+    }
+    .None
+}
+
+priv fn yaml_parse_flow_list(raw: str) -> Vec<str> {
+    let s = raw.trim().clone()
+    if s.len() < 2u64 || !s.starts_with("[") || !s.ends_with("]") {
+        return []
+    }
+    let inner = s[1u64..s.len() - 1u64]
+    let out: Vec<str> = []
+    let bytes: [u8] = inner
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let start = 0u64
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else {
+            if b == '"' {
+                in_double = true
+            } else if b == '\'' {
+                in_single = true
+            } else if b == ',' {
+                let seg = yaml_unquote_scalar(inner[start..i])
+                if !seg.is_empty() {
+                    out.push(seg)
+                }
+                start = i + 1u64
+            }
+        }
+    }
+    if start < bytes.len() {
+        let seg = yaml_unquote_scalar(inner[start..bytes.len()])
+        if !seg.is_empty() {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+priv fn yaml_check_duplicate_keys(lines: [str]) -> Result<(), str> {
+    let stack_indents: Vec<u64> = []
+    let stack_keys: Vec<Vec<str>> = []
+    let in_block_scalar = false
+    let block_scalar_indent = 0u64
+
+    for raw_line in lines {
+        let stripped = yaml_strip_comment(raw_line)
+        if stripped.trim().is_empty() {
+            continue
+        }
+        let indent = yaml_count_indent(raw_line)
+        if in_block_scalar {
+            if indent > block_scalar_indent {
+                continue
+            }
+            in_block_scalar = false
+        }
+        let content = stripped[indent..stripped.len()].trim().clone()
+        if content == "---" || content == "..." {
+            stack_indents.clear()
+            stack_keys.clear()
+            continue
+        }
+
+        let is_seq_item = content == "-" || content.starts_with("- ")
+        if is_seq_item {
+            while !stack_indents.is_empty() && stack_indents[stack_indents.len() - 1u64] > indent {
+                let _ = (try stack_indents.pop()).ok()
+                let _ = (try stack_keys.pop()).ok()
+            }
+            let after_dash = if content.len() > 2u64 { content[2u64..content.len()].trim().clone() } else { "" }
+            if yaml_split_kv(after_dash) is .Some((k, v)) {
+                let item_indent = indent + 2u64
+                stack_indents.push(item_indent)
+                stack_keys.push([k])
+                if v == "|" || v == "|-" || v == "|+" || v == ">" || v == ">-" || v == ">+" {
+                    in_block_scalar = true
+                    block_scalar_indent = item_indent
+                }
+            }
+            continue
+        }
+
+        if yaml_split_kv(content) is .Some((k, v)) {
+            while !stack_indents.is_empty() && stack_indents[stack_indents.len() - 1u64] > indent {
+                let _ = (try stack_indents.pop()).ok()
+                let _ = (try stack_keys.pop()).ok()
+            }
+            if !stack_indents.is_empty() && stack_indents[stack_indents.len() - 1u64] == indent {
+                let top_idx = stack_keys.len() - 1u64
+                if stack_keys[top_idx].contains(k) {
+                    return .Err("duplicate mapping key '${k}'")
+                }
+                stack_keys[top_idx].push(k)
+            } else {
+                stack_indents.push(indent)
+                stack_keys.push([k])
+            }
+            if v == "|" || v == "|-" || v == "|+" || v == ">" || v == ">-" || v == ">+" {
+                in_block_scalar = true
+                block_scalar_indent = indent
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn normalize_shared_dir(raw: str) -> Result<str, str> {
+    let s = std.text.replace(raw.trim(), "\\", "/")
+    if s.is_empty() {
+        return .Err("empty sharedDirectories entry")
+    }
+    if s.starts_with("/") || s.contains("\0") {
+        return .Err("absolute or invalid path '${raw}' rejected in sharedDirectories")
+    }
+    while s.starts_with("./") {
+        s = s[2u64..s.len()].clone()
+    }
+    while s.ends_with("/") && s.len() > 1u64 {
+        s = s[0u64..s.len() - 1u64].clone()
+    }
+    if s.is_empty() || s == "." {
+        return .Err("root '.' rejected in sharedDirectories")
+    }
+    let parts = std.text.split(s, "/")
+    let clean: Vec<str> = []
+    for p in parts {
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if p == ".." {
+            return .Err("parent traversal '..' rejected in sharedDirectories: '${raw}'")
+        }
+        if p == ".git" {
+            return .Err("'.git' rejected in sharedDirectories: '${raw}'")
+        }
+        clean.push(p.clone())
+    }
+    if clean.is_empty() {
+        return .Err("empty normalized sharedDirectories entry '${raw}'")
+    }
+    .Ok(std.text.join(clean, "/"))
+}
+
+priv fn collect_block_scalar(lines: [str], start_idx: u64, parent_indent: u64, indicator: str) -> (str, u64) {
+    let is_folded = indicator.starts_with(">")
+    let chomp_strip = indicator.ends_with("-")
+    let chomp_keep = indicator.ends_with("+")
+    let idx = start_idx
+    let content_indent: Option<u64> = .None
+    let collected: Vec<str> = []
+
+    while idx < lines.len() {
+        let line = lines[idx]
+        if line.trim().is_empty() {
+            collected.push("")
+            idx += 1u64
+            continue
+        }
+        let ind = yaml_count_indent(line)
+        if ind <= parent_indent {
+            break
+        }
+        let base = match content_indent {
+            .Some(ci) => ci
+            .None => {
+                content_indent = .Some(ind)
+                ind
+            }
+        }
+        let cut = if ind >= base { base } else { ind }
+        collected.push(line[cut..line.len()].clone())
+        idx += 1u64
+    }
+
+    if !chomp_keep {
+        while !collected.is_empty() && collected[collected.len() - 1u64].is_empty() {
+            let _ = (try collected.pop()).ok()
+        }
+    }
+
+    let joined = if is_folded {
+        std.text.join(collected, " ")
+    } else {
+        std.text.join(collected, "\n")
+    }
+    let final_str = if chomp_strip || joined.is_empty() {
+        joined
+    } else {
+        "${joined}\n"
+    }
+    (final_str, idx)
+}
+
+priv fn canonical_top_key(k: str) -> str {
+    match k {
+        "setupScript" | "setup_script" => "setup_script"
+        "archiveScript" | "archive_script" => "archive_script"
+        "setupAgentStartupPolicy" | "setup_agent_startup_policy" => "setup_agent_startup_policy"
+        "sharedDirectories" | "shared_directories" => "shared_directories"
+        "defaultTabs" | "default_tabs" => "default_tabs"
+        _ => k.clone()
+    }
+}
+
+priv fn set_default_tab_field(mut tab: FalqDefaultTab, key: str, val: str, mut warnings: Vec<str>) -> () {
+    if val.len() > FALQ_YAML_MAX_STRING_BYTES {
+        warnings.push("dropped defaultTabs.${key} exceeding ${FALQ_YAML_MAX_STRING_BYTES} bytes")
+        return
+    }
+    match key {
+        "title" | "name" => tab.title = val.clone()
+        "command" | "cmd" => tab.command = val.clone()
+        "kind" | "type" => tab.kind = if val.is_empty() { "terminal" } else { val.clone() }
+        "cwd" | "dir" => tab.cwd = val.clone()
+        _ => {}
+    }
+}
+
+/// Parses and validates a `falq.yaml` repository configuration with strict safety bounds.
+pub fn parse_falq_yaml(raw: str) -> Result<FalqYamlConfig, str> {
+    if raw.len() > FALQ_YAML_MAX_BYTES {
+        return .Err("falq.yaml exceeds maximum size of ${FALQ_YAML_MAX_BYTES} bytes")
+    }
+    let aliases = yaml_count_aliases(raw)
+    if aliases > FALQ_YAML_MAX_ALIASES {
+        return .Err("falq.yaml exceeds maximum alias count of ${FALQ_YAML_MAX_ALIASES} (found ${aliases})")
+    }
+
+    let normalized_raw = std.text.replace(raw, "\r\n", "\n")
+    let lines = std.text.split(normalized_raw, "\n")
+    if yaml_check_duplicate_keys(lines.view_of()) is .Err(msg) {
+        return .Err(msg)
+    }
+
+    let cfg = FalqYamlConfig {}
+    let seen_top_canonical: Vec<str> = []
+    let seen_shared: Vec<str> = []
+
+    let i = 0u64
+    while i < lines.len() {
+        let stripped = yaml_strip_comment(lines[i])
+        if stripped.trim().is_empty() {
+            i += 1u64
+            continue
+        }
+        let indent = yaml_count_indent(lines[i])
+        let content = stripped[indent..stripped.len()].trim().clone()
+        if content == "---" || content == "..." {
+            i += 1u64
+            continue
+        }
+        if indent != 0u64 {
+            i += 1u64
+            continue
+        }
+        let .Some((raw_key, val_part)) = yaml_split_kv(content) else {
+            i += 1u64
+            continue
+        }
+        let key = canonical_top_key(raw_key)
+        if seen_top_canonical.contains(key) {
+            return .Err("duplicate mapping key '${raw_key}'")
+        }
+        seen_top_canonical.push(key.clone())
+
+        if key == "setup_script" || key == "archive_script" || key == "setup_agent_startup_policy" {
+            let value = ""
+            if val_part == "|" || val_part == "|-" || val_part == "|+" || val_part == ">" || val_part == ">-" || val_part == ">+" {
+                let (blk, next_i) = collect_block_scalar(lines.view_of(), i + 1u64, indent, val_part)
+                value = blk
+                i = next_i
+            } else {
+                value = yaml_unquote_scalar(val_part)
+                i += 1u64
+            }
+            if value.len() > FALQ_YAML_MAX_STRING_BYTES {
+                cfg.warnings.push("dropped '${raw_key}' exceeding ${FALQ_YAML_MAX_STRING_BYTES} bytes")
+                continue
+            }
+            if key == "setup_script" {
+                cfg.setup_script = value
+            } else if key == "archive_script" {
+                cfg.archive_script = value
+            } else {
+                let pol = value.trim().clone()
+                if pol.is_empty() {
+                    cfg.setup_agent_startup_policy = "start-immediately"
+                } else if pol == "start-immediately" || pol == "wait-for-setup" {
+                    cfg.setup_agent_startup_policy = pol
+                } else {
+                    return .Err("invalid setupAgentStartupPolicy '${pol}' (expected 'start-immediately' or 'wait-for-setup')")
+                }
+            }
+            continue
+        }
+
+        if key == "shared_directories" {
+            let raw_items: Vec<str> = []
+            if val_part.starts_with("[") {
+                raw_items = yaml_parse_flow_list(val_part)
+                i += 1u64
+            } else {
+                i += 1u64
+                while i < lines.len() {
+                    let sline = yaml_strip_comment(lines[i])
+                    if sline.trim().is_empty() {
+                        i += 1u64
+                        continue
+                    }
+                    let sind = yaml_count_indent(lines[i])
+                    let scont = sline[sind..sline.len()].trim().clone()
+                    if sind == 0u64 && !scont.starts_with("- ") && scont != "-" {
+                        break
+                    }
+                    if scont.starts_with("- ") {
+                        raw_items.push(yaml_unquote_scalar(scont[2u64..scont.len()]))
+                    }
+                    i += 1u64
+                }
+            }
+            let capped = false
+            for entry in raw_items {
+                if cfg.shared_directories.len() >= FALQ_YAML_MAX_SHARED_DIRS {
+                    if !capped {
+                        cfg.warnings.push("sharedDirectories capped at ${FALQ_YAML_MAX_SHARED_DIRS} entries")
+                        capped = true
+                    }
+                    continue
+                }
+                if entry.len() > FALQ_YAML_MAX_STRING_BYTES {
+                    cfg.warnings.push("dropped oversized sharedDirectories entry")
+                    continue
+                }
+                match normalize_shared_dir(entry) {
+                    .Err(why) => cfg.warnings.push(why)
+                    .Ok(norm) => {
+                        if seen_shared.contains(norm) {
+                            cfg.warnings.push("duplicate sharedDirectories entry '${norm}' ignored")
+                        } else {
+                            seen_shared.push(norm.clone())
+                            cfg.shared_directories.push(norm)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        if key == "default_tabs" {
+            i += 1u64
+            let current_tab: Option<FalqDefaultTab> = .None
+            let capped = false
+            while i < lines.len() {
+                let sline = yaml_strip_comment(lines[i])
+                if sline.trim().is_empty() {
+                    i += 1u64
+                    continue
+                }
+                let sind = yaml_count_indent(lines[i])
+                let scont = sline[sind..sline.len()].trim().clone()
+                if sind == 0u64 && !scont.starts_with("- ") && scont != "-" {
+                    break
+                }
+                if scont == "-" || scont.starts_with("- ") {
+                    if current_tab is .Some(done_tab) {
+                        if cfg.default_tabs.len() < FALQ_YAML_MAX_DEFAULT_TABS {
+                            cfg.default_tabs.push(done_tab)
+                        } else if !capped {
+                            cfg.warnings.push("defaultTabs capped at ${FALQ_YAML_MAX_DEFAULT_TABS} entries")
+                            capped = true
+                        }
+                    }
+                    let tab = FalqDefaultTab {}
+                    let rest = if scont.len() > 2u64 { scont[2u64..scont.len()].trim().clone() } else { "" }
+                    if yaml_split_kv(rest) is .Some((tk, tv)) {
+                        set_default_tab_field(mut tab, tk, yaml_unquote_scalar(tv), mut cfg.warnings)
+                    } else if !rest.is_empty() {
+                        set_default_tab_field(mut tab, "title", yaml_unquote_scalar(rest), mut cfg.warnings)
+                    }
+                    current_tab = .Some(tab)
+                } else if yaml_split_kv(scont) is .Some((tk, tv)) {
+                    if current_tab is .Some(tab_ro) {
+                        let tab = tab_ro.clone()
+                        set_default_tab_field(mut tab, tk, yaml_unquote_scalar(tv), mut cfg.warnings)
+                        current_tab = .Some(tab)
+                    }
+                }
+                i += 1u64
+            }
+            if current_tab is .Some(done_tab) {
+                if cfg.default_tabs.len() < FALQ_YAML_MAX_DEFAULT_TABS {
+                    cfg.default_tabs.push(done_tab)
+                } else if !capped {
+                    cfg.warnings.push("defaultTabs capped at ${FALQ_YAML_MAX_DEFAULT_TABS} entries")
+                }
+            }
+            continue
+        }
+
+        i += 1u64
+    }
+
+    .Ok(cfg)
+}
+
+// ---- .worktreeinclude parsing & gitignore-style matching ----
+
+priv fn has_glob_meta(pattern: str) -> bool {
+    let bytes: [u8] = pattern
+    bytes.any({ b => b == '*' || b == '?' || b == '[' })
+}
+
+priv fn trim_unescaped_trailing_spaces(line: str) -> str {
+    let bytes: [u8] = line
+    let end = bytes.len()
+    while end > 0u64 && (bytes[end - 1u64] == ' ' || bytes[end - 1u64] == '\t') {
+        if end >= 2u64 && bytes[end - 2u64] == '\\' {
+            break
+        }
+        end -= 1u64
+    }
+    line[0u64..end].clone()
+}
+
+/// Parses `.worktreeinclude` rules with strict byte and literal-count limits.
+pub fn parse_worktree_include(raw: str) -> Result<Vec<WorktreeIncludeRule>, str> {
+    if raw.len() > WORKTREE_INCLUDE_MAX_BYTES {
+        return .Err(".worktreeinclude exceeds maximum size of ${WORKTREE_INCLUDE_MAX_BYTES} bytes")
+    }
+    let normalized = std.text.replace(raw, "\r\n", "\n")
+    let lines = std.text.split(normalized, "\n")
+    let rules: Vec<WorktreeIncludeRule> = []
+    let literal_count = 0u64
+
+    for raw_line in lines {
+        let line = trim_unescaped_trailing_spaces(raw_line)
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let is_negated = false
+        let pat = line
+        if pat.starts_with("!") {
+            is_negated = true
+            pat = pat[1u64..pat.len()].clone()
+        } else if pat.starts_with("\\#") || pat.starts_with("\\!") {
+            pat = pat[1u64..pat.len()].clone()
+        }
+        if pat.is_empty() {
+            continue
+        }
+        let dir_only = false
+        if pat.ends_with("/") {
+            dir_only = true
+            while pat.ends_with("/") {
+                pat = pat[0u64..pat.len() - 1u64].clone()
+            }
+        }
+        if pat.is_empty() {
+            continue
+        }
+        let is_literal = !has_glob_meta(pat)
+        if is_literal {
+            literal_count += 1u64
+            if literal_count > WORKTREE_INCLUDE_MAX_LITERALS {
+                return .Err(".worktreeinclude exceeds maximum literal rule count of ${WORKTREE_INCLUDE_MAX_LITERALS}")
+            }
+        }
+        rules.push(WorktreeIncludeRule {
+            pattern: pat,
+            is_negated: is_negated,
+            is_literal: is_literal,
+            dir_only: dir_only,
+        })
+    }
+    .Ok(rules)
+}
+
+priv fn glob_match_segment(pat: str, text: str) -> bool {
+    let pb: [u8] = pat
+    let tb: [u8] = text
+    glob_match_bytes(pb, 0u64, tb, 0u64)
+}
+
+priv fn glob_match_bytes(pb: [u8], pi: u64, tb: [u8], ti: u64) -> bool {
+    let p = pi
+    let t = ti
+    while p < pb.len() {
+        let ch = pb[p]
+        if ch == '*' {
+            while p < pb.len() && pb[p] == '*' {
+                p += 1u64
+            }
+            if p == pb.len() {
+                return true
+            }
+            let k = t
+            while k <= tb.len() {
+                if glob_match_bytes(pb, p, tb, k) {
+                    return true
+                }
+                k += 1u64
+            }
+            return false
+        }
+        if t >= tb.len() {
+            return false
+        }
+        if ch == '?' {
+            p += 1u64
+            t += 1u64
+            continue
+        }
+        if ch == '[' {
+            let close = p + 1u64
+            while close < pb.len() && pb[close] != ']' {
+                close += 1u64
+            }
+            if close < pb.len() {
+                let negated = false
+                let cur = p + 1u64
+                if cur < close && (pb[cur] == '!' || pb[cur] == '^') {
+                    negated = true
+                    cur += 1u64
+                }
+                let matched = false
+                let tc = tb[t]
+                while cur < close {
+                    if cur + 2u64 < close && pb[cur + 1u64] == '-' {
+                        if tc >= pb[cur] && tc <= pb[cur + 2u64] {
+                            matched = true
+                        }
+                        cur += 3u64
+                    } else {
+                        if tc == pb[cur] {
+                            matched = true
+                        }
+                        cur += 1u64
+                    }
+                }
+                if negated {
+                    matched = !matched
+                }
+                if !matched {
+                    return false
+                }
+                p = close + 1u64
+                t += 1u64
+                continue
+            }
+        }
+        if ch != tb[t] {
+            return false
+        }
+        p += 1u64
+        t += 1u64
+    }
+    t == tb.len()
+}
+
+priv fn match_path_segments(pat_segs: [str], pi: u64, path_segs: [str], si: u64) -> bool {
+    if pi == pat_segs.len() {
+        return si == path_segs.len()
+    }
+    if pat_segs[pi] == "**" {
+        if pi + 1u64 == pat_segs.len() {
+            return true
+        }
+        let k = si
+        while k <= path_segs.len() {
+            if match_path_segments(pat_segs, pi + 1u64, path_segs, k) {
+                return true
+            }
+            k += 1u64
+        }
+        return false
+    }
+    if si >= path_segs.len() {
+        return false
+    }
+    if !glob_match_segment(pat_segs[pi], path_segs[si]) {
+        return false
+    }
+    match_path_segments(pat_segs, pi + 1u64, path_segs, si + 1u64)
+}
+
+priv fn normalize_rel_match_path(rel_path: str) -> str {
+    let s = std.text.replace(rel_path.trim(), "\\", "/")
+    while s.starts_with("./") {
+        s = s[2u64..s.len()].clone()
+    }
+    while s.starts_with("/") {
+        s = s[1u64..s.len()].clone()
+    }
+    while s.ends_with("/") && s.len() > 1u64 {
+        s = s[0u64..s.len() - 1u64].clone()
+    }
+    s
+}
+
+priv fn rule_matches_target(rule: WorktreeIncludeRule, target: str) -> bool {
+    let anchored = rule.pattern.starts_with("/")
+    let pat = if anchored { rule.pattern[1u64..rule.pattern.len()].clone() } else { rule.pattern.clone() }
+    let has_slash = pat.contains("/")
+    let target_segs = std.text.split(target, "/")
+    if anchored || has_slash {
+        let pat_segs = std.text.split(pat, "/")
+        return match_path_segments(pat_segs.view_of(), 0u64, target_segs.view_of(), 0u64)
+    }
+    if target_segs.is_empty() {
+        return false
+    }
+    let base = target_segs[target_segs.len() - 1u64]
+    glob_match_segment(pat, base)
+}
+
+/// Evaluates `.gitignore`-style `.worktreeinclude` rules against `rel_path`.
+pub fn match_worktree_include(rel_path: str, is_dir: bool, rules: [WorktreeIncludeRule]) -> bool {
+    let norm = normalize_rel_match_path(rel_path)
+    if norm.is_empty() || norm == "." {
+        return false
+    }
+    let segs = std.text.split(norm, "/")
+    let matched = false
+
+    for rule in rules {
+        let hit = if rule.dir_only {
+            if is_dir && rule_matches_target(rule, norm) {
+                true
+            } else {
+                let ancestor_hit = false
+                if segs.len() > 1u64 {
+                    let prefix = ""
+                    for i in 0u64..(segs.len() - 1u64) {
+                        prefix = if prefix.is_empty() { segs[i].clone() } else { "${prefix}/${segs[i]}" }
+                        if rule_matches_target(rule, prefix) {
+                            ancestor_hit = true
+                            break
+                        }
+                    }
+                }
+                ancestor_hit
+            }
+        } else {
+            rule_matches_target(rule, norm)
+        }
+        if hit {
+            matched = !rule.is_negated
+        }
+    }
+    matched
+}
+
+// ---- Materialization ----
+
+priv fn walk_matching_files(
+    root: str,
+    rel_dir: str,
+    rules: [WorktreeIncludeRule],
+    mut out: Vec<(str, u64)>,
+    mut visited: u64,
+    max_scan: u64,
+) needs { std.sys.Fs } {
+    if visited >= max_scan {
+        return
+    }
+    let dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    for entry in entries {
+        if visited >= max_scan {
+            return
+        }
+        if entry.name == ".git" {
+            continue
+        }
+        visited += 1u64
+        let rel = if rel_dir.is_empty() { entry.name.clone() } else { "${rel_dir}/${entry.name}" }
+        let full = std.path.join(root, rel)
+        let st = (try std.sys.Fs.lstat(full)).ok() ?? continue
+        if st.kind == .Symlink {
+            continue
+        }
+        if st.kind == .Dir {
+            walk_matching_files(root, rel, rules, mut out, mut visited, max_scan)
+        } else if st.kind == .File {
+            if match_worktree_include(rel, false, rules) {
+                out.push((rel, st.len))
+            }
+        }
+    }
+}
+
+priv fn git_check_ignored_set(primary_root: str, rel_paths: [str]) -> Vec<str> needs { std.sys.Process } {
+    let ignored: Vec<str> = []
+    let chunk_size = 100u64
+    let idx = 0u64
+    while idx < rel_paths.len() {
+        let end = if idx + chunk_size < rel_paths.len() { idx + chunk_size } else { rel_paths.len() }
+        let args: Vec<str> = ["-C", primary_root.clone(), "check-ignore", "--"]
+        for i in idx..end {
+            args.push(rel_paths[i].clone())
+        }
+        let run = try std.sys.Process.run_status(std.sys.Command {
+            program: "git",
+            args: args,
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 10_000_000_000u64,
+        })
+        if run is .Ok(out) {
+            for line in std.text.split(out.stdout, "\n") {
+                let trimmed = line.trim().clone()
+                if !trimmed.is_empty() {
+                    ignored.push(trimmed)
+                }
+            }
+        }
+        idx = end
+    }
+    ignored
+}
+
+priv fn copy_file_private(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if (try std.path.parent(dst)).ok() is .Some(parent) && !parent.is_empty() {
+        let _ = (try std.sys.Fs.make_dir_all(parent)).is_ok()
+    }
+    let cp = try std.sys.Process.run_status(std.sys.Command {
+        program: "cp",
+        args: ["--reflink=auto", "-p", "--", src.clone(), dst.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 30_000_000_000u64,
+    })
+    if cp is .Ok(out) && out.status is .Code { code: 0u8 } {
+        return .Ok(())
+    }
+    let bytes = std.sys.Fs.read(src) catch { e => return .Err(std.text.show(e)) }
+    std.sys.Fs.write(dst, bytes) catch { e => return .Err(std.text.show(e)) }
+    .Ok(())
+}
+
+/// Materializes `.worktreeinclude` ignored files (private copies with `--reflink=auto`) and
+/// `falq.yaml` `sharedDirectories` (symlinks) from `primary_root` into `worktree_root`.
+pub fn materialize_worktree_includes(
+    primary_root: str,
+    worktree_root: str,
+    max_bytes: u64,
+    max_entries: u64,
+) -> WorktreeMaterializeReport needs { std.sys.Fs, std.sys.Process } {
+    let byte_budget = if max_bytes == 0u64 { WORKTREE_MATERIALIZE_DEFAULT_MAX_BYTES } else { max_bytes }
+    let entry_budget = if max_entries == 0u64 { WORKTREE_MATERIALIZE_DEFAULT_MAX_ENTRIES } else { max_entries }
+    let report = WorktreeMaterializeReport {}
+
+    let include_file = std.path.join(primary_root, ".worktreeinclude")
+    if (std.sys.Fs.exists(include_file) ?? false) {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(include_file)
+        if raw_opt is .Some(raw) {
+            match parse_worktree_include(raw) {
+                .Err(msg) => report.warnings.push(msg)
+                .Ok(rules) => {
+                    if !rules.is_empty() {
+                        let candidates: Vec<(str, u64)> = []
+                        let visited = 0u64
+                        let scan_cap = entry_budget * 4u64
+                        walk_matching_files(primary_root, "", rules.view_of(), mut candidates, mut visited, scan_cap)
+
+                        let rel_list: Vec<str> = []
+                        for (rel, _) in candidates {
+                            rel_list.push(rel.clone())
+                        }
+                        let ignored_list = git_check_ignored_set(primary_root, rel_list.view_of())
+
+                        for (rel, fsize) in candidates {
+                            if !ignored_list.contains(rel) {
+                                report.skipped_tracked += 1u64
+                                continue
+                            }
+                            if report.copied_files >= entry_budget || report.copied_bytes + fsize > byte_budget {
+                                report.skipped_budget += 1u64
+                                continue
+                            }
+                            let src = std.path.join(primary_root, rel)
+                            let dst = std.path.join(worktree_root, rel)
+                            match copy_file_private(src, dst) {
+                                .Ok(()) => {
+                                    report.copied_files += 1u64
+                                    report.copied_bytes += fsize
+                                }
+                                .Err(why) => report.warnings.push("failed copying '${rel}': ${why}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let yaml_file = std.path.join(primary_root, "falq.yaml")
+    if (std.sys.Fs.exists(yaml_file) ?? false) {
+        let yaml_opt: Option<str> = try std.sys.Fs.read_text(yaml_file)
+        if yaml_opt is .Some(raw) {
+            match parse_falq_yaml(raw) {
+                .Err(msg) => report.warnings.push(msg)
+                .Ok(cfg) => {
+                    for w in cfg.warnings {
+                        report.warnings.push(w.clone())
+                    }
+                    for dir_rel in cfg.shared_directories {
+                        let src_dir = std.path.join(primary_root, dir_rel)
+                        let dst_dir = std.path.join(worktree_root, dir_rel)
+                        if !(std.sys.Fs.exists(src_dir) ?? false) {
+                            let _ = (try std.sys.Fs.make_dir_all(src_dir)).is_ok()
+                        }
+                        if (try std.sys.Fs.lstat(dst_dir)).is_ok() {
+                            continue
+                        }
+                        if (try std.path.parent(dst_dir)).ok() is .Some(parent) && !parent.is_empty() {
+                            let _ = (try std.sys.Fs.make_dir_all(parent)).is_ok()
+                        }
+                        match try std.sys.Fs.symlink(src_dir, dst_dir) {
+                            .Ok(()) => report.symlinked_dirs.push(dir_rel.clone())
+                            .Err(e) => report.warnings.push("failed symlinking shared dir '${dir_rel}': ${std.text.show(e)}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    report
+}

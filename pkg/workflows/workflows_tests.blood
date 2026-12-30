@@ -1,0 +1,519 @@
+/// Unit tests for `pkg/workflows`: Blood 0.0.25 `schedule.CronSchedule` + `time.TimeZone` +
+/// `schedule.RetryBudget`, workflow TOML/JSON parsing & execution, webhook filters/templates/HMAC,
+/// limit-recovery parsing, 7-gate hibernation evaluator, hang ring buffer, and fuzzy session search.
+namespace workflows
+
+test "schedule CronSchedule and TimeZone next fire computation" {
+    let base_ms: i64 = 1_704_067_200_000i64 // 2024-01-01T00:00:00Z
+    let next_utc = next_cron_run_ms("15 2 * * *", 0i64, base_ms)
+    assert next_utc == base_ms + (2i64 * 60i64 + 15i64) * 60_000i64
+
+    // Fixed +02:00 timezone offset: 02:15 local == 00:15 UTC
+    let next_plus2 = next_cron_run_ms("15 2 * * *", 120i64, base_ms)
+    assert next_plus2 == base_ms + 15i64 * 60_000i64
+
+    // IANA/TimeZone API directly via pkg/time
+    let tz_fixed = time.TimeZone.fixed(-5i32 * 3600i32, "EST")
+    let next_est = next_cron_in_timezone_ms("30 0 * * *", tz_fixed, base_ms)
+    // 00:30 EST == 05:30 UTC
+    assert next_est == base_ms + (5i64 * 60i64 + 30i64) * 60_000i64
+}
+
+test "schedule RetryBudget and durable circuit breaker transitions" {
+    let ext = RoutineExtRecord {
+        routine_id: "r1",
+        max_failures: 2i64,
+    }
+    let (ext1, open1, fails1) = advance_routine_breaker(ext, false, 1000i64)
+    assert !open1 && fails1 == 1i64
+    let (ext2, open2, fails2) = advance_routine_breaker(ext1, false, 2000i64)
+    assert open2 && fails2 == 2i64
+    let (_, open3, fails3) = advance_routine_breaker(ext2, true, 3000i64)
+    assert !open3 && fails3 == 0i64
+
+    let delay = compute_step_retry_delay_ms("run1", "build", 1i64, 3i64, 1000i64, 2i64, 60_000i64)
+    assert delay >= 500i64 && delay <= 60_000i64
+}
+
+test "workflow TOML and JSON definition parsing and validation" {
+    let toml = """
+name = "deploy-prod"
+version = 2
+title = "Deploy Prod"
+triggers = ["manual", "webhook"]
+suspend_on_failure = true
+
+[[steps]]
+name = "build"
+kind = "step"
+command = "echo"
+args = ["ok"]
+max_attempts = 3
+
+[[steps]]
+name = "approve"
+kind = "ask"
+ask_kind = "approval"
+"""
+    let parsed = parse_workflow_def_toml(toml, "deploy.toml")
+    assert parsed.is_ok()
+    let .Ok(spec) = parsed else { return }
+    assert spec.name == "deploy-prod" && spec.version == 2i64 && spec.steps.len() == 2u64
+    assert spec.steps[0u64].command == "echo" && spec.steps[1u64].kind == "ask"
+
+    let json_raw = std.json.encode(spec)
+    let from_json = parse_workflow_def_json(json_raw, "deploy.json")
+    assert from_json.is_ok()
+
+    let bad = parse_workflow_def_toml("name = \"\"\n", "bad.toml")
+    assert bad.is_err()
+}
+
+test "webhook template rendering, declarative filters, and HMAC verification" {
+    let body = std.json.Value.parse("{\"action\":\"opened\",\"pr\":{\"number\":42,\"draft\":false}}") ?? .Null
+    let headers: Vec<(str, str)> = [("x-github-event", "pull_request")]
+    let query: Vec<(str, str)> = [("env", "prod")]
+
+    let rendered = render_webhook_template(
+        "Event {{headers.X-GitHub-Event}} #{{body.pr.number}} ({{query.env}})",
+        body,
+        headers.view_of(),
+        query.view_of(),
+        "raw",
+    )
+    assert rendered == "Event pull_request #42 (prod)"
+
+    let rules: Vec<WebhookFilterRule> = [
+        WebhookFilterRule { path: "body.action", op: "equals", value: "opened" },
+        WebhookFilterRule { path: "headers.x-github-event", op: "in", values: ["pull_request", "push"] },
+        WebhookFilterRule { path: "query.env", op: "exists" },
+    ]
+    assert evaluate_webhook_filters(rules.view_of(), body, headers.view_of(), query.view_of())
+
+    let secret = "super-secret-key"
+    let payload = std.bytes.of_str("{\"hello\":\"world\"}")
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret).view_of(), payload.view_of())
+    let hex_sig = "sha256=${std.enc.hex_str(mac)}"
+    assert verify_webhook_signature_with_ext(secret, payload.view_of(), hex_sig, "sha256=", "hex")
+    let b64_sig = std.enc.base64_str(mac, .Standard)
+    assert verify_webhook_signature_with_ext(secret, payload.view_of(), b64_sig, "", "base64")
+    assert !verify_webhook_signature_with_ext(secret, payload.view_of(), "sha256=deadbeef", "sha256=", "hex")
+}
+
+test "usage limit error parser handles ISO, relative duration, and unix epoch" {
+    let now_ms: i64 = 1_700_000_000_000i64
+    let r1 = parse_usage_limit_error("You've hit your weekly limit. Resets in 2h 30m.", now_ms)
+    assert r1.is_usage_limit && r1.reset_at_ms == now_ms + (2i64 * 3600i64 + 30i64 * 60i64) * 1000i64
+
+    let r2 = parse_usage_limit_error("HTTP 429 rate limit exceeded, resets at 2026-06-01T12:00:00Z", now_ms)
+    assert r2.is_usage_limit && r2.reset_at_iso == "2026-06-01T12:00:00Z"
+
+    let r3 = parse_usage_limit_error("Normal compilation error", now_ms)
+    assert !r3.is_usage_limit
+}
+
+test "hibernation 7-gate evaluator, hang ring buffer, and fuzzy session search" {
+    let now_ms: i64 = 1_700_000_000_000i64
+    let pol = HibernationPolicy { enabled: true, idle_minutes: 30u64 }
+    let threads: Vec<HibernationThreadInput> = [
+        HibernationThreadInput {
+            id: "t-eligible",
+            status: "done",
+            harness: "claude",
+            machine_id: "local",
+            updated_at: now_ms - 3_600_000i64,
+            last_run_completed_at_ms: now_ms - 3_600_000i64,
+            last_visited_at_ms: 0i64,
+        },
+        HibernationThreadInput {
+            id: "t-offline-host",
+            status: "done",
+            harness: "claude",
+            machine_id: "remote-1",
+            updated_at: now_ms - 3_600_000i64,
+            last_run_completed_at_ms: now_ms - 3_600_000i64,
+            last_visited_at_ms: 0i64,
+        },
+    ]
+    let (hib, kept) = evaluate_hibernation_candidates(
+        pol,
+        false,
+        now_ms,
+        threads.view_of(),
+        [],
+        Set.new(),
+        Set.new(),
+        [],
+        [],
+        Set.new(),
+    )
+    assert hib.len() == 1u64 && hib[0u64] == "t-eligible"
+    assert kept.len() == 1u64 && kept[0u64].reason == "host_unverifiable"
+
+    let buf: Vec<HangIncident> = []
+    for i in 0u64..55u64 {
+        buf = append_hang_ring_buffer(buf.view_of(), HangIncident {
+            id: "h-${i}",
+            component: "loop",
+            duration_ms: 6000i64,
+            tier: "stall",
+        })
+    }
+    assert buf.len() == HANG_RING_BUFFER_MAX && buf[0u64].id == "h-5"
+
+    let rows: Vec<SessionSearchInput> = [
+        SessionSearchInput {
+            thread_id: "t1",
+            title: "Refactor auth middleware",
+            brief: "JWT rotation",
+            cwd: "/repo/api",
+            harness: "claude",
+            model: "sonnet",
+            machine_id: "local",
+            branch: "feat/auth",
+            updated_at: 2000i64,
+        },
+        SessionSearchInput {
+            thread_id: "t2",
+            title: "CSS grid layout",
+            brief: "Responsive cards",
+            cwd: "/repo/web",
+            harness: "codex",
+            model: "gpt",
+            machine_id: "local",
+            branch: "feat/ui",
+            updated_at: 1000i64,
+        },
+    ]
+    let (total, hits) = rank_session_search(rows.view_of(), SessionSearchQuery { query: "auth", limit: 10u64 })
+    assert total == 1u64 && hits[0u64].thread_id == "t1"
+}
+
+test "ReplayPolicy parsing, WfDefCache pkg/cache hit, and uniform exit status alignment" {
+    assert is_success_exit_status("resolved")
+    assert is_success_exit_status("ok")
+    assert is_success_exit_status("succeeded")
+    assert is_success_exit_status("RESOLVED")
+    assert !is_success_exit_status("failed")
+    assert !is_success_exit_status("pending")
+
+    assert parse_replay_policy("at_most_once") == .Ok(.AtMostOnce)
+    assert parse_replay_policy("idempotent") == .Ok(.Idempotent)
+    assert parse_replay_policy("bogus").is_err()
+
+    let toml = """
+name = "billing-charge"
+version = 1
+
+[[steps]]
+name = "charge_card"
+kind = "step"
+command = "echo"
+args = ["charged"]
+replay_policy = "at_most_once"
+"""
+    let c = WfDefCache.new(16u64)
+    defer WfDefCache.close(move c)
+    let first = c.get_or_parse_toml(toml, "billing.toml")
+    assert first.is_ok()
+    let second = c.get_or_parse_toml(toml, "billing.toml")
+    assert second == first
+    if first is .Ok(spec) {
+        assert spec.steps.len() == 1u64 && spec.steps[0u64].replay_policy == .AtMostOnce
+    }
+}
+
+priv struct MockWfState {
+    pub runs: Vec<WfRunRecord> = []
+    pub steps: Vec<WfStepRecord> = []
+    pub deferreds: Vec<WfDeferredRecord> = []
+    pub defs: Vec<WfDefinitionSpec> = []
+    pub launched_threads: Vec<str> = []
+}
+
+priv layer MockWfHost(state: std.sync.Shared<std.sync.Mutex<MockWfState>>): WfHost {
+    fn base_child_env() -> Vec<str> { [] }
+
+    fn get_run(run_id: str) -> Result<Option<WfRunRecord>, str> {
+        .Ok(std.sync.Shared.with_mutex<MockWfState, Option<WfRunRecord>>(state) { mut st =>
+            for r in st.runs { if r.run_id == run_id { break .Some(r.clone()) } } else { .None }
+        })
+    }
+
+    fn upsert_run(row: WfRunRecord) -> Result<(), str> {
+        std.sync.Shared.with_mutex<MockWfState, ()>(state) { mut st =>
+            let replaced = for i in 0u64..st.runs.len() {
+                if st.runs[i].run_id == row.run_id { st.runs[i] = row.clone(); break true }
+            } else { false }
+            if !replaced { st.runs.push(row.clone()) }
+        }
+        .Ok(())
+    }
+
+    fn find_run_by_idempotency(workflow: str, version: i64, key: str) -> Result<Option<WfRunRecord>, str> {
+        .Ok(std.sync.Shared.with_mutex<MockWfState, Option<WfRunRecord>>(state) { mut st =>
+            for r in st.runs {
+                if r.workflow == workflow && r.version == version && r.idempotency_key == key { break .Some(r.clone()) }
+            } else { .None }
+        })
+    }
+
+    fn list_child_runs(parent_run_id: str) -> Vec<WfRunRecord> {
+        std.sync.Shared.with_mutex<MockWfState, Vec<WfRunRecord>>(state) { mut st =>
+            let out: Vec<WfRunRecord> = []
+            for r in st.runs { if r.parent_run_id == parent_run_id { out.push(r.clone()) } }
+            out
+        }
+    }
+
+    fn get_step(run_id: str, step_name: str) -> Result<Option<WfStepRecord>, str> {
+        .Ok(std.sync.Shared.with_mutex<MockWfState, Option<WfStepRecord>>(state) { mut st =>
+            for s in st.steps { if s.run_id == run_id && s.step_name == step_name { break .Some(s.clone()) } } else { .None }
+        })
+    }
+
+    fn upsert_step(row: WfStepRecord) -> Result<(), str> {
+        std.sync.Shared.with_mutex<MockWfState, ()>(state) { mut st =>
+            let replaced = for i in 0u64..st.steps.len() {
+                if st.steps[i].run_id == row.run_id && st.steps[i].step_name == row.step_name {
+                    st.steps[i] = row.clone()
+                    break true
+                }
+            } else { false }
+            if !replaced { st.steps.push(row.clone()) }
+        }
+        .Ok(())
+    }
+
+    fn list_steps(run_id: str) -> Vec<WfStepRecord> {
+        std.sync.Shared.with_mutex<MockWfState, Vec<WfStepRecord>>(state) { mut st =>
+            let out: Vec<WfStepRecord> = []
+            for s in st.steps { if s.run_id == run_id { out.push(s.clone()) } }
+            out
+        }
+    }
+
+    fn get_deferred(run_id: str, deferred_name: str) -> Option<WfDeferredRecord> {
+        std.sync.Shared.with_mutex<MockWfState, Option<WfDeferredRecord>>(state) { mut st =>
+            for d in st.deferreds {
+                if d.run_id == run_id && d.deferred_name == deferred_name { break .Some(d.clone()) }
+            } else { .None }
+        }
+    }
+
+    fn get_deferred_by_token(token: str) -> Result<Option<WfDeferredRecord>, str> {
+        .Ok(std.sync.Shared.with_mutex<MockWfState, Option<WfDeferredRecord>>(state) { mut st =>
+            for d in st.deferreds { if d.token == token { break .Some(d.clone()) } } else { .None }
+        })
+    }
+
+    fn list_open_agent_deferreds_for_thread(thread_id: str) -> Vec<WfDeferredRecord> {
+        std.sync.Shared.with_mutex<MockWfState, Vec<WfDeferredRecord>>(state) { mut st =>
+            let out: Vec<WfDeferredRecord> = []
+            for d in st.deferreds {
+                if d.exit_status == "pending" && (d.kind == "agent" || d.deferred_name.starts_with("agent:")) && d.thread_id == thread_id {
+                    out.push(d.clone())
+                }
+            }
+            out
+        }
+    }
+
+    fn create_deferred(row: WfDeferredRecord) -> bool {
+        std.sync.Shared.with_mutex<MockWfState, bool>(state) { mut st =>
+            let exists = for d in st.deferreds {
+                if d.run_id == row.run_id && d.deferred_name == row.deferred_name { break true }
+            } else { false }
+            if !exists { st.deferreds.push(row.clone()); true } else { false }
+        }
+    }
+
+    fn resolve_deferred(run_id: str, deferred_name: str, exit_status: str, exit_json: str, resolved_at_ms: i64) -> Result<bool, str> {
+        .Ok(std.sync.Shared.with_mutex<MockWfState, bool>(state) { mut st =>
+            for i in 0u64..st.deferreds.len() {
+                if st.deferreds[i].run_id == run_id && st.deferreds[i].deferred_name == deferred_name && st.deferreds[i].exit_status == "pending" {
+                    let next = st.deferreds[i].clone()
+                    next.exit_status = exit_status.clone()
+                    next.exit_json = exit_json.clone()
+                    next.resolved_at_ms = resolved_at_ms
+                    st.deferreds[i] = next
+                    break true
+                }
+            } else { false }
+        })
+    }
+
+    fn schedule_clock(_row: WfClockRecord) -> bool { true }
+    fn pool_acquire(_pool_name: str, _max_concurrency: i64, _run_id: str, _step_name: str, _now_ms: i64) -> Result<(bool, i64), str> { .Ok((true, 0i64)) }
+    fn release_all_pools(_run_id: str, _now_ms: i64) -> Vec<str> { [] }
+    fn push_compensation(_row: WfCompensationRecord) -> i64 { 1i64 }
+    fn list_pending_compensations_lifo(_run_id: str) -> Vec<WfCompensationRecord> { [] }
+    fn mark_compensation(_comp_id: i64, _status: str, _error_msg: str, _executed_at_ms: i64) -> bool { true }
+    fn broadcast_runs_changed(_run_id: str) {}
+
+    fn launch_agent_step(_run_id: str, _step_name: str, thread_id: str, _title: str, _cwd: str, _harness: str, _prompt: str, _now_ms: i64) {
+        std.sync.Shared.with_mutex<MockWfState, ()>(state) { mut st =>
+            st.launched_threads.push(thread_id.clone())
+        }
+    }
+
+    fn load_definition(name: str, version: i64) -> Option<WfDefinitionSpec> {
+        std.sync.Shared.with_mutex<MockWfState, Option<WfDefinitionSpec>>(state) { mut st =>
+            for d in st.defs {
+                if d.name == name && (version <= 0i64 || d.version == version) { break .Some(d.clone()) }
+            } else { .None }
+        }
+    }
+}
+
+test "P0-1 & P0-3: agent step resolves via on_turn_settled with exit_status='resolved' and never hangs" {
+    provide { std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let state = std.sync.Shared.new_mutex<MockWfState>(MockWfState {})
+        defer { std.sync.Shared.release_mutex<MockWfState>(move state) }
+        provide { MockWfHost(state) } {
+            let spec = WfDefinitionSpec {
+                name: "code-review",
+                version: 1i64,
+                steps: [
+                    WfStepDef { name: "review", kind: "agent", prompt: "Review PR #42" },
+                    WfStepDef { name: "gate", kind: "ask", request_json: "{}" },
+                ],
+            }
+            let started = start_durable_run(spec, "{}", "agent-p0-1")
+            assert started is .Ok(_)
+            let .Ok(run_wait) = started else { return }
+            assert run_wait.status == "waiting"
+
+            let tid = "wf:${run_wait.run_id}:review"
+            let advanced = on_turn_settled(tid, "turn-1", true, "LGTM, approved!")
+            assert advanced.len() == 1u64 && advanced[0u64] == run_wait.run_id
+
+            // Agent step completed with `said` populated, and workflow advanced to `gate` ask step.
+            let step_opt = WfHost.get_step(run_wait.run_id, "review")
+            assert step_opt is .Ok(.Some(st)) && st.status == "completed" && st.said == "LGTM, approved!"
+
+            // P0-3: resolve `ask` step using exit_status = "resolved" (matching Store.wf_resolve_deferred).
+            let done = resolve_signal_and_advance(run_wait.run_id, "gate", WfSignalResolution {
+                exit_status: "resolved",
+                exit_json: "{\"approved\":true}",
+            })
+            assert done is .Ok(r) && r.status == "completed"
+        }
+    }
+}
+
+test "P0-2: real subworkflow loads definition, executes steps, propagates result, and wakes parent" {
+    provide { std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Random.Live } {
+        let state = std.sync.Shared.new_mutex<MockWfState>(MockWfState {
+            defs: [
+                WfDefinitionSpec {
+                    name: "child-deploy",
+                    version: 1i64,
+                    title: "Child Deploy",
+                    steps: [
+                        WfStepDef { name: "child_ask", kind: "ask", request_json: "{}" },
+                    ],
+                },
+            ],
+        })
+        defer { std.sync.Shared.release_mutex<MockWfState>(move state) }
+        provide { MockWfHost(state) } {
+            let parent_spec = WfDefinitionSpec {
+                name: "parent-release",
+                version: 1i64,
+                steps: [
+                    WfStepDef { name: "run_child", kind: "subworkflow", subworkflow: "child-deploy", sub_version: 1i64 },
+                ],
+            }
+            let started = start_durable_run(parent_spec, "{}", "subwf-p0-2")
+            assert started is .Ok(_)
+            let .Ok(parent_wait) = started else { return }
+            assert parent_wait.status == "waiting"
+
+            let children = WfHost.list_child_runs(parent_wait.run_id)
+            assert children.len() == 1u64
+            let child = children[0u64]
+            assert child.status == "waiting"
+            // Verify child definition_json has REAL steps (NOT empty `steps: []`).
+            assert child.definition_json.contains("child_ask")
+
+            // Resolving child's deferred completes child AND automatically wakes + completes parent!
+            let child_done = resolve_signal_and_advance(child.run_id, "child_ask", WfSignalResolution {
+                exit_status: "resolved",
+                exit_json: "{\"deployed\":\"v2\"}",
+            })
+            assert child_done is .Ok(cd) && cd.status == "completed"
+
+            let parent_after = WfHost.get_run(parent_wait.run_id)
+            assert parent_after is .Ok(.Some(pr)) && pr.status == "completed" && pr.result_json.contains("deployed")
+        }
+    }
+}
+
+test "P0-4: ReplayPolicy.AtMostOnce refuses double-fire on crash replay until explicit resume" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = "/tmp/falq-wf-atmostonce-${std.sync.next_unique_id()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = (try std.sys.Fs.remove_tree(dir)).is_ok() }
+        let log_file = "${dir}/charge.log"
+        let script = "${dir}/charge.sh"
+        std.sys.write_text(script, "#!/bin/sh\necho charged >> \"${log_file}\"\n")?
+        let _ = std.sys.Process.run_status(std.sys.Command {
+            program: "chmod",
+            args: ["+x", script.clone()],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+
+        let state = std.sync.Shared.new_mutex<MockWfState>(MockWfState {})
+        defer { std.sync.Shared.release_mutex<MockWfState>(move state) }
+        provide { MockWfHost(state) } {
+            let spec = WfDefinitionSpec {
+                name: "payment",
+                version: 1i64,
+                steps: [
+                    WfStepDef {
+                        name: "charge_card",
+                        kind: "step",
+                        replay_policy: .AtMostOnce,
+                        command: script.clone(),
+                        max_attempts: 3i64,
+                    },
+                ],
+            }
+            // Simulate a crash right after `charge_card` was marked `running` (attempt 1 in flight).
+            let run_id = "wfr_crash_test"
+            let _ = WfHost.upsert_run(WfRunRecord {
+                run_id: run_id.clone(),
+                workflow: "payment",
+                version: 1i64,
+                status: "running",
+                definition_json: std.json.encode(spec),
+                started_at_ms: 1000i64,
+                updated_at_ms: 1000i64,
+            })
+            let _ = WfHost.upsert_step(WfStepRecord {
+                run_id: run_id.clone(),
+                step_name: "charge_card",
+                step_order: 1i64,
+                kind: "step",
+                status: "running",
+                attempts: 1i64,
+                max_attempts: 1i64,
+                started_at_ms: 1000i64,
+            })
+
+            // Crash replay via advance_run MUST NOT execute the script; it pauses for explicit retry.
+            let replayed = advance_run(run_id)
+            assert replayed is .Ok(pr) && pr.status == "paused"
+            assert !(std.sys.Fs.exists(log_file) ?? false)
+
+            // Explicit operator retry via resume_paused_run executes the step once and completes.
+            let retried = resume_paused_run(run_id)
+            assert retried is .Ok(done) && done.status == "completed"
+            assert std.sys.Fs.read_text(log_file)?.trim() == "charged"
+        }
+    }
+}

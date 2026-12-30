@@ -1,0 +1,742 @@
+/// Pure-Blood workflow definition structs, JSON/TOML parsers, validation, and JS/TS file validator.
+namespace workflows
+
+pub const WORKFLOW_RUNS_CHANGED_EVENT: str = "workflow_runs_changed"
+
+priv const WF_JS_VALIDATE_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+/// Replay side-effect classification for durable workflow steps.
+/// - `Idempotent`: safe to re-execute on crash replay if interrupted before completion.
+/// - `AtMostOnce`: external mutating side effect; never double-fires on crash replay after
+///   partial execution unless explicitly retried via resume.
+@derive(Copy, std.Json, Eq, Hash, Show)
+pub enum ReplayPolicy {
+    Idempotent
+    AtMostOnce
+}
+
+/// Parses a string into a [[ReplayPolicy]] (`"idempotent"` | `"at_most_once"`).
+pub fn parse_replay_policy(raw: str) -> Result<ReplayPolicy, str> {
+    match raw.trim().lower() {
+        "" | "idempotent" => .Ok(.Idempotent)
+        "at_most_once" | "atmostonce" | "at-most-once" => .Ok(.AtMostOnce)
+        _ => .Err("invalid replay_policy '${raw.trim()}' (expected 'idempotent' or 'at_most_once')")
+    }
+}
+
+/// Declarative specification of a single durable workflow step.
+@derive(std.Json, Eq, Show)
+pub struct WfStepDef {
+    pub name: str
+    /// One of `"step"`, `"wait"`, `"agent"`, `"ask"`, `"sleep"`, `"queue"`, `"subworkflow"`.
+    pub kind: str
+    pub replay_policy: ReplayPolicy = .Idempotent
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+    pub prompt: str = ""
+    pub project: str = ""
+    pub harness: str = ""
+    pub request_json: str = "{}"
+    pub ask_kind: str = ""
+    pub duration_ms: i64 = 0i64
+    pub signal_name: str = ""
+    pub pool: str = ""
+    pub max_concurrency: i64 = 1i64
+    pub subworkflow: str = ""
+    pub sub_version: i64 = 1i64
+    pub detached: bool = false
+    pub max_attempts: i64 = 3i64
+    pub retry_initial_ms: i64 = 1000i64
+    pub retry_backoff: i64 = 2i64
+    pub retry_max_ms: i64 = 60000i64
+    pub compensate_cmd: str = ""
+    pub compensate_args: Vec<str> = []
+}
+
+/// Declarative durable workflow definition loaded from `.toml` or `.json`.
+@derive(std.Json, Eq, Show)
+pub struct WfDefinitionSpec {
+    pub name: str
+    pub version: i64 = 1i64
+    pub title: str = ""
+    pub triggers: Vec<str> = []
+    pub suspend_on_failure: bool = false
+    pub auto_resume_delay_ms: i64 = 0i64
+    pub steps: Vec<WfStepDef> = []
+}
+
+/// Optional lineage/detachment settings for starting a durable workflow run.
+@derive(std.Json, Eq, Show)
+pub struct WfStartOptions {
+    pub parent_run_id: str = ""
+    pub parent_step: str = ""
+    pub detached: bool = false
+}
+
+/// Resolution outcome for deferred signals and tokens.
+@derive(std.Json, Eq, Show)
+pub struct WfSignalResolution {
+    pub exit_status: str
+    pub exit_json: str = "null"
+}
+
+/// Line-numbered validation or parse diagnostic for a workflow definition file.
+@derive(std.Json, Eq, Show)
+pub struct WfDefProblem {
+    pub message: str
+    pub file: str = ""
+    pub line: i64 = 0i64
+}
+
+@derive(std.Json)
+priv struct WfJsValidateReply {
+    pub ok: bool = false
+    pub workflows: Vec<str> = []
+    pub problems: Vec<WfDefProblem> = []
+}
+
+// ---- Definition validation ----
+
+priv fn is_valid_step_kind(kind: str) -> bool {
+    kind == "step"
+        || kind == "wait"
+        || kind == "agent"
+        || kind == "ask"
+        || kind == "sleep"
+        || kind == "queue"
+        || kind == "subworkflow"
+}
+
+pub fn validate_workflow_def_spec(spec: WfDefinitionSpec, file_name: str) -> Vec<WfDefProblem> {
+    let problems: Vec<WfDefProblem> = []
+    if spec.name.trim().is_empty() {
+        problems.push(WfDefProblem { message: "workflow 'name' must be non-empty", file: file_name.clone(), line: 1i64 })
+    }
+    if spec.version < 1i64 {
+        problems.push(WfDefProblem { message: "workflow 'version' must be >= 1", file: file_name.clone(), line: 1i64 })
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0u64..spec.steps.len() {
+        let st = spec.steps[i]
+        let label = "step[${i}]"
+        if st.name.trim().is_empty() {
+            problems.push(WfDefProblem { message: "${label}: 'name' must be non-empty", file: file_name.clone(), line: 0i64 })
+        } else if seen.contains(st.name) {
+            problems.push(WfDefProblem { message: "duplicate step name '${st.name}'", file: file_name.clone(), line: 0i64 })
+        } else {
+            let _ = seen.insert(st.name.clone())
+        }
+        if !is_valid_step_kind(st.kind) {
+            problems.push(WfDefProblem { message: "step '${st.name}': unknown kind '${st.kind}'", file: file_name.clone(), line: 0i64 })
+        } else if st.kind == "step" && st.command.trim().is_empty() {
+            problems.push(WfDefProblem { message: "step '${st.name}': kind 'step' requires 'command'", file: file_name.clone(), line: 0i64 })
+        } else if st.kind == "sleep" && st.duration_ms < 0i64 {
+            problems.push(WfDefProblem { message: "step '${st.name}': 'duration_ms' must be >= 0", file: file_name.clone(), line: 0i64 })
+        } else if st.kind == "queue" && st.pool.trim().is_empty() {
+            problems.push(WfDefProblem { message: "step '${st.name}': kind 'queue' requires 'pool'", file: file_name.clone(), line: 0i64 })
+        } else if st.kind == "agent" && st.prompt.trim().is_empty() {
+            problems.push(WfDefProblem { message: "step '${st.name}': kind 'agent' requires 'prompt'", file: file_name.clone(), line: 0i64 })
+        } else if st.kind == "subworkflow" && st.subworkflow.trim().is_empty() {
+            problems.push(WfDefProblem { message: "step '${st.name}': kind 'subworkflow' requires 'subworkflow'", file: file_name.clone(), line: 0i64 })
+        }
+    }
+    problems
+}
+
+/// Parses and validates a JSON workflow definition.
+pub fn parse_workflow_def_json(raw: str, file_name: str = "") -> Result<WfDefinitionSpec, Vec<WfDefProblem>> {
+    let decoded: Result<WfDefinitionSpec, str> = try {
+        .Ok(std.json.decode<WfDefinitionSpec>(raw)?)
+    } catch {
+        err => .Err(std.text.show(err))
+    }
+    match decoded {
+        .Err(msg) => .Err([WfDefProblem { message: "invalid workflow JSON: ${msg}", file: file_name.clone(), line: 1i64 }])
+        .Ok(spec) => {
+            let problems = validate_workflow_def_spec(spec, file_name)
+            if problems.is_empty() { .Ok(spec) } else { .Err(problems) }
+        }
+    }
+}
+
+// ---- Pure-Blood TOML parser ----
+
+priv fn toml_strip_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '#' {
+            return line[0u64..i].trim().clone()
+        }
+    }
+    line.trim().clone()
+}
+
+priv fn toml_parse_string(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    if s.len() < 2u64 {
+        return .Err("expected quoted string")
+    }
+    let first = s.byte(0u64)
+    let last = s.byte(s.len() - 1u64)
+    if first == '\'' && last == '\'' {
+        return .Ok(s[1u64..(s.len() - 1u64)].clone())
+    }
+    if first != '"' || last != '"' {
+        return .Err("unterminated or unquoted string")
+    }
+    let out = ""
+    let i = 1u64
+    let end = s.len() - 1u64
+    while i < end {
+        let b = s.byte(i)
+        if b == '\\' && i + 1u64 < end {
+            let nxt = s.byte(i + 1u64)
+            match nxt {
+                '"' => out.push("\"")
+                '\\' => out.push("\\")
+                'n' => out.push("\n")
+                'r' => out.push("\r")
+                't' => out.push("\t")
+                _ => return .Err("unsupported escape sequence '\\${s[(i + 1u64)..(i + 2u64)]}'")
+            }
+            i += 2u64
+        } else {
+            out.push(s[i..(i + 1u64)])
+            i += 1u64
+        }
+    }
+    .Ok(out)
+}
+
+priv fn toml_parse_bool(raw: str) -> Result<bool, str> {
+    let s = raw.trim()
+    if s == "true" { return .Ok(true) }
+    if s == "false" { return .Ok(false) }
+    .Err("expected boolean 'true' or 'false', got '${s}'")
+}
+
+priv fn toml_parse_i64(raw: str) -> Result<i64, str> {
+    let s = raw.trim().replace("_", "")
+    if s.is_empty() {
+        return .Err("expected integer")
+    }
+    let neg = s.starts_with("-")
+    let digits = if neg { s[1u64..s.len()].clone() } else { s.clone() }
+    if digits.is_empty() {
+        return .Err("invalid integer '${raw.trim()}'")
+    }
+    match (try std.num.parse_u64(digits)).ok() {
+        .Some(v) => .Ok(if neg { 0i64 - v.to_i64() } else { v.to_i64() })
+        .None => .Err("invalid integer '${raw.trim()}'")
+    }
+}
+
+priv fn toml_parse_string_array(raw: str) -> Result<Vec<str>, str> {
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(0u64) != '[' || s.byte(s.len() - 1u64) != ']' {
+        return .Err("expected string array '[...]'")
+    }
+    let inner = s[1u64..(s.len() - 1u64)].trim()
+    if inner.is_empty() {
+        return .Ok([])
+    }
+    let items: Vec<str> = []
+    let start = 0u64
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0u64..inner.len() {
+        let b = inner.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if b == '\\' { escaped = true } else if b == '"' { in_double = false }
+        } else if in_single {
+            if b == '\'' { in_single = false }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == ',' {
+            let tok = inner[start..i].trim()
+            if !tok.is_empty() {
+                match toml_parse_string(tok) {
+                    .Ok(v) => items.push(v)
+                    .Err(e) => return .Err(e)
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    if in_double || in_single {
+        return .Err("unterminated string inside array")
+    }
+    let tail = inner[start..inner.len()].trim()
+    if !tail.is_empty() {
+        match toml_parse_string(tail) {
+            .Ok(v) => items.push(v)
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(items)
+}
+
+priv fn toml_split_kv(line: str) -> Option<(str, str)> {
+    let in_double = false
+    let in_single = false
+    for i in 0u64..line.len() {
+        let b = line.byte(i)
+        if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == '=' && !in_double && !in_single {
+            return .Some((line[0u64..i].trim().clone(), line[(i + 1u64)..line.len()].trim().clone()))
+        }
+    }
+    .None
+}
+
+priv fn apply_toml_top_key(
+    mut spec: WfDefinitionSpec,
+    key: str,
+    val: str,
+    file_name: str,
+    line_no: i64,
+    mut problems: Vec<WfDefProblem>,
+) {
+    match key {
+        "name" => match toml_parse_string(val) {
+            .Ok(v) => spec.name = v
+            .Err(e) => problems.push(WfDefProblem { message: "name: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "title" => match toml_parse_string(val) {
+            .Ok(v) => spec.title = v
+            .Err(e) => problems.push(WfDefProblem { message: "title: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "version" => match toml_parse_i64(val) {
+            .Ok(v) => spec.version = v
+            .Err(e) => problems.push(WfDefProblem { message: "version: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "triggers" => match toml_parse_string_array(val) {
+            .Ok(v) => spec.triggers = v
+            .Err(e) => problems.push(WfDefProblem { message: "triggers: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "suspend_on_failure" => match toml_parse_bool(val) {
+            .Ok(v) => spec.suspend_on_failure = v
+            .Err(e) => problems.push(WfDefProblem { message: "suspend_on_failure: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "auto_resume_delay_ms" => match toml_parse_i64(val) {
+            .Ok(v) => spec.auto_resume_delay_ms = v
+            .Err(e) => problems.push(WfDefProblem { message: "auto_resume_delay_ms: ${e}", file: file_name.clone(), line: line_no })
+        }
+        _ => problems.push(WfDefProblem { message: "unknown top-level key '${key}'", file: file_name.clone(), line: line_no })
+    }
+}
+
+priv fn apply_toml_step_key(
+    mut st: WfStepDef,
+    key: str,
+    val: str,
+    file_name: str,
+    line_no: i64,
+    mut problems: Vec<WfDefProblem>,
+) {
+    match key {
+        "name" => match toml_parse_string(val) {
+            .Ok(v) => st.name = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.name: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "kind" => match toml_parse_string(val) {
+            .Ok(v) => st.kind = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.kind: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "command" => match toml_parse_string(val) {
+            .Ok(v) => st.command = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.command: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "args" => match toml_parse_string_array(val) {
+            .Ok(v) => st.args = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.args: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "cwd" => match toml_parse_string(val) {
+            .Ok(v) => st.cwd = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.cwd: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "prompt" => match toml_parse_string(val) {
+            .Ok(v) => st.prompt = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.prompt: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "project" => match toml_parse_string(val) {
+            .Ok(v) => st.project = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.project: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "harness" => match toml_parse_string(val) {
+            .Ok(v) => st.harness = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.harness: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "request_json" => match toml_parse_string(val) {
+            .Ok(v) => st.request_json = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.request_json: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "ask_kind" => match toml_parse_string(val) {
+            .Ok(v) => st.ask_kind = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.ask_kind: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "duration_ms" => match toml_parse_i64(val) {
+            .Ok(v) => st.duration_ms = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.duration_ms: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "signal_name" => match toml_parse_string(val) {
+            .Ok(v) => st.signal_name = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.signal_name: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "pool" => match toml_parse_string(val) {
+            .Ok(v) => st.pool = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.pool: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "max_concurrency" => match toml_parse_i64(val) {
+            .Ok(v) => st.max_concurrency = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.max_concurrency: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "subworkflow" => match toml_parse_string(val) {
+            .Ok(v) => st.subworkflow = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.subworkflow: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "sub_version" => match toml_parse_i64(val) {
+            .Ok(v) => st.sub_version = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.sub_version: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "detached" => match toml_parse_bool(val) {
+            .Ok(v) => st.detached = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.detached: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "max_attempts" => match toml_parse_i64(val) {
+            .Ok(v) => st.max_attempts = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.max_attempts: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "retry_initial_ms" => match toml_parse_i64(val) {
+            .Ok(v) => st.retry_initial_ms = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.retry_initial_ms: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "retry_backoff" => match toml_parse_i64(val) {
+            .Ok(v) => st.retry_backoff = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.retry_backoff: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "retry_max_ms" => match toml_parse_i64(val) {
+            .Ok(v) => st.retry_max_ms = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.retry_max_ms: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "compensate_cmd" => match toml_parse_string(val) {
+            .Ok(v) => st.compensate_cmd = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.compensate_cmd: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "compensate_args" => match toml_parse_string_array(val) {
+            .Ok(v) => st.compensate_args = v
+            .Err(e) => problems.push(WfDefProblem { message: "steps.compensate_args: ${e}", file: file_name.clone(), line: line_no })
+        }
+        "replay_policy" => match toml_parse_string(val) {
+            .Ok(v) => match parse_replay_policy(v) {
+                .Ok(pol) => st.replay_policy = pol
+                .Err(e) => problems.push(WfDefProblem { message: "steps.replay_policy: ${e}", file: file_name.clone(), line: line_no })
+            }
+            .Err(e) => problems.push(WfDefProblem { message: "steps.replay_policy: ${e}", file: file_name.clone(), line: line_no })
+        }
+        _ => problems.push(WfDefProblem { message: "unknown step key '${key}'", file: file_name.clone(), line: line_no })
+    }
+}
+
+/// Pure-Blood TOML parser for workflow definitions (`name`, `version`, `title`, `triggers`,
+/// `suspend_on_failure`, `auto_resume_delay_ms`, and `[[steps]]` blocks) with line-numbered errors.
+pub fn parse_workflow_def_toml(raw: str, file_name: str = "") -> Result<WfDefinitionSpec, Vec<WfDefProblem>> {
+    let spec = WfDefinitionSpec { name: "" }
+    let problems: Vec<WfDefProblem> = []
+    let in_steps = false
+    let step_lines: Vec<i64> = []
+    let lines = raw.split("\n")
+    for idx in 0u64..lines.len() {
+        let line_no: i64 = (idx + 1u64).to_i64()
+        let cleaned = toml_strip_comment(lines[idx])
+        if cleaned.is_empty() {
+            continue
+        }
+        if cleaned == "[[steps]]" {
+            in_steps = true
+            spec.steps.push(WfStepDef { name: "", kind: "step" })
+            step_lines.push(line_no)
+            continue
+        }
+        if cleaned.starts_with("[") {
+            problems.push(WfDefProblem {
+                message: "unsupported TOML section '${cleaned}' (only [[steps]] is supported)",
+                file: file_name.clone(),
+                line: line_no,
+            })
+            continue
+        }
+        let .Some((key, val)) = toml_split_kv(cleaned) else {
+            problems.push(WfDefProblem {
+                message: "expected 'key = value' assignment",
+                file: file_name.clone(),
+                line: line_no,
+            })
+            continue
+        }
+        if key.is_empty() {
+            problems.push(WfDefProblem { message: "empty key before '='", file: file_name.clone(), line: line_no })
+            continue
+        }
+        if in_steps {
+            let last_idx = spec.steps.len() - 1u64
+            let cur = spec.steps[last_idx].clone()
+            apply_toml_step_key(mut cur, key, val, file_name, line_no, mut problems)
+            spec.steps[last_idx] = cur
+        } else {
+            apply_toml_top_key(mut spec, key, val, file_name, line_no, mut problems)
+        }
+    }
+
+    if problems.is_empty() {
+        let sem = validate_workflow_def_spec(spec, file_name)
+        for p in sem {
+            let fixed_line = if p.line > 0i64 {
+                p.line
+            } else if !step_lines.is_empty() {
+                step_lines[0u64]
+            } else {
+                1i64
+            }
+            problems.push(WfDefProblem { message: p.message.clone(), file: p.file.clone(), line: fixed_line })
+        }
+    }
+
+    if problems.is_empty() { .Ok(spec) } else { .Err(problems) }
+}
+
+priv fn locate_runner_script(home_dir: str) -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("scripts/falq_workflow_runner.mjs") ?? false) {
+        return "scripts/falq_workflow_runner.mjs"
+    }
+    if !home_dir.is_empty() {
+        let candidate = "${home_dir}/.falq/scripts/falq_workflow_runner.mjs"
+        if (std.sys.Fs.exists(candidate) ?? false) {
+            return candidate
+        }
+    }
+    "scripts/falq_workflow_runner.mjs"
+}
+
+/// Validates a JS/TS workflow file via `bun scripts/falq_workflow_runner.mjs --validate <file_path>`
+/// (5s timeout, no shell, graceful fallback if `bun` is absent). Returns `(workflows, problems)`.
+pub fn validate_js_workflow_file(
+    home_dir: str,
+    base_child_env: Vec<str>,
+    file_path: str,
+) -> (Vec<str>, Vec<WfDefProblem>) needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists(file_path) ?? false) {
+        return ([], [WfDefProblem { message: "workflow file not found: ${file_path}", file: file_path.clone(), line: 0i64 }])
+    }
+    let script = locate_runner_script(home_dir)
+    if !(std.sys.Fs.exists(script) ?? false) {
+        return ([], [WfDefProblem { message: "workflow runner script not found: ${script}", file: file_path.clone(), line: 0i64 }])
+    }
+    let argv: Vec<str> = [script.clone(), "--validate", file_path.clone()]
+    let ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
+        program: "bun",
+        args: argv.clone(),
+        cwd: "",
+        env: .Some(base_child_env.clone()),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: WF_JS_VALIDATE_TIMEOUT_NS,
+    })
+    let out = match ran {
+        .Ok(o) => o
+        .Err(e) => {
+            if e.kind is .NotFound {
+                let node_ran: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(std.sys.Command {
+                    program: "node",
+                    args: argv,
+                    cwd: "",
+                    env: .Some(base_child_env.clone()),
+                    stdout: .Capture,
+                    stderr: .Capture,
+                    timeout_ns: WF_JS_VALIDATE_TIMEOUT_NS,
+                })
+                match node_ran {
+                    .Ok(o2) => o2
+                    .Err(_) => {
+                        return ([], [WfDefProblem {
+                            message: "bun runtime not found; skipped JS/TS workflow validation",
+                            file: file_path.clone(),
+                            line: 0i64,
+                        }])
+                    }
+                }
+            } else {
+                return ([], [WfDefProblem {
+                    message: "failed to run JS/TS validator: ${e.kind.message()}",
+                    file: file_path.clone(),
+                    line: 0i64,
+                }])
+            }
+        }
+    }
+    if out.timed_out {
+        return ([], [WfDefProblem { message: "JS/TS workflow validation timed out after 5s", file: file_path.clone(), line: 0i64 }])
+    }
+    let stdout_trimmed = out.stdout.trim()
+    if (try std.json.decode<WfJsValidateReply>(stdout_trimmed)) is .Ok(reply) {
+        return (reply.workflows, reply.problems)
+    }
+    let err_text = out.stderr.trim().clone()
+    let msg = if err_text.is_empty() { "invalid JSON output from workflow validator" } else { err_text }
+    ([], [WfDefProblem { message: msg, file: file_path.clone(), line: 0i64 }])
+}
+
+// ---- Bounded `pkg/cache` Workflow Definition Cache & Directory Loader ----
+
+/// Bounded TinyLFU cache of parsed [[WfDefinitionSpec]] definitions backed by Blood `pkg/cache`.
+pub struct WfDefCache {
+    priv held: Vec<cache.Cache<str, WfDefinitionSpec>>
+}
+
+pub fn WfDefCache.new(max_entries: u64 = 128u64) -> WfDefCache {
+    let cap = if max_entries == 0u64 { 16u64 } else { max_entries }
+    let made: Result<cache.Cache<str, WfDefinitionSpec>, cache.Error> = try cache.Cache.new<str, WfDefinitionSpec>(
+        cache.Config { max_entries: cap, policy: .TinyLfu },
+    )
+    let held: Vec<cache.Cache<str, WfDefinitionSpec>> = []
+    if move made is .Ok(c) {
+        held.push(move c)
+    }
+    WfDefCache { held: move held }
+}
+
+pub fn WfDefCache.close(move cache_box: WfDefCache) {
+    let WfDefCache { held } = move cache_box
+    for c in move held {
+        c.clear()
+    }
+}
+
+pub fn WfDefCache.get_or_parse_toml(
+    mut cache_box: WfDefCache,
+    raw: str,
+    file_name: str = "",
+) -> Result<WfDefinitionSpec, Vec<WfDefProblem>> {
+    let key = "toml:${file_name}:${durable.content_hash64(raw)}"
+    if !cache_box.held.is_empty() {
+        let hit: Option<WfDefinitionSpec> = cache_box.held[0u64].with_get_mut_at(key, 0u64, { mut v => v.clone() })
+        if hit is .Some(spec) {
+            return .Ok(spec)
+        }
+    }
+    let spec = parse_workflow_def_toml(raw, file_name)?
+    if !cache_box.held.is_empty() {
+        let _ = cache_box.held[0u64].put(key, spec.clone())
+    }
+    .Ok(spec)
+}
+
+pub fn WfDefCache.get_or_parse_json(
+    mut cache_box: WfDefCache,
+    raw: str,
+    file_name: str = "",
+) -> Result<WfDefinitionSpec, Vec<WfDefProblem>> {
+    let key = "json:${file_name}:${durable.content_hash64(raw)}"
+    if !cache_box.held.is_empty() {
+        let hit: Option<WfDefinitionSpec> = cache_box.held[0u64].with_get_mut_at(key, 0u64, { mut v => v.clone() })
+        if hit is .Some(spec) {
+            return .Ok(spec)
+        }
+    }
+    let spec = parse_workflow_def_json(raw, file_name)?
+    if !cache_box.held.is_empty() {
+        let _ = cache_box.held[0u64].put(key, spec.clone())
+    }
+    .Ok(spec)
+}
+
+/// Loads a workflow definition by `name` (and optional `version > 0`) from a directory of
+/// `.toml`/`.json` workflow files. Tries `<name>.toml`/`<name>.json` first, then scans the directory.
+pub fn load_workflow_def_from_dir(
+    dir: str,
+    name: str,
+    version: i64 = 0i64,
+) -> Option<WfDefinitionSpec> needs { std.sys.Fs } {
+    let clean = name.trim()
+    if dir.trim().is_empty() || clean.is_empty() || clean.contains("/") || clean.contains("\\") || clean.contains("..") {
+        return .None
+    }
+    let candidates: Vec<(str, str)> = if clean.ends_with(".toml") {
+        [(clean.clone(), "toml")]
+    } else if clean.ends_with(".json") {
+        [(clean.clone(), "json")]
+    } else {
+        [("${clean}.toml", "toml"), ("${clean}.json", "json")]
+    }
+    for (fname, kind) in candidates {
+        let full = std.path.join(dir, fname)
+        let content_opt: Option<str> = try std.sys.Fs.read_text(full)
+        let .Some(content) = content_opt else { continue }
+        let parsed = if kind == "toml" {
+            parse_workflow_def_toml(content, fname)
+        } else {
+            parse_workflow_def_json(content, fname)
+        }
+        if parsed is .Ok(spec) {
+            if version <= 0i64 || spec.version == version {
+                return .Some(spec)
+            }
+        }
+    }
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? return .None
+    let fallback: Option<WfDefinitionSpec> = .None
+    for entry in entries {
+        let is_toml = entry.name.ends_with(".toml")
+        let is_json = entry.name.ends_with(".json")
+        if !is_toml && !is_json { continue }
+        let full = std.path.join(dir, entry.name)
+        let content_opt: Option<str> = try std.sys.Fs.read_text(full)
+        let .Some(content) = content_opt else { continue }
+        let parsed = if is_toml {
+            parse_workflow_def_toml(content, entry.name)
+        } else {
+            parse_workflow_def_json(content, entry.name)
+        }
+        if parsed is .Ok(spec) && spec.name == clean {
+            if version <= 0i64 || spec.version == version {
+                return .Some(spec)
+            }
+            if fallback is .None {
+                fallback = .Some(spec)
+            }
+        }
+    }
+    fallback
+}

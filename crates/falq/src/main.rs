@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use falq_api::{AppState, build_router_with_web_dir, openapi::build_openapi_doc};
+use falq_ext::{ExtService, InstalledPluginRecord};
 use falq_harnesses::HarnessWatcher;
 use falq_store::{Store, StoreOptions};
 use tokio_util::sync::CancellationToken;
@@ -44,6 +45,119 @@ enum Commands {
     Openapi,
     /// Print runtime diagnostics and installed ACP agents.
     Doctor,
+    /// Manage plugins and contract provider choices.
+    Plugin {
+        /// Optional data directory for falq.db.
+        #[arg(long, env = "FALQ_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        action: PluginCommand,
+    },
+    /// Manage decentralized plugin marketplaces.
+    Marketplace {
+        /// Optional data directory for falq.db.
+        #[arg(long, env = "FALQ_DATA_DIR")]
+        data_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        action: MarketplaceCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PluginCommand {
+    /// List installed plugins.
+    List,
+    /// Record/install a plugin by id and source URI.
+    Install {
+        /// Plugin identifier.
+        plugin_id: String,
+        /// Source URI or local directory path.
+        source_uri: String,
+        /// Optional source kind (e.g. local, git, marketplace).
+        #[arg(long, default_value = "local")]
+        source_kind: String,
+        /// Optional pinned version.
+        #[arg(long)]
+        pinned_version: Option<String>,
+        /// Default state ("off" for safe inspection, or "on").
+        #[arg(long, default_value = "off")]
+        default_state: String,
+    },
+    /// Enable an installed plugin (globally or for a specific project).
+    Enable {
+        /// Plugin identifier.
+        plugin_id: String,
+        /// Optional project identifier for per-project override.
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Disable an installed plugin (globally or for a specific project).
+    Disable {
+        /// Plugin identifier.
+        plugin_id: String,
+        /// Optional project identifier for per-project override.
+        #[arg(long)]
+        project_id: Option<String>,
+    },
+    /// Remove an installed plugin.
+    Remove {
+        /// Plugin identifier.
+        plugin_id: String,
+    },
+    /// Select a contract provider plugin.
+    Use {
+        /// Contract identifier.
+        contract_id: String,
+        /// Provider plugin identifier.
+        provider_plugin_id: String,
+        /// Override scope key.
+        #[arg(long, default_value = "global")]
+        scope: String,
+    },
+    /// Print indexed documentation for a plugin.
+    Docs {
+        /// Plugin identifier.
+        plugin_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MarketplaceCommand {
+    /// Add or update a marketplace source.
+    Add {
+        /// Marketplace name.
+        name: String,
+        /// Source URI.
+        source_uri: String,
+        /// Optional pinned git ref.
+        #[arg(long)]
+        pinned_ref: Option<String>,
+    },
+    /// List configured marketplaces.
+    List,
+    /// Remove a marketplace source by name.
+    Remove {
+        /// Marketplace name.
+        name: String,
+    },
+}
+
+async fn open_ext_service(
+    data_dir: Option<PathBuf>,
+) -> Result<std::sync::Arc<ExtService>, Box<dyn std::error::Error>> {
+    let resolved_dir =
+        data_dir.or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".falq")));
+    if let Some(dir) = resolved_dir.as_ref() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let store = Store::open(StoreOptions {
+        data_dir: resolved_dir,
+        ..Default::default()
+    })?;
+    let hub = falq_realtime::Hub::new();
+    let socket = std::env::temp_dir().join(format!("falq-bun-{}.sock", std::process::id()));
+    let ext = ExtService::open(store, hub, socket).await?;
+    Ok(ext)
 }
 
 #[tokio::main]
@@ -78,6 +192,171 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "acpAgentsTotal": acp.len(),
                 }))?
             );
+        }
+        Commands::Plugin { data_dir, action } => {
+            let ext = open_ext_service(data_dir).await?;
+            match action {
+                PluginCommand::List => {
+                    let installs = ext.catalog.list_installs().await?;
+                    println!("{}", serde_json::to_string_pretty(&installs)?);
+                }
+                PluginCommand::Install {
+                    plugin_id,
+                    source_uri,
+                    source_kind,
+                    pinned_version,
+                    default_state,
+                } => {
+                    let enabled = default_state.eq_ignore_ascii_case("on");
+                    let manifest_json = serde_json::json!({
+                        "id": plugin_id,
+                        "default": default_state,
+                    })
+                    .to_string();
+                    let record = InstalledPluginRecord {
+                        plugin_id,
+                        source_kind,
+                        source_uri: source_uri.clone(),
+                        pinned_version,
+                        install_path: source_uri,
+                        enabled,
+                        default_state,
+                        manifest_json,
+                        installed_at_ms: 0,
+                        updated_at_ms: 0,
+                    };
+                    let saved = ext.catalog.record_install(record, Vec::new()).await?;
+                    println!("{}", serde_json::to_string_pretty(&saved)?);
+                }
+                PluginCommand::Enable {
+                    plugin_id,
+                    project_id,
+                } => match project_id {
+                    Some(pid) => {
+                        ext.catalog
+                            .set_project_override(&pid, &plugin_id, true)
+                            .await?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "pluginId": plugin_id,
+                                "projectId": pid,
+                                "enabled": true,
+                            }))?
+                        );
+                    }
+                    None => {
+                        let updated = ext.catalog.set_enabled(&plugin_id, true).await?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": updated,
+                                "pluginId": plugin_id,
+                                "enabled": true,
+                            }))?
+                        );
+                    }
+                },
+                PluginCommand::Disable {
+                    plugin_id,
+                    project_id,
+                } => match project_id {
+                    Some(pid) => {
+                        ext.catalog
+                            .set_project_override(&pid, &plugin_id, false)
+                            .await?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "pluginId": plugin_id,
+                                "projectId": pid,
+                                "enabled": false,
+                            }))?
+                        );
+                    }
+                    None => {
+                        let updated = ext.catalog.set_enabled(&plugin_id, false).await?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": updated,
+                                "pluginId": plugin_id,
+                                "enabled": false,
+                            }))?
+                        );
+                    }
+                },
+                PluginCommand::Remove { plugin_id } => {
+                    let removed = ext.catalog.remove_install(&plugin_id).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": removed,
+                            "pluginId": plugin_id,
+                        }))?
+                    );
+                }
+                PluginCommand::Use {
+                    contract_id,
+                    provider_plugin_id,
+                    scope,
+                } => {
+                    ext.catalog
+                        .set_contract_choice(&scope, &contract_id, &provider_plugin_id)
+                        .await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "scope": scope,
+                            "contractId": contract_id,
+                            "providerPluginId": provider_plugin_id,
+                        }))?
+                    );
+                }
+                PluginCommand::Docs { plugin_id } => {
+                    let docs = ext.catalog.get_docs(&plugin_id).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "pluginId": plugin_id,
+                            "docs": docs,
+                        }))?
+                    );
+                }
+            }
+        }
+        Commands::Marketplace { data_dir, action } => {
+            let ext = open_ext_service(data_dir).await?;
+            match action {
+                MarketplaceCommand::Add {
+                    name,
+                    source_uri,
+                    pinned_ref,
+                } => {
+                    let saved = ext
+                        .catalog
+                        .add_marketplace(&name, &source_uri, pinned_ref.as_deref())
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&saved)?);
+                }
+                MarketplaceCommand::List => {
+                    let list = ext.catalog.list_marketplaces().await?;
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                }
+                MarketplaceCommand::Remove { name } => {
+                    let removed = ext.catalog.remove_marketplace(&name).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": removed,
+                            "name": name,
+                        }))?
+                    );
+                }
+            }
         }
         Commands::Serve {
             bind,

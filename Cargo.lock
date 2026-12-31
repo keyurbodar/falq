@@ -1271,7 +1271,9 @@ dependencies = [
  "axum",
  "clap",
  "falq-api",
+ "falq-ext",
  "falq-harnesses",
+ "falq-realtime",
  "falq-scm",
  "falq-store",
  "serde_json",
@@ -1288,6 +1290,7 @@ dependencies = [
  "axum",
  "bytes",
  "falq-durable",
+ "falq-ext",
  "falq-harnesses",
  "falq-ops",
  "falq-orchestration",
@@ -1335,6 +1338,37 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "falq-ext"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "cap-std",
+ "eyeball-im",
+ "falq-realtime",
+ "falq-store",
+ "falq-types",
+ "futures-util",
+ "notify-debouncer-mini",
+ "papaya",
+ "proptest",
+ "rusqlite",
+ "semver",
+ "serde",
+ "serde_json",
+ "sonic-rs",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "ts-rs",
+ "utoipa",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,38 @@
+[package]
+name = "falq-ext"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+bytes.workspace = true
+cap-std.workspace = true
+eyeball-im.workspace = true
+falq-realtime = { path = "../falq-realtime" }
+falq-store.workspace = true
+falq-types.workspace = true
+futures-util.workspace = true
+notify-debouncer-mini = "0.5"
+papaya.workspace = true
+rusqlite.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sonic-rs.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml = "0.8"
+tracing.workspace = true
+ts-rs.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

@@ -11,6 +11,7 @@ members = [
     "crates/falq-workflows",
     "crates/falq-runtime-io",
     "crates/falq-ops",
+    "crates/falq-ext",
     "crates/falq-api",
     "crates/falq",
     "crates/falq-node",
@@ -71,6 +72,7 @@ rcgen = "0.13"
 fossil-delta = "0.2"
 
 # Serialization, Contracts, Errors & Ergonomics
+semver = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sonic-rs = "0.5"

@@ -13,6 +13,7 @@ axum.workspace = true
 bytes.workspace = true
 papaya.workspace = true
 falq-durable = { path = "../falq-durable" }
+falq-ext = { path = "../falq-ext" }
 falq-harnesses = { path = "../falq-harnesses" }
 falq-ops = { path = "../falq-ops" }
 falq-orchestration = { path = "../falq-orchestration" }

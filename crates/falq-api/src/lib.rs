@@ -19,9 +19,10 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use falq_durable::Kernel;
+use falq_ext::{ExtService, InstalledPluginRecord, theme::Oklch};
 use falq_harnesses::HarnessService;
 use falq_ops::{OpsService, ServerAuthPolicy};
 use falq_orchestration::OrchestrationService;
@@ -56,6 +57,7 @@ pub struct AppState {
     pub workflows: Arc<WorkflowsRuntime>,
     pub runtime_io: Arc<RuntimeIo>,
     pub ops: Arc<OpsService>,
+    pub ext: Arc<ExtService>,
     pub turn_runner: Arc<turn_runner::TurnRunner>,
 }
 
@@ -112,6 +114,8 @@ impl AppState {
             ServerAuthPolicy::default(),
         )
         .await?;
+        let ext_socket = std::env::temp_dir().join(format!("falq-bun-{}.sock", std::process::id()));
+        let ext = ExtService::open(Arc::clone(&store), Arc::clone(&hub), ext_socket).await?;
         let turn_runner = Arc::new(turn_runner::TurnRunner::new(
             Arc::clone(&orchestration),
             Arc::clone(&harnesses),
@@ -129,6 +133,7 @@ impl AppState {
             workflows,
             runtime_io,
             ops,
+            ext,
             turn_runner,
         }))
     }
@@ -207,6 +212,41 @@ pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>
         .route("/api/accessibility", get(accessibility_handler))
         .route("/api/guest/{share_id}/render", get(guest_render_handler))
         .route("/api/v1/guest/{share_id}/render", get(guest_render_handler))
+        .route("/api/v1/extensions", get(extensions_overview_handler))
+        .route("/api/v1/extensions/install", post(extensions_install_handler))
+        .route(
+            "/api/v1/extensions/marketplaces",
+            get(extensions_marketplaces_list_handler).post(extensions_marketplaces_add_handler),
+        )
+        .route(
+            "/api/v1/extensions/marketplaces/{name}",
+            delete(extensions_marketplaces_delete_handler),
+        )
+        .route(
+            "/api/v1/extensions/tables/{plugin_id}/{table_name}/rows",
+            get(extensions_table_list_rows_handler).post(extensions_table_upsert_row_handler),
+        )
+        .route(
+            "/api/v1/extensions/theme/generate",
+            post(extensions_theme_generate_handler),
+        )
+        .route(
+            "/api/v1/extensions/preview",
+            post(extensions_preview_create_handler),
+        )
+        .route(
+            "/api/v1/extensions/preview/{preview_id}",
+            delete(extensions_preview_close_handler),
+        )
+        .route(
+            "/api/v1/extensions/{id}/toggle",
+            post(extensions_toggle_handler),
+        )
+        .route(
+            "/api/v1/extensions/{id}/docs",
+            get(extensions_docs_handler),
+        )
+        .route("/api/v1/extensions/{id}", delete(extensions_remove_handler))
         .with_state(state);
 
     if let Some(dist_dir) = web_dist
@@ -742,6 +782,298 @@ async fn accessibility_handler() -> Json<Value> {
     }))
 }
 
+async fn extensions_overview_handler(State(state): State<Arc<AppState>>) -> Response {
+    let installed = match state.ext.catalog.list_installs().await {
+        Ok(list) => list,
+        Err(err) => return domain_error_response(&err),
+    };
+    let marketplaces = match state.ext.catalog.list_marketplaces().await {
+        Ok(list) => list,
+        Err(err) => return domain_error_response(&err),
+    };
+    let snap = state.ext.graph.live_snapshot();
+    Json(json!({
+        "generation": snap.generation,
+        "hookMask": snap.hook_mask,
+        "activePlugins": snap.active_plugins,
+        "installed": installed,
+        "marketplaces": marketplaces,
+        "safeModeActive": state.ext.safe_mode.is_active(),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtensionInstallBody {
+    plugin_id: String,
+    source_kind: Option<String>,
+    source_uri: String,
+    pinned_version: Option<String>,
+    install_path: Option<String>,
+    default_state: Option<String>,
+    manifest_json: Option<String>,
+}
+
+async fn extensions_install_handler(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ExtensionInstallBody>,
+) -> Response {
+    let default_state = body.default_state.unwrap_or_else(|| "off".to_owned());
+    let enabled = default_state.eq_ignore_ascii_case("on");
+    let source_kind = body.source_kind.unwrap_or_else(|| "local".to_owned());
+    let install_path = body.install_path.unwrap_or_else(|| body.source_uri.clone());
+    let manifest_json = body
+        .manifest_json
+        .unwrap_or_else(|| json!({ "id": body.plugin_id, "default": default_state }).to_string());
+
+    let record = InstalledPluginRecord {
+        plugin_id: body.plugin_id,
+        source_kind,
+        source_uri: body.source_uri,
+        pinned_version: body.pinned_version,
+        install_path,
+        enabled,
+        default_state,
+        manifest_json,
+        installed_at_ms: 0,
+        updated_at_ms: 0,
+    };
+
+    match state.ext.catalog.record_install(record, Vec::new()).await {
+        Ok(saved) => {
+            state.ext.broadcast_reloaded("install");
+            (StatusCode::CREATED, Json(saved)).into_response()
+        }
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExtensionToggleBody {
+    enabled: bool,
+    project_id: Option<String>,
+}
+
+async fn extensions_toggle_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ExtensionToggleBody>,
+) -> Response {
+    match body.project_id {
+        Some(project_id) => match state
+            .ext
+            .catalog
+            .set_project_override(&project_id, &id, body.enabled)
+            .await
+        {
+            Ok(()) => {
+                state.ext.broadcast_reloaded("toggle_project_override");
+                Json(json!({
+                    "ok": true,
+                    "pluginId": id,
+                    "projectId": project_id,
+                    "enabled": body.enabled,
+                }))
+                .into_response()
+            }
+            Err(err) => domain_error_response(&err),
+        },
+        None => match state.ext.catalog.set_enabled(&id, body.enabled).await {
+            Ok(true) => {
+                state.ext.broadcast_reloaded("toggle");
+                Json(json!({
+                    "ok": true,
+                    "pluginId": id,
+                    "enabled": body.enabled,
+                }))
+                .into_response()
+            }
+            Ok(false) => domain_error_response(&DomainError::NotFound {
+                resource: "extension",
+                id,
+                code: "extension_not_found",
+            }),
+            Err(err) => domain_error_response(&err),
+        },
+    }
+}
+
+async fn extensions_remove_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.ext.catalog.remove_install(&id).await {
+        Ok(true) => {
+            state.ext.broadcast_reloaded("remove");
+            Json(json!({ "ok": true, "pluginId": id })).into_response()
+        }
+        Ok(false) => domain_error_response(&DomainError::NotFound {
+            resource: "extension",
+            id,
+            code: "extension_not_found",
+        }),
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+async fn extensions_docs_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.ext.catalog.get_docs(&id).await {
+        Ok(docs) => Json(json!({
+            "pluginId": id,
+            "docs": docs,
+        }))
+        .into_response(),
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+async fn extensions_marketplaces_list_handler(State(state): State<Arc<AppState>>) -> Response {
+    match state.ext.catalog.list_marketplaces().await {
+        Ok(list) => Json(list).into_response(),
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarketplaceAddBody {
+    name: String,
+    source_uri: String,
+    pinned_ref: Option<String>,
+}
+
+async fn extensions_marketplaces_add_handler(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<MarketplaceAddBody>,
+) -> Response {
+    match state
+        .ext
+        .catalog
+        .add_marketplace(&body.name, &body.source_uri, body.pinned_ref.as_deref())
+        .await
+    {
+        Ok(record) => {
+            state.ext.broadcast_reloaded("marketplace_add");
+            (StatusCode::CREATED, Json(record)).into_response()
+        }
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+async fn extensions_marketplaces_delete_handler(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    match state.ext.catalog.remove_marketplace(&name).await {
+        Ok(true) => {
+            state.ext.broadcast_reloaded("marketplace_remove");
+            Json(json!({ "ok": true, "name": name })).into_response()
+        }
+        Ok(false) => domain_error_response(&DomainError::NotFound {
+            resource: "marketplace",
+            id: name,
+            code: "marketplace_not_found",
+        }),
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+async fn extensions_table_list_rows_handler(
+    State(state): State<Arc<AppState>>,
+    Path((plugin_id, table_name)): Path<(String, String)>,
+) -> Response {
+    match state.ext.tables.list_rows(&plugin_id, &table_name).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReactiveRowUpsertBody {
+    row_id: String,
+    data: Value,
+}
+
+async fn extensions_table_upsert_row_handler(
+    State(state): State<Arc<AppState>>,
+    Path((plugin_id, table_name)): Path<(String, String)>,
+    Json(body): Json<ReactiveRowUpsertBody>,
+) -> Response {
+    match state
+        .ext
+        .tables
+        .upsert_row(&plugin_id, &table_name, &body.row_id, body.data)
+        .await
+    {
+        Ok(row) => Json(row).into_response(),
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThemeGenerateBody {
+    hue: f64,
+    chroma: f64,
+    name: Option<String>,
+}
+
+async fn extensions_theme_generate_handler(Json(body): Json<ThemeGenerateBody>) -> Response {
+    let name = body.name.unwrap_or_else(|| "custom".to_owned());
+    let theme = falq_ext::generate_theme(
+        &name,
+        Oklch {
+            l: 0.65,
+            c: body.chroma,
+            h: body.hue,
+        },
+    );
+    Json(theme).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewCreateBody {
+    plugin_id: Option<String>,
+    theme_seed: Option<String>,
+}
+
+async fn extensions_preview_create_handler(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PreviewCreateBody>,
+) -> Response {
+    match state
+        .ext
+        .previews
+        .create_preview(body.plugin_id, body.theme_seed)
+        .await
+    {
+        Ok(session) => (StatusCode::CREATED, Json(session.summary)).into_response(),
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+async fn extensions_preview_close_handler(
+    State(state): State<Arc<AppState>>,
+    Path(preview_id): Path<String>,
+) -> Response {
+    if state.ext.previews.close_preview(&preview_id).await {
+        Json(json!({ "ok": true, "previewId": preview_id })).into_response()
+    } else {
+        domain_error_response(&DomainError::NotFound {
+            resource: "preview",
+            id: preview_id,
+            code: "preview_not_found",
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1049,5 +1381,221 @@ mod tests {
         assert_eq!(create_resp.status(), StatusCode::OK);
         assert!(new_proj.is_dir());
         assert!(new_proj.join(".git").exists());
+    }
+
+    #[tokio::test]
+    async fn extensions_api_end_to_end() {
+        let store = Store::open(StoreOptions::default()).unwrap();
+        let state = AppState::init(store).await.unwrap();
+        let app = build_router(state);
+
+        // 1. Overview starts clean with safeModeActive == false.
+        let overview = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/extensions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overview.status(), StatusCode::OK);
+        let ov_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(overview.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(ov_json["safeModeActive"], false);
+        assert_eq!(ov_json["installed"].as_array().unwrap().len(), 0);
+        assert_eq!(ov_json["marketplaces"].as_array().unwrap().len(), 0);
+
+        // 2. Marketplace add + list.
+        let mp_add = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/extensions/marketplaces")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "community",
+                            "sourceUri": "https://example.com/marketplace.json",
+                            "pinnedRef": "main"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mp_add.status(), StatusCode::CREATED);
+
+        let mp_list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/extensions/marketplaces")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mp_list.status(), StatusCode::OK);
+        let mp_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(mp_list.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(mp_json.as_array().unwrap().len(), 1);
+        assert_eq!(mp_json[0]["name"], "community");
+
+        // 3. Install + toggle plugin.
+        let install = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/extensions/install")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "pluginId": "acme.demo",
+                            "sourceUri": "/tmp/acme-demo",
+                            "defaultState": "off"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(install.status(), StatusCode::CREATED);
+        let inst_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(install.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(inst_json["enabled"], false);
+
+        let toggle = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/extensions/acme.demo/toggle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "enabled": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggle.status(), StatusCode::OK);
+        let tog_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(toggle.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(tog_json["enabled"], true);
+
+        // 4. Reactive table upsert + list.
+        let upsert = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/extensions/tables/acme.demo/notes/rows")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "rowId": "row-1",
+                            "data": { "title": "Hello Reactive" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upsert.status(), StatusCode::OK);
+
+        let rows = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/extensions/tables/acme.demo/notes/rows")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.status(), StatusCode::OK);
+        let rows_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(rows.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(rows_json.as_array().unwrap().len(), 1);
+        assert_eq!(rows_json[0]["data"]["title"], "Hello Reactive");
+
+        // 5. OKLCH theme generation (primary dark contrast >= 7.0).
+        let theme_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/extensions/theme/generate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "hue": 240.0,
+                            "chroma": 0.16,
+                            "name": "cobalt"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(theme_resp.status(), StatusCode::OK);
+        let theme_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(theme_resp.into_body(), 32_768).await.unwrap(),
+        )
+        .unwrap();
+        let primary_dark = theme_json["contrastReport"]["webDarkPrimary"]
+            .as_f64()
+            .unwrap();
+        assert!(primary_dark >= 7.0, "expected >= 7.0, got {primary_dark}");
+
+        // 6. Preview create + close.
+        let preview_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/extensions/preview")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "pluginId": "acme.demo",
+                            "themeSeed": "#4f46e5"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_create.status(), StatusCode::CREATED);
+        let prev_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(preview_create.into_body(), 16_384).await.unwrap(),
+        )
+        .unwrap();
+        let preview_id = prev_json["previewId"].as_str().unwrap();
+
+        let preview_close = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/extensions/preview/{preview_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview_close.status(), StatusCode::OK);
     }
 }

@@ -364,20 +364,14 @@ const loadPrimaryConnectionRegistration = Effect.fn(
 )(function* (resolved: PrimaryEnvironmentTarget) {
   const httpBaseUrl = resolved.target.httpBaseUrl;
   const cached = readCachedPrimaryDescriptor(httpBaseUrl);
-  if (cached !== null) {
-    // Not asked for again: the bootstrap `index.html` asks for clears this once it is out of date.
-    setPrimaryFalqEnvironmentId(cached.environmentId);
-    migrateLegacyPrimaryStorage(httpBaseUrl, cached.environmentId);
-    return new PrimaryConnectionRegistration({
-      target: new PrimaryConnectionTarget({
-        environmentId: cached.environmentId,
-        label: cached.label,
-        httpBaseUrl,
-        wsBaseUrl: resolved.target.wsBaseUrl,
-      }),
-    });
-  }
-  const descriptor = yield* fetchFalqDescriptor(httpBaseUrl);
+  // Always fetch the live descriptor first so an upgraded/restarted server's environmentId
+  // never gets shadowed by a stale localStorage entry; fall back to cache only if unreachable.
+  const fetched = yield* fetchFalqDescriptor(httpBaseUrl).pipe(Effect.option);
+  const descriptor = Option.isSome(fetched)
+    ? fetched.value
+    : cached !== null
+      ? { environmentId: cached.environmentId, label: cached.label }
+      : yield* fetchFalqDescriptor(httpBaseUrl);
   setPrimaryFalqEnvironmentId(descriptor.environmentId);
   writeCachedPrimaryDescriptor({
     environmentId: descriptor.environmentId,

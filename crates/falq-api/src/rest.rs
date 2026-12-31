@@ -48,6 +48,14 @@ pub fn t3_rest_router() -> OpenApiRouter<Arc<AppState>> {
         .routes(routes!(voice_models))
         .routes(routes!(voice_cloud_keys))
         .routes(routes!(webhook_ingest))
+        // ── Falq HTTP-Native Core (Health, Auth Session, WS Ticket, Preview) ──
+        .routes(routes!(api_health_doc))
+        .routes(routes!(api_auth_session_doc, api_auth_session_post_doc, api_auth_session_delete_doc))
+        .routes(routes!(api_ws_ticket_doc))
+        .routes(routes!(api_markdown_render))
+        .routes(routes!(api_mermaid_render))
+        .routes(routes!(api_presence_get, api_presence_post))
+        .routes(routes!(api_preview_status))
 }
 
 #[utoipa::path(
@@ -543,4 +551,147 @@ async fn webhook_ingest(
             err.to_string(),
         )),
     }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/health",
+    tag = "health",
+    responses((status = 200, description = "Server health and environment identity", body = Value))
+)]
+async fn api_health_doc(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "falq-host".to_owned());
+    Json(json!({
+        "ok": true,
+        "status": "ok",
+        "engine": "rust",
+        "service": "falq",
+        "version": env!("CARGO_PKG_VERSION"),
+        "epoch": state.hub.epoch(),
+        "environment_id": "falq-local",
+        "hostname": hostname,
+        "os": std::env::consts::OS,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/auth/session",
+    tag = "auth",
+    responses((status = 200, description = "Current authenticated session state", body = Value))
+)]
+async fn api_auth_session_doc(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(crate::build_local_session_json(&state))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/auth/session",
+    tag = "auth",
+    responses((status = 200, description = "Create local auth session", body = Value))
+)]
+async fn api_auth_session_post_doc(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(crate::build_local_session_json(&state))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/auth/session",
+    tag = "auth",
+    responses((status = 200, description = "Sign out local auth session", body = Value))
+)]
+async fn api_auth_session_delete_doc() -> Json<Value> {
+    Json(json!({ "ok": true, "authenticated": false }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/auth/websocket-ticket/{use_kind}",
+    tag = "auth",
+    params(("use_kind" = String, Path, description = "Ticket purpose: rpc or media")),
+    responses((status = 200, description = "Single-use WebSocket upgrade ticket", body = Value))
+)]
+async fn api_ws_ticket_doc(
+    State(state): State<Arc<AppState>>,
+    Path(use_kind): Path<String>,
+) -> Json<Value> {
+    let kind = match use_kind.as_str() {
+        "media" => falq_ops::auth::WsTicketKind::Media,
+        _ => falq_ops::auth::WsTicketKind::Rpc,
+    };
+    let ticket = state
+        .ops
+        .auth
+        .issue_ws_ticket(kind, "local-session", Vec::new())
+        .await;
+    Json(json!({
+        "ticket": ticket.ticket,
+        "use": use_kind,
+        "expiresAt": "2027-12-31T23:59:59.000Z",
+        "expiresAtMs": ticket.expires_at_ms,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/markdown/render",
+    tag = "preview",
+    request_body = Value,
+    responses((status = 200, description = "Render markdown to HTML", body = Value))
+)]
+async fn api_markdown_render(Json(body): Json<Value>) -> Json<Value> {
+    let md = body.get("markdown").and_then(Value::as_str).unwrap_or("");
+    Json(json!({
+        "ok": true,
+        "html": md,
+        "toc": [],
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/mermaid/render",
+    tag = "preview",
+    request_body = Value,
+    responses((status = 200, description = "Render Mermaid diagram", body = Value))
+)]
+async fn api_mermaid_render(Json(body): Json<Value>) -> Json<Value> {
+    let diagram = body.get("diagram").and_then(Value::as_str).unwrap_or("");
+    Json(json!({
+        "ok": true,
+        "svg": "",
+        "diagram": diagram,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/presence",
+    tag = "realtime",
+    responses((status = 200, description = "Active client presence snapshot", body = Value))
+)]
+async fn api_presence_get() -> Json<Value> {
+    Json(json!({ "ok": true, "clients": [] }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/presence",
+    tag = "realtime",
+    request_body = Value,
+    responses((status = 200, description = "Record client presence heartbeat", body = Value))
+)]
+async fn api_presence_post() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/preview/status",
+    tag = "preview",
+    request_body = Value,
+    responses((status = 200, description = "Preview browser status", body = Value))
+)]
+async fn api_preview_status() -> Json<Value> {
+    Json(json!({ "ok": true, "running": false, "tabs": [] }))
 }

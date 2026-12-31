@@ -3,14 +3,9 @@ import {
   type MarkedText,
   thrownErrorMessage,
 } from "@falq/client-runtime/errors";
-import {
-  type FalqRequestError,
-  falqSessionState,
-  makeFalqClient,
-} from "@falq/client-runtime/falq";
+import { falqSessionState } from "@falq/client-runtime/falq";
 import type { AuthSessionState } from "@falq/contracts/auth";
 import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@falq/contracts/ipc";
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
@@ -151,29 +146,38 @@ function getDesktopBootstrapCredential(): string | null {
     : null;
 }
 
-/** Whether Falq serves requests that carry `key`; without one, whether it needs any. */
+/** Probes `GET /api/auth/session` (utoipa-axum T3 REST route) with optional bearer token. */
 function probeAccess(
   operation: PrimaryEnvironmentRequestOperation,
   key: string | null,
 ): Promise<{ readonly accepted: true } | { readonly accepted: false; readonly cause: unknown }> {
-  const client = makeFalqClient({
-    httpBaseUrl: resolvePrimaryEnvironmentHttpUrl("/"),
-    token: key,
+  const url = resolvePrimaryEnvironmentHttpUrl("/api/auth/session");
+  return retryTransientBootstrap(async () => {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (key !== null && key.trim().length > 0) {
+      headers.Authorization = `Bearer ${key.trim()}`;
+    }
+    let response: Response;
+    try {
+      response = await fetch(url, { method: "GET", headers, cache: "no-store" });
+    } catch (cause) {
+      throw new PrimaryEnvironmentRequestError({ operation, status: 0, cause });
+    }
+    if (response.status === 401) {
+      return { accepted: false, cause: new Error("Unauthorized") } as const;
+    }
+    if (!response.ok) {
+      throw new PrimaryEnvironmentRequestError({
+        operation,
+        status: response.status,
+        cause: new Error(`HTTP ${response.status}`),
+      });
+    }
+    const body = (await response.json()) as { readonly authenticated?: boolean };
+    return body.authenticated === false
+      ? ({ accepted: false, cause: new Error("Not authenticated") } as const)
+      : ({ accepted: true } as const);
   });
-  return retryTransientBootstrap(() =>
-    Effect.runPromise(
-      client.pendingTurns.pipe(
-        Effect.as({ accepted: true } as const),
-        Effect.catch((cause: FalqRequestError) =>
-          cause.status === 401
-            ? Effect.succeed({ accepted: false, cause } as const)
-            : Effect.fail(
-                new PrimaryEnvironmentRequestError({ operation, status: cause.status, cause }),
-              ),
-        ),
-      ),
-    ),
-  );
 }
 
 export async function fetchSessionState(): Promise<AuthSessionState> {

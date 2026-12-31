@@ -176,7 +176,6 @@ pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>
         .merge(t3_rest)
         .route("/ws", get(ws_rpc_handler))
         .route("/health", get(health_handler))
-        .route("/api/v1/health", get(health_handler))
         .route("/api/v1/turns/pending", get(pending_turns_handler))
         .route("/api/v1/bootstrap", get(bootstrap_handler))
         .route("/api/v1/probe", get(probe_handler))
@@ -185,13 +184,6 @@ pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>
         .route("/api/v1/blobs/raw", post(blob_upload_handler))
         .route("/api/v1/blobs/{id}/raw", get(blob_download_handler))
         .route("/api/auth/websocket-ticket", post(ws_ticket_default_handler))
-        .route("/api/auth/websocket-ticket/{use_kind}", post(ws_ticket_handler))
-        .route(
-            "/api/auth/session",
-            get(auth_session_get_handler)
-                .post(auth_session_post_handler)
-                .delete(auth_session_delete_handler),
-        )
         .route(
             "/api/v1/auth/session",
             get(auth_session_get_handler)
@@ -260,13 +252,50 @@ pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>
         && dist_dir.is_dir()
     {
         let index_file = dist_dir.join("index.html");
-        let serve = ServeDir::new(dist_dir).fallback(ServeFile::new(index_file));
+        let serve = ServeDir::new(dist_dir)
+            .precompressed_br()
+            .precompressed_gzip()
+            .fallback(ServeFile::new(index_file));
         router = router.fallback_service(serve);
     }
 
     router
+        .layer(axum::middleware::from_fn(cache_control_middleware))
         .layer(RequestBodyLimitLayer::new(MAX_BLOB_UPLOAD_BYTES))
         .layer(CompressionLayer::new())
+}
+
+/// Enforces strict RFC 9111 cache discipline (T3 Code parity):
+/// - Content-hashed `/assets/*` and `/extensions/ui/*`: `public, max-age=31536000, immutable`
+/// - SPA shell (`/`, `/index.html`, `/sw.js`, `/manifest.webmanifest`) and all `/api/*`,
+///   `/.well-known/*`, `/oauth/*`: `no-cache, no-store, must-revalidate` so browsers never
+///   serve a stale JS bundle or stale API response after a rebuild.
+async fn cache_control_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_owned();
+    let mut resp = next.run(req).await;
+    if resp.headers().contains_key(header::CACHE_CONTROL) {
+        return resp;
+    }
+    let cache_val = if path.starts_with("/assets/") || path.starts_with("/extensions/ui/") {
+        HeaderValue::from_static("public, max-age=31536000, immutable")
+    } else if path == "/"
+        || path == "/index.html"
+        || path == "/sw.js"
+        || path == "/manifest.webmanifest"
+        || path.starts_with("/api/")
+        || path.starts_with("/.well-known/")
+        || path.starts_with("/oauth/")
+        || !path.contains('.')
+    {
+        HeaderValue::from_static("no-cache, no-store, must-revalidate")
+    } else {
+        return resp;
+    };
+    resp.headers_mut().insert(header::CACHE_CONTROL, cache_val);
+    resp
 }
 
 async fn ws_rpc_handler(
@@ -526,13 +555,6 @@ async fn blob_download_handler(
 
 async fn ws_ticket_default_handler(State(state): State<Arc<AppState>>) -> Response {
     mint_ws_ticket(&state, "rpc").await
-}
-
-async fn ws_ticket_handler(
-    State(state): State<Arc<AppState>>,
-    Path(use_kind): Path<String>,
-) -> Response {
-    mint_ws_ticket(&state, &use_kind).await
 }
 
 async fn mint_ws_ticket(state: &AppState, use_kind: &str) -> Response {

@@ -23,6 +23,7 @@ falq-scm = { path = "../falq-scm" }
 falq-store.workspace = true
 falq-types.workspace = true
 falq-workflows = { path = "../falq-workflows" }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sonic-rs.workspace = true
@@ -32,6 +33,7 @@ tokio-util.workspace = true
 tower-http = { version = "0.6", features = ["compression-gzip", "cors", "fs", "limit", "trace"] }
 tracing.workspace = true
 utoipa.workspace = true
+utoipa-axum.workspace = true
 uuid.workspace = true
 yawc.workspace = true
 

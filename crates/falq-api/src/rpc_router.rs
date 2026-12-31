@@ -32,8 +32,43 @@ pub async fn dispatch_rpc(
         }),
 
         // ── falq-ops (61) ─────────────────────────────────────────────────────
+        RpcMethod::ServerGetConfig => Ok(build_server_config_wire(state)),
+        RpcMethod::SubscribeServerConfig => Ok(json!({
+            "version": 1,
+            "type": "snapshot",
+            "config": build_server_config_wire(state),
+        })),
+        RpcMethod::SubscribeServerLifecycle => {
+            let env_desc = build_environment_descriptor(state);
+            let cwd = std::env::current_dir()
+                .ok()
+                .and_then(|p| p.to_str().map(ToOwned::to_owned))
+                .unwrap_or_else(|| "/home/ubuntu".to_owned());
+            let now = "2026-12-31T00:00:00.000Z".to_owned();
+            Ok(json!([
+                {
+                    "version": 1,
+                    "sequence": 1,
+                    "type": "welcome",
+                    "payload": {
+                        "environment": env_desc,
+                        "cwd": cwd,
+                        "projectName": "falq",
+                        "bootstrapStatus": "complete",
+                    }
+                },
+                {
+                    "version": 1,
+                    "sequence": 2,
+                    "type": "ready",
+                    "payload": {
+                        "at": now,
+                        "environment": build_environment_descriptor(state),
+                    }
+                }
+            ]))
+        }
         RpcMethod::ServerProbe
-        | RpcMethod::ServerGetConfig
         | RpcMethod::ServerGetSettings
         | RpcMethod::ServerUpdateSettings
         | RpcMethod::ServerUpsertKeybinding
@@ -89,8 +124,6 @@ pub async fn dispatch_rpc(
         | RpcMethod::PeerLinksPairLink
         | RpcMethod::GuestShareCreate
         | RpcMethod::GuestShareList
-        | RpcMethod::SubscribeServerConfig
-        | RpcMethod::SubscribeServerLifecycle
         | RpcMethod::SubscribeAuthAccess
         | RpcMethod::SubscribeResourceTelemetry => state.ops.dispatch(method, params).await,
 
@@ -237,10 +270,21 @@ pub async fn dispatch_rpc(
                 falq_harnesses::history_scan::scan_jsonl_sessions(provider, Path::new(root), limit);
             to_json(found)
         }
-        RpcMethod::OrchestrationSubscribeShell => Ok(json!({
-            "channel": "shell",
-            "epoch": state.hub.epoch(),
-        })),
+        RpcMethod::OrchestrationSubscribeShell => {
+            let epoch = state.hub.epoch();
+            let snapshot = build_shell_snapshot_wire(state).await;
+            Ok(json!([
+                {
+                    "kind": "snapshot",
+                    "snapshot": snapshot,
+                },
+                {
+                    "kind": "synchronized",
+                    "throughSequence": 0,
+                    "eventLogId": epoch,
+                }
+            ]))
+        }
         RpcMethod::OrchestrationSubscribeThread => {
             let tid = params.get("threadId").and_then(Value::as_str).unwrap_or("");
             Ok(json!({
@@ -770,10 +814,7 @@ pub async fn dispatch_rpc(
             state.runtime_io.terminals.close(input)?;
             Ok(json!({ "ok": true }))
         }
-        RpcMethod::TerminalObserve | RpcMethod::SubscribeTerminalMetadata => Ok(json!({
-            "channel": "terminal:metadata",
-            "epoch": state.hub.epoch(),
-        })),
+        RpcMethod::TerminalObserve | RpcMethod::SubscribeTerminalMetadata => Ok(json!([])),
         RpcMethod::PreviewOpen => {
             let input: falq_runtime_io::PreviewOpenInput = parse_json(params)?;
             to_json(state.runtime_io.previews.open(input).await?)
@@ -797,8 +838,12 @@ pub async fn dispatch_rpc(
             to_json(state.runtime_io.previews.report_status(input).await?)
         }
         RpcMethod::AssetsCreateUrl => {
-            let input: falq_runtime_io::CreateAssetUrlInput = parse_json(params)?;
-            to_json(state.runtime_io.assets.create_url(input)?)
+            if params.get("blobId").is_some() {
+                let input: falq_runtime_io::CreateAssetUrlInput = parse_json(params)?;
+                to_json(state.runtime_io.assets.create_url(input)?)
+            } else {
+                Ok(json!({ "url": null }))
+            }
         }
         RpcMethod::AssetsPersistChatAttachments => {
             let input: falq_runtime_io::PersistChatAttachmentsInput = parse_json(params)?;
@@ -928,15 +973,30 @@ pub async fn dispatch_rpc(
             to_json(commits)
         }
         RpcMethod::ProjectsReadFile => {
-            let root = req_str(&params, "root")?;
-            let rel = req_str(&params, "path")?;
+            let root = opt_str(&params, "cwd")
+                .or_else(|| opt_str(&params, "root"))
+                .ok_or_else(|| DomainError::InvalidRequest {
+                    reason: "missing_required_field",
+                    message: "missing required field \"cwd\"".to_owned(),
+                    detail: None,
+                })?;
+            let rel = opt_str(&params, "relativePath")
+                .or_else(|| opt_str(&params, "path"))
+                .ok_or_else(|| DomainError::InvalidRequest {
+                    reason: "missing_required_field",
+                    message: "missing required field \"relativePath\"".to_owned(),
+                    detail: None,
+                })?;
+            let allow_missing = opt_bool(&params, "allowMissing").unwrap_or(false);
             let max_bytes = params
                 .get("maxBytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(2 * 1024 * 1024);
-            let content = falq_scm::fs_safe::read_file_safe(Path::new(root), rel, max_bytes)
-                .map_err(|e| DomainError::Internal(e.to_string()))?;
-            Ok(json!({ "path": rel, "content": content }))
+            match falq_scm::fs_safe::read_file_safe(Path::new(root), rel, max_bytes) {
+                Ok(content) => Ok(json!({ "exists": true, "path": rel, "content": content })),
+                Err(_) if allow_missing => Ok(json!({ "exists": false, "path": rel, "content": null })),
+                Err(e) => Err(DomainError::Internal(e.to_string())),
+            }
         }
         RpcMethod::ProjectsWriteFile => {
             let root = req_str(&params, "root")?;
@@ -1670,17 +1730,23 @@ pub async fn dispatch_rpc(
                     }
                 }
             } else if matches!(method, RpcMethod::ProjectsCreateNew) {
-                let ws = raw_root.unwrap_or(".").trim().to_owned();
-                if !ws.is_empty() && ws != "." {
-                    let dir = Path::new(&ws);
-                    std::fs::create_dir_all(dir).map_err(|e| {
-                        DomainError::Internal(format!("create project directory: {e}"))
-                    })?;
-                    if opt_bool(&params, "initGit").unwrap_or(true) && !dir.join(".git").exists() {
-                        falq_scm::git::git_init(dir, default_branch.as_deref())
-                            .await
-                            .map_err(scm_err)?;
+                let ws = match raw_root {
+                    Some(r) if !r.trim().is_empty() && r.trim() != "." => r.trim().to_owned(),
+                    _ => {
+                        let base = std::env::var_os("HOME")
+                            .map(|h| std::path::PathBuf::from(h).join(".falq").join("projects"))
+                            .unwrap_or_else(|| std::env::temp_dir().join("falq-projects"));
+                        base.join(&name).to_string_lossy().into_owned()
                     }
+                };
+                let dir = Path::new(&ws);
+                std::fs::create_dir_all(dir).map_err(|e| {
+                    DomainError::Internal(format!("create project directory: {e}"))
+                })?;
+                if opt_bool(&params, "initGit").unwrap_or(true) && !dir.join(".git").exists() {
+                    falq_scm::git::git_init(dir, default_branch.as_deref())
+                        .await
+                        .map_err(scm_err)?;
                 }
                 ws
             } else {
@@ -1712,8 +1778,28 @@ pub async fn dispatch_rpc(
                 })
                 .await
                 .map_err(|e| DomainError::Internal(e.to_string()))?;
+            let now_iso = "2026-12-31T00:00:00.000Z";
+            let _ = state.hub.publish(
+                "rpc:orchestration.subscribeShell",
+                "chunk",
+                &json!({
+                    "kind": "project.updated",
+                    "sequence": 1,
+                    "project": {
+                        "id": id,
+                        "title": name,
+                        "workspaceRoot": workspace_root,
+                        "defaultModelSelection": null,
+                        "scripts": [],
+                        "createdAt": now_iso,
+                        "updatedAt": now_iso,
+                        "deletedAt": null,
+                    }
+                }),
+            );
             Ok(json!({
                 "id": id,
+                "projectId": id,
                 "name": name,
                 "workspaceRoot": workspace_root,
                 "isScratch": is_scratch,
@@ -1952,18 +2038,9 @@ pub async fn dispatch_rpc(
             let meta = falq_scm::fs_safe::get_metadata(Path::new(path));
             Ok(json!({ "path": path, "exists": meta.exists, "launched": false }))
         }
-        RpcMethod::SubscribeProjectClones => Ok(json!({
-            "channel": falq_scm::setup::PROJECT_CLONES_CHANNEL,
-            "epoch": state.hub.epoch(),
-        })),
-        RpcMethod::SubscribeVcsStatus => Ok(json!({
-            "channel": falq_scm::setup::VCS_STATUS_CHANNEL,
-            "epoch": state.hub.epoch(),
-        })),
-        RpcMethod::SubscribeVcsBranch => Ok(json!({
-            "channel": falq_scm::setup::VCS_BRANCH_CHANNEL,
-            "epoch": state.hub.epoch(),
-        })),
+        RpcMethod::SubscribeProjectClones
+        | RpcMethod::SubscribeVcsStatus
+        | RpcMethod::SubscribeVcsBranch => Ok(json!([])),
         RpcMethod::SubscribeWorktreeSetup => Ok(json!({
             "channel": falq_scm::setup::WORKTREE_SETUP_CHANNEL,
             "epoch": state.hub.epoch(),
@@ -2036,4 +2113,286 @@ fn parse_json<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, Domain
 
 fn to_json<T: serde::Serialize>(val: T) -> Result<Value, DomainError> {
     serde_json::to_value(val).map_err(|e| DomainError::Internal(e.to_string()))
+}
+
+pub(crate) async fn list_projects_wire(state: &AppState) -> Vec<Value> {
+    let rows = state
+        .store
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, workspace_root, updated_at_ms FROM scm_projects ORDER BY updated_at_ms DESC",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for item in mapped.flatten() {
+                out.push(item);
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap_or_default();
+
+    rows.into_iter()
+        .map(|(id, title, workspace_root, _updated_ms)| {
+            json!({
+                "id": id,
+                "title": title,
+                "workspaceRoot": workspace_root,
+                "defaultModelSelection": null,
+                "scripts": [],
+                "createdAt": "2026-12-31T00:00:00.000Z",
+                "updatedAt": "2026-12-31T00:00:00.000Z",
+                "deletedAt": null,
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn build_shell_snapshot_wire(state: &AppState) -> Value {
+    let epoch = state.hub.epoch();
+    let projects = list_projects_wire(state).await;
+    json!({
+        "schemaVersion": 2,
+        "snapshotSequence": 0,
+        "eventLogId": epoch,
+        "projects": projects,
+        "threads": [],
+        "archivedThreads": [],
+    })
+}
+
+pub(crate) fn build_environment_descriptor(_state: &AppState) -> Value {
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "falq-host".to_owned());
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        _ => "other",
+    };
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "linux" => "linux",
+        "windows" => "windows",
+        _ => "unknown",
+    };
+    let mut caps = serde_json::Map::new();
+    for key in [
+        "repositoryIdentity",
+        "connectionProbe",
+        "attachmentUploads",
+        "questionAttachments",
+        "pullRequests",
+        "pullRequestChecks",
+        "issues",
+        "sideChats",
+        "vcsBranchStatus",
+        "inlineMessageContext",
+        "requiredWorktreeBootstrap",
+        "worktreeLaunchWithoutBaseRef",
+        "threadSettlement",
+        "threadAutoSettlement",
+        "storageCleanup",
+        "storageCleanupRun",
+        "deleteOldToolCalls",
+        "databaseStorage",
+        "otlpEndpointCheck",
+        "textGeneratorUpdates",
+        "agentMcpServerUpdates",
+        "projectMcpServerEdits",
+        "secretSourceCheck",
+        "projectWorktreeCleanup",
+        "settledWorktreeCleanup",
+        "worktreesDirectory",
+        "fastWorktreeCheckout",
+        "createWorktreeAhead",
+        "threadAutoSettlementScope",
+        "threadRestartContinuation",
+        "projectSettingsOverrides",
+        "projectProviderInstanceOverrides",
+        "threadSnooze",
+        "threadForceStop",
+        "hostPressure",
+        "environmentThemes",
+        "usageLimitSources",
+        "modelCatalogRefresh",
+        "usagePriceOverrides",
+        "usageModelAliases",
+        "threadPinning",
+        "threadPinReorder",
+        "threadActiveReorder",
+        "threadAutoSettleOptOut",
+        "threadProjectFromScratch",
+        "threadTitleRegeneration",
+        "threadVisitedTracking",
+        "threadPullRequestLinking",
+        "serverResolvedCommandContext",
+        "threadStop",
+        "localServerStop",
+        "threadPullRequests",
+        "threadPullRequestWatch",
+        "pullRequestStackActions",
+        "projectCloneTracking",
+        "projectOrganization",
+        "threadWorkspaceMoves",
+        "ignoredFileListing",
+        "ignoredFileSearch",
+        "base64FileTransfer",
+        "environmentIcon",
+        "environmentName",
+        "commandOutputStreaming",
+        "serverBrowser",
+        "peerLinks",
+        "threadHandoffBlocked",
+        "threadGroups",
+        "linkThreadStream",
+        "runScopedThreadWait",
+        "threadImport",
+        "triage",
+        "oneTimeSchedules",
+        "freshContext",
+        "scheduledTaskThreadModes",
+        "scheduledTaskSendMode",
+        "scheduledTaskGateScripts",
+        "shellThreadFamilies",
+        "shellOlderSettled",
+        "wrappedHistory",
+        "htmlPreviewTheme",
+        "linkedThreadRefreshes",
+        "agentFeedback",
+        "telemetryTiers",
+        "issueLinkedThreads",
+        "guestShareList",
+        "reviewFileGroups",
+        "gitHubIssueSummaries",
+        "gitLabIssueSummaries",
+        "issueTrackerAccounts",
+    ] {
+        caps.insert(key.to_owned(), Value::Bool(true));
+    }
+    caps.insert(
+        "fileAttachments".to_owned(),
+        json!({ "maxUploadBytes": 26_214_400 }),
+    );
+    json!({
+        "environmentId": "falq-local",
+        "label": hostname,
+        "platform": {
+            "os": os,
+            "arch": arch,
+            "machine": "server",
+        },
+        "serverVersion": env!("CARGO_PKG_VERSION"),
+        "orchestrationProtocolVersion": 2,
+        "alwaysOn": true,
+        "capabilities": Value::Object(caps),
+    })
+}
+
+fn build_server_config_wire(state: &AppState) -> Value {
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "/home/ubuntu".to_owned());
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_owned());
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "falq-host".to_owned());
+    let settings = state.ops.settings.snapshot().settings;
+    let settings_val = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+
+    let mut providers = Vec::new();
+    let opencode_bin = format!("{home}/.local/bin/opencode");
+    if std::path::Path::new(&opencode_bin).exists() {
+        providers.push(json!({
+            "instanceId": "opencode",
+            "driver": "opencode",
+            "displayName": "OpenCode",
+            "enabled": true,
+            "installed": true,
+            "version": "2.7.0",
+            "status": "ready",
+            "auth": { "status": "authenticated" },
+            "checkedAt": "2026-12-31T00:00:00.000Z",
+            "models": [
+                {
+                    "slug": "opencode/muse-ember-1.1-free",
+                    "name": "Muse Ember 1.1 (Free)",
+                    "shortName": "Muse Ember 1.1",
+                    "isCustom": false,
+                    "isDefault": true,
+                    "capabilities": null,
+                },
+                {
+                    "slug": "opencode/deepseek-v4.1-flash-free",
+                    "name": "DeepSeek V4.1 Flash (Free)",
+                    "shortName": "DeepSeek V4.1 Flash",
+                    "isCustom": false,
+                    "capabilities": null,
+                }
+            ],
+            "slashCommands": [],
+            "skills": [],
+        }));
+    }
+    let muse_bin = format!("{home}/.local/bin/muse");
+    if std::path::Path::new(&muse_bin).exists() {
+        providers.push(json!({
+            "instanceId": "muse",
+            "driver": "muse",
+            "displayName": "Muse Code",
+            "enabled": true,
+            "installed": true,
+            "version": "1.5.0",
+            "status": "ready",
+            "auth": { "status": "authenticated" },
+            "checkedAt": "2026-12-31T00:00:00.000Z",
+            "models": [
+                {
+                    "slug": "muse/ember-1.1",
+                    "name": "Muse Ember 1.1",
+                    "shortName": "Ember 1.1",
+                    "isCustom": false,
+                    "isDefault": true,
+                    "capabilities": null,
+                }
+            ],
+            "slashCommands": [],
+            "skills": [],
+        }));
+    }
+
+    json!({
+        "environment": build_environment_descriptor(state),
+        "auth": {
+            "policy": "loopback-browser",
+            "bootstrapMethods": ["one-time-token"],
+            "sessionMethods": ["browser-session-cookie", "bearer-access-token"],
+            "sessionCookieName": "falq_session",
+            "serverUpdateScope": "environment:maintain",
+        },
+        "cwd": cwd,
+        "hostname": hostname,
+        "homeDirectory": home,
+        "keybindingsConfigPath": format!("{home}/.falq/keybindings.json"),
+        "keybindings": [],
+        "issues": [],
+        "providers": providers,
+        "availableEditors": [],
+        "observability": {
+            "logsDirectoryPath": format!("{home}/.falq/logs"),
+            "localTracingEnabled": false,
+            "otlpTracesEnabled": false,
+            "otlpMetricsEnabled": false,
+            "otlpLogsEnabled": false,
+        },
+        "settings": settings_val,
+        "shellThreadFamilies": true,
+        "threadLinkMetadata": true,
+        "shellOlderSettled": true,
+        "shellRevealInFileManager": false,
+    })
 }

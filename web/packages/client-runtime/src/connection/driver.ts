@@ -550,8 +550,7 @@ export const make = Effect.gen(function* () {
     const primaryTransport = yield* PrimaryConnectionTransport;
     const session = yield* Effect.gen(function* () {
       yield* reportProgress({ stage: "opening", prepared });
-      const opened = yield* primaryTransport !== null &&
-      (prepared.transport === "falq" || prepared.target._tag === "PrimaryConnectionTarget")
+      const opened = yield* primaryTransport !== null && prepared.transport === "falq"
         ? primaryTransport.connect(prepared)
         : sessions.connect(prepared);
       yield* reportProgress({ stage: "synchronizing", prepared, session: opened });

@@ -52,14 +52,24 @@ pub fn is_origin_allowed(headers: &HeaderMap, extra_allowed: &[String]) -> bool 
     {
         return true;
     }
-    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
     let origin_host = origin
         .strip_prefix("https://")
         .or_else(|| origin.strip_prefix("http://"))
         .unwrap_or(origin);
-    origin_host.eq_ignore_ascii_case(host.trim())
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+        && origin_host.eq_ignore_ascii_case(host.trim())
+    {
+        return true;
+    }
+    if let Some(fwd_host) = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        && origin_host.eq_ignore_ascii_case(fwd_host.trim())
+    {
+        return true;
+    }
+    false
 }
 
 /// Axum handler upgrading `/ws` via `yawc` with `permessage-deflate`, `falq.v1` subprotocol,
@@ -83,6 +93,12 @@ pub async fn ws_upgrade_with_rpc(
     rpc_dispatch: Option<WsRpcDispatchFn>,
 ) -> Response {
     if !is_origin_allowed(&headers, &[]) {
+        tracing::warn!(
+            origin = ?headers.get(header::ORIGIN),
+            host = ?headers.get(header::HOST),
+            xfh = ?headers.get("x-forwarded-host"),
+            "ws rejected: origin_mismatch"
+        );
         let err = DomainError::Forbidden {
             code: "forbidden_origin",
             reason: "origin_mismatch",
@@ -136,6 +152,7 @@ async fn handle_ws_connection(
     rpc_dispatch: Option<WsRpcDispatchFn>,
 ) -> Result<(), yawc::WebSocketError> {
     let (out_tx, mut out_rx) = mpsc::channel::<EventFrame>(256);
+    let (raw_tx, mut raw_rx) = mpsc::channel::<String>(256);
     let mut forwarders: HashMap<String, JoinHandle<()>> = HashMap::new();
     // Server heartbeat (T3 socketHeartbeat.ts parity): 25s Ping + 10s Pong timeout.
     let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(25));
@@ -157,6 +174,12 @@ async fn handle_ws_connection(
                 };
                 send_event_frame(&mut socket, &ev, use_pack).await?;
             }
+            maybe_raw = raw_rx.recv() => {
+                let Some(text) = maybe_raw else {
+                    break;
+                };
+                socket.send(Frame::text(text)).await?;
+            }
             maybe_in = socket.next() => {
                 let Some(frame) = maybe_in else {
                     break;
@@ -170,6 +193,7 @@ async fn handle_ws_connection(
                             &hub,
                             use_pack,
                             &out_tx,
+                            &raw_tx,
                             &mut forwarders,
                             rpc_dispatch.as_ref(),
                         ).await?;
@@ -194,18 +218,28 @@ async fn handle_ws_connection(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client_text(
     payload: &[u8],
     socket: &mut HttpWebSocket,
     hub: &Arc<Hub>,
     use_pack: bool,
     out_tx: &mpsc::Sender<EventFrame>,
+    raw_tx: &mpsc::Sender<String>,
     forwarders: &mut HashMap<String, JoinHandle<()>>,
     rpc_dispatch: Option<&WsRpcDispatchFn>,
 ) -> Result<(), yawc::WebSocketError> {
     let Ok(req) = sonic_rs::from_slice::<sonic_rs::Value>(payload) else {
         return Ok(());
     };
+
+    // Dual-protocol support: Effect v4 `effect/rpc` JSON wire protocol (used by `@falq/client-runtime`)
+    // alongside canonical `falq.v1` JSON-RPC 2.0.
+    if let Some(tag) = req.get("_tag").and_then(|v| v.as_str()) {
+        return handle_effect_rpc_frame(tag, payload, socket, hub, raw_tx, forwarders, rpc_dispatch)
+            .await;
+    }
+
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let id = req.get("id");
 
@@ -380,6 +414,153 @@ async fn handle_client_text(
         }
     }
 
+    Ok(())
+}
+
+async fn handle_effect_rpc_frame(
+    tag: &str,
+    payload: &[u8],
+    socket: &mut HttpWebSocket,
+    hub: &Arc<Hub>,
+    raw_tx: &mpsc::Sender<String>,
+    forwarders: &mut HashMap<String, JoinHandle<()>>,
+    rpc_dispatch: Option<&WsRpcDispatchFn>,
+) -> Result<(), yawc::WebSocketError> {
+    match tag {
+        "Ping" => {
+            socket.send(Frame::text(r#"{"_tag":"Pong"}"#)).await?;
+        }
+        "Ack" | "Eof" => {}
+        "Interrupt" => {
+            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(payload)
+                && let Some(req_id) = parsed.get("requestId")
+            {
+                let key = format!("effect:{req_id}");
+                if let Some(handle) = forwarders.remove(&key) {
+                    handle.abort();
+                }
+            }
+        }
+        "Request" => {
+            let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(payload) else {
+                return Ok(());
+            };
+            let req_id = parsed.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            let rpc_tag = parsed
+                .get("tag")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let rpc_payload = parsed
+                .get("payload")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+
+            let is_stream = rpc_tag
+                .parse::<falq_types::RpcMethod>()
+                .is_ok_and(|m| m.is_stream());
+            tracing::info!(rpc_tag = %rpc_tag, is_stream, "ws effect-rpc request");
+
+            let Some(dispatch) = rpc_dispatch else {
+                let fail = serde_json::json!({
+                    "_tag": "Exit",
+                    "requestId": req_id,
+                    "exit": {
+                        "_tag": "Failure",
+                        "cause": [{ "_tag": "Fail", "error": { "message": "rpc dispatcher unavailable" } }]
+                    }
+                });
+                if let Ok(raw) = serde_json::to_string(&fail) {
+                    socket.send(Frame::text(raw)).await?;
+                }
+                return Ok(());
+            };
+
+            match dispatch(rpc_tag.clone(), rpc_payload).await {
+                Ok(value) => {
+                    if is_stream {
+                        let maybe_values = match value {
+                            serde_json::Value::Array(arr) if arr.is_empty() => None,
+                            serde_json::Value::Array(arr) => Some(arr),
+                            serde_json::Value::Null
+                            | serde_json::Value::Bool(_)
+                            | serde_json::Value::Number(_)
+                            | serde_json::Value::String(_)
+                            | serde_json::Value::Object(_) => Some(vec![value]),
+                        };
+                        if let Some(values) = maybe_values {
+                            let chunk = serde_json::json!({
+                                "_tag": "Chunk",
+                                "requestId": req_id,
+                                "values": values,
+                            });
+                            if let Ok(raw) = serde_json::to_string(&chunk) {
+                                socket.send(Frame::text(raw)).await?;
+                            }
+                        }
+                        // Keep stream open and forward live Hub updates on matching channel.
+                        let channel = format!("rpc:{rpc_tag}");
+                        let sub = hub.subscribe(&channel, None, None);
+                        let mut rx = sub.rx;
+                        let tx = raw_tx.clone();
+                        let rid = req_id.clone();
+                        let key = format!("effect:{req_id}");
+                        if let Some(prev) = forwarders.remove(&key) {
+                            prev.abort();
+                        }
+                        forwarders.insert(
+                            key,
+                            tokio::spawn(async move {
+                                while let Ok(ev) = rx.recv().await {
+                                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&ev.data) {
+                                        let live_chunk = serde_json::json!({
+                                            "_tag": "Chunk",
+                                            "requestId": rid,
+                                            "values": [val],
+                                        });
+                                        if let Ok(raw) = serde_json::to_string(&live_chunk)
+                                            && tx.send(raw).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }),
+                        );
+                    } else {
+                        let exit = serde_json::json!({
+                            "_tag": "Exit",
+                            "requestId": req_id,
+                            "exit": {
+                                "_tag": "Success",
+                                "value": value,
+                            }
+                        });
+                        if let Ok(raw) = serde_json::to_string(&exit) {
+                            socket.send(Frame::text(raw)).await?;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let exit = serde_json::json!({
+                        "_tag": "Exit",
+                        "requestId": req_id,
+                        "exit": {
+                            "_tag": "Failure",
+                            "cause": [{
+                                "_tag": "Fail",
+                                "error": err.to_wire_body(None),
+                            }]
+                        }
+                    });
+                    if let Ok(raw) = serde_json::to_string(&exit) {
+                        socket.send(Frame::text(raw)).await?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 

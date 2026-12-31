@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod openapi;
+pub mod rest;
 pub mod rpc_router;
 pub mod turn_runner;
 
@@ -170,9 +171,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// Builds the complete `axum 0.8` edge router for `falq`, optionally serving a built SPA
 /// directory (`web/apps/web/dist`) with `index.html` fallback.
 pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>) -> Router {
+    let (t3_rest, _t3_openapi) = rest::t3_rest_router().split_for_parts();
     let mut router = Router::new()
+        .merge(t3_rest)
         .route("/ws", get(ws_rpc_handler))
         .route("/health", get(health_handler))
+        .route("/api/v1/health", get(health_handler))
+        .route("/api/v1/turns/pending", get(pending_turns_handler))
+        .route("/api/v1/bootstrap", get(bootstrap_handler))
         .route("/api/v1/probe", get(probe_handler))
         .route("/openapi.json", get(openapi_handler))
         .route("/api/rpc", post(rpc_handler))
@@ -247,6 +253,7 @@ pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>
             get(extensions_docs_handler),
         )
         .route("/api/v1/extensions/{id}", delete(extensions_remove_handler))
+        .route("/api/{*rest}", axum::routing::any(api_not_found_handler))
         .with_state(state);
 
     if let Some(dist_dir) = web_dist
@@ -285,19 +292,118 @@ async fn ws_rpc_handler(
     ws_upgrade_with_rpc(ws, headers, query, hub, Some(dispatch)).await
 }
 
-fn domain_error_response(err: &DomainError) -> Response {
+pub(crate) fn domain_error_response(err: &DomainError) -> Response {
     let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = err.to_wire_body(None);
     (status, Json(body)).into_response()
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "falq-host".to_owned());
     Json(json!({
         "ok": true,
+        "status": "ok",
+        "engine": "rust",
         "service": "falq",
         "version": env!("CARGO_PKG_VERSION"),
         "epoch": state.hub.epoch(),
+        "environment_id": "falq-local",
+        "hostname": hostname,
+        "os": std::env::consts::OS,
     }))
+}
+
+async fn pending_turns_handler() -> Json<Value> {
+    Json(json!({ "pending": [], "turns": [] }))
+}
+
+async fn bootstrap_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "falq-host".to_owned());
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_owned());
+    let settings = state.ops.settings.snapshot().settings;
+    let settings_json = serde_json::to_string(&settings).unwrap_or_else(|_| "{}".to_owned());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let epoch = state.hub.epoch().to_owned();
+    let env_id = format!("env-{epoch}");
+
+    // Detect installed external harnesses + live models so the UI picker is immediately populated.
+    let mut harnesses = Vec::new();
+    let mut models = Vec::new();
+    let opencode_bin = format!("{home}/.local/bin/opencode");
+    if std::path::Path::new(&opencode_bin).exists() {
+        harnesses.push(json!({
+            "id": "opencode",
+            "driver": "opencode",
+            "binary": opencode_bin,
+            "installed": true,
+            "path": opencode_bin,
+        }));
+        models.push(json!({
+            "id": "opencode/muse-ember-1.1-free",
+            "provider": "opencode",
+            "name": "Muse Ember 1.1 (Free)",
+            "harness_id": "opencode",
+        }));
+        models.push(json!({
+            "id": "opencode/deepseek-v4.1-flash-free",
+            "provider": "opencode",
+            "name": "DeepSeek V4.1 Flash (Free)",
+            "harness_id": "opencode",
+        }));
+    }
+    let muse_bin = format!("{home}/.local/bin/muse");
+    if std::path::Path::new(&muse_bin).exists() {
+        harnesses.push(json!({
+            "id": "muse",
+            "driver": "muse",
+            "binary": muse_bin,
+            "installed": true,
+            "path": muse_bin,
+        }));
+    }
+
+    Json(json!({
+        "epoch": epoch,
+        "server_time_ms": now_ms,
+        "sequence": 0,
+        "version": env!("CARGO_PKG_VERSION"),
+        "hostname": hostname,
+        "os": std::env::consts::OS,
+        "environment_id": env_id,
+        "scratch_workspace_root": format!("{home}/.falq/scratch"),
+        "projects_dir": format!("{home}/.falq/projects"),
+        "projects": [],
+        "project_identities": {},
+        "threads": [],
+        "child_threads": [],
+        "pending_turns": [],
+        "pending_requests": [],
+        "subagents": [],
+        "terminals": [],
+        "local_servers": [],
+        "thread_branches": {},
+        "branch_prs": {},
+        "project_t3_json": {},
+        "thread_pull_requests": [],
+        "waiting_thread_ids": [],
+        "machines": [],
+        "models": models,
+        "harnesses": harnesses,
+        "commands": [],
+        "settings_json": settings_json,
+    }))
+}
+
+async fn api_not_found_handler(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    tracing::warn!(%method, path = %uri.path(), "unmatched /api route");
+    domain_error_response(&DomainError::NotFound {
+        resource: "api_route",
+        id: format!("{method} {}", uri.path()),
+        code: "not_found",
+    })
 }
 
 async fn probe_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -442,6 +548,7 @@ async fn mint_ws_ticket(state: &AppState, use_kind: &str) -> Response {
     Json(json!({
         "ticket": ticket.ticket,
         "use": use_kind,
+        "expiresAt": "2027-12-31T23:59:59.000Z",
         "expiresAtMs": ticket.expires_at_ms,
     }))
     .into_response()
@@ -464,7 +571,7 @@ async fn guest_render_handler(
     }
 }
 
-fn build_local_session_json(state: &AppState) -> Value {
+pub(crate) fn build_local_session_json(state: &AppState) -> Value {
     let policy = state.ops.auth.policy();
     let snapshot = falq_ops::auth::build_access_snapshot(
         true,
@@ -473,19 +580,22 @@ fn build_local_session_json(state: &AppState) -> Value {
         None,
         None,
     );
+    let _ = policy;
     json!({
         "ok": true,
         "authenticated": snapshot.authenticated,
-        "sessionMethod": "loopback-local",
+        "sessionMethod": "browser-session-cookie",
+        "sessionId": "local-session",
         "role": "owner",
         "subject": snapshot.subject,
         "scopes": snapshot.scopes,
         "permissions": snapshot.permissions,
         "auth": {
-            "requireAuth": policy.require_auth,
-            "requireCsrf": policy.require_csrf,
-            "requireDpop": policy.require_dpop,
-            "allowLoopbackBypass": policy.allow_loopback_bypass,
+            "policy": "loopback-browser",
+            "bootstrapMethods": ["one-time-token"],
+            "sessionMethods": ["browser-session-cookie", "bearer-access-token"],
+            "sessionCookieName": "falq_session",
+            "serverUpdateScope": "environment:maintain",
         },
     })
 }

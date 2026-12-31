@@ -166,6 +166,7 @@ pub struct ServerSettings {
     pub response_streaming_mode: String,
     pub agent_feedback: AgentFeedbackSettings,
     pub telemetry_tier: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub telemetry_tier_updated_at: Option<String>,
     pub enable_provider_update_checks: bool,
     pub auto_update_providers: bool,
@@ -200,6 +201,7 @@ pub struct ServerSettings {
     pub simlock_device_hosts: Vec<serde_json::Value>,
     pub sidebar_auto_settle_after_days: Option<u32>,
     pub compact_idle_threads: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_compaction: Option<String>,
     pub snooze_limited_threads: bool,
     pub auto_resume_limited_threads: bool,
@@ -256,6 +258,7 @@ pub struct ServerSettings {
     pub usage_history_retention_days: u32,
     pub usage_price_overrides: BTreeMap<String, serde_json::Value>,
     pub usage_model_aliases: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_model_filter: Option<serde_json::Value>,
     pub mcp_servers: BTreeMap<String, serde_json::Value>,
     pub codex_mcp_tool_approvals: Vec<serde_json::Value>,
@@ -313,7 +316,7 @@ impl Default for ServerSettings {
             idle_compaction: None,
             snooze_limited_threads: false,
             auto_resume_limited_threads: false,
-            snooze_presets: serde_json::json!({}),
+            snooze_presets: serde_json::Value::Null,
             hidden_thread_tags: Vec::new(),
             hide_tagged_threads: false,
             guest_sharing_enabled: false,
@@ -342,7 +345,9 @@ impl Default for ServerSettings {
             default_thread_env_mode: None,
             new_worktrees_start_from_origin: true,
             worktree_submodules: None,
-            add_project_base_directory: String::new(),
+            add_project_base_directory: std::env::var("HOME")
+                .map(|h| format!("{h}/.falq/projects"))
+                .unwrap_or_else(|_| "/tmp/falq-projects".to_owned()),
             ghq_clone_layout: false,
             text_generation_model_selection: ModelSelection {
                 instance_id: "codex".to_owned(),

@@ -7,6 +7,7 @@
 pub mod definition;
 pub mod engine;
 pub mod home_widgets;
+pub mod limit_recovery;
 pub mod schedule;
 pub mod webhook;
 
@@ -34,6 +35,9 @@ pub use home_widgets::{
     HomeWidgetListResult, HomeWidgetService, MAX_GRID_HEIGHT, MAX_HOME_WIDGETS, MAX_LIST_ITEMS,
     MAX_WIDGET_ELEMENTS, SaveHomeWidgetInput, WidgetActionKind, WidgetLayoutCell, WidgetListItem,
     WidgetTone, validate_widget,
+};
+pub use limit_recovery::{
+    RateLimitSource, RateLimitWindow, detect_rate_limit, detect_rate_limit_at, park_until_reset,
 };
 pub use schedule::{
     CreateScheduledTaskInput, MIN_INTERVAL_MS, MISSED_FIXED_TIME_GRACE_MS, MisfirePolicy,

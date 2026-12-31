@@ -17,6 +17,7 @@ axum.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 falq-api = { path = "../falq-api" }
 falq-harnesses = { path = "../falq-harnesses" }
+falq-scm = { path = "../falq-scm" }
 falq-store.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

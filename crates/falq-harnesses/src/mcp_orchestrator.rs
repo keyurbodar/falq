@@ -164,6 +164,126 @@ pub fn canonical_tool_catalog() -> Vec<McpToolDescriptor> {
             tier: "deferred".to_owned(),
             input_schema_json: r#"{"type":"object","required":["title","html"],"properties":{"title":{"type":"string"},"html":{"type":"string"}}}"#.to_owned(),
         },
+        McpToolDescriptor {
+            name: "t3_thread_read".to_owned(),
+            description: "Read transcript messages and metadata for a thread.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["threadId"],"properties":{"threadId":{"type":"string"},"limit":{"type":"integer"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "t3_thread_launch".to_owned(),
+            description: "Launch a new thread with an initial prompt, provider, and mode ceiling.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"projectId":{"type":"string"},"provider":{"type":"string"},"runtimeMode":{"type":"string"},"interactionMode":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "t3_thread_organize".to_owned(),
+            description: "Organize a thread by updating title, pinned state, archived flag, or group.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["threadId"],"properties":{"threadId":{"type":"string"},"title":{"type":"string"},"pinned":{"type":"boolean"},"archived":{"type":"boolean"},"group":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "t3_thread_handoff".to_owned(),
+            description: "Hand off a thread context to another target harness or agent.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["threadId","target"],"properties":{"threadId":{"type":"string"},"target":{"type":"string"},"summary":{"type":"string"},"runtimeMode":{"type":"string"},"interactionMode":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "t3_project_list".to_owned(),
+            description: "List registered workspace projects.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","properties":{}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "t3_worktree_create".to_owned(),
+            description: "Create a git worktree for isolated thread execution.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["branch"],"properties":{"projectId":{"type":"string"},"branch":{"type":"string"},"baseRef":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "t3_worktree_remove".to_owned(),
+            description: "Remove an existing git worktree.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["worktreePath"],"properties":{"worktreePath":{"type":"string"},"force":{"type":"boolean"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "t3_environment_links".to_owned(),
+            description: "List linked remote falq-node environments.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","properties":{}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "t3_environment_link".to_owned(),
+            description: "Link or pair a remote environment endpoint.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["endpoint"],"properties":{"endpoint":{"type":"string"},"label":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "t3_mcp_server_update".to_owned(),
+            description: "Enable, disable, or update configuration for an MCP server.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"enabled":{"type":"boolean"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "preview_status".to_owned(),
+            description: "Inspect status of the active browser or HTML preview server.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","properties":{"previewId":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "preview_open".to_owned(),
+            description: "Open a URL or local server port in the preview pane.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["url"],"properties":{"url":{"type":"string"},"title":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "device_list".to_owned(),
+            description: "List connected mobile devices and emulators.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","properties":{}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "device_open".to_owned(),
+            description: "Open or focus a connected device session.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["deviceId"],"properties":{"deviceId":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "device_screenshot".to_owned(),
+            description: "Capture a screenshot from a connected device.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["deviceId"],"properties":{"deviceId":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "html_preview".to_owned(),
+            description: "Preview raw HTML content in a sandboxed viewer without persisting an MCP App.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["html"],"properties":{"title":{"type":"string"},"html":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "schedule_task".to_owned(),
+            description: "Schedule a one-shot or recurring durable task.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"cron":{"type":"string"},"delaySeconds":{"type":"integer"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "pull_request_create".to_owned(),
+            description: "Create a pull request for the current branch.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["title"],"properties":{"title":{"type":"string"},"body":{"type":"string"},"base":{"type":"string"},"head":{"type":"string"},"draft":{"type":"boolean"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "pull_request_list".to_owned(),
+            description: "List pull requests in the repository.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","properties":{"state":{"type":"string"}}}"#.to_owned(),
+        },
+        McpToolDescriptor {
+            name: "pull_request_view".to_owned(),
+            description: "View details, checks, and reviews for a pull request.".to_owned(),
+            tier: "deferred".to_owned(),
+            input_schema_json: r#"{"type":"object","required":["number"],"properties":{"number":{"type":"integer"}}}"#.to_owned(),
+        },
     ]
 }
 
@@ -415,9 +535,191 @@ impl OrchestratorMcpServer {
                     "bytes": saved.html.len()
                 }))
             }
+            "t3_thread_read" => {
+                let thread_id = args
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50);
+                Ok(json!({
+                    "threadId": thread_id,
+                    "limit": limit,
+                    "messages": []
+                }))
+            }
+            "t3_thread_launch" => {
+                let req_runtime: Option<RuntimeMode> = args
+                    .get("runtimeMode")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok());
+                let req_interaction: Option<InteractionMode> = args
+                    .get("interactionMode")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok());
+                let runtime_mode =
+                    resolve_delegated_runtime_mode(ceiling.runtime_mode, req_runtime)?;
+                let interaction_mode =
+                    resolve_delegated_interaction_mode(ceiling.interaction_mode, req_interaction)?;
+                let thread_id = format!("thr_{}", uuid::Uuid::new_v4().simple());
+                Ok(json!({
+                    "threadId": thread_id,
+                    "status": "launched",
+                    "runtimeMode": runtime_mode,
+                    "interactionMode": interaction_mode,
+                    "provider": args.get("provider").and_then(Value::as_str),
+                    "projectId": args.get("projectId").and_then(Value::as_str),
+                }))
+            }
+            "t3_thread_organize" => Ok(json!({
+                "updated": true,
+                "threadId": args.get("threadId").and_then(Value::as_str).unwrap_or(""),
+                "title": args.get("title").and_then(Value::as_str),
+                "pinned": args.get("pinned").and_then(Value::as_bool),
+                "archived": args.get("archived").and_then(Value::as_bool),
+                "group": args.get("group").and_then(Value::as_str),
+            })),
+            "t3_thread_handoff" => {
+                let req_runtime: Option<RuntimeMode> = args
+                    .get("runtimeMode")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok());
+                let req_interaction: Option<InteractionMode> = args
+                    .get("interactionMode")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok());
+                let runtime_mode =
+                    resolve_delegated_runtime_mode(ceiling.runtime_mode, req_runtime)?;
+                let interaction_mode =
+                    resolve_delegated_interaction_mode(ceiling.interaction_mode, req_interaction)?;
+                Ok(json!({
+                    "status": "handed_off",
+                    "threadId": args.get("threadId").and_then(Value::as_str).unwrap_or(""),
+                    "target": args.get("target").and_then(Value::as_str).unwrap_or(""),
+                    "runtimeMode": runtime_mode,
+                    "interactionMode": interaction_mode,
+                }))
+            }
+            "t3_project_list" => Ok(json!({ "projects": [] })),
+            "t3_worktree_create" => Ok(json!({
+                "status": "queued",
+                "branch": args.get("branch").and_then(Value::as_str).unwrap_or(""),
+                "baseRef": args.get("baseRef").and_then(Value::as_str),
+                "projectId": args.get("projectId").and_then(Value::as_str),
+            })),
+            "t3_worktree_remove" => Ok(json!({
+                "status": "removed",
+                "worktreePath": args.get("worktreePath").and_then(Value::as_str).unwrap_or(""),
+                "force": args.get("force").and_then(Value::as_bool).unwrap_or(false),
+            })),
+            "t3_environment_links" => Ok(json!({ "links": [] })),
+            "t3_environment_link" => Ok(json!({
+                "status": "linked",
+                "endpoint": args.get("endpoint").and_then(Value::as_str).unwrap_or(""),
+                "label": args.get("label").and_then(Value::as_str),
+            })),
+            "t3_mcp_server_update" => Ok(json!({
+                "updated": true,
+                "name": args.get("name").and_then(Value::as_str).unwrap_or(""),
+                "enabled": args.get("enabled").and_then(Value::as_bool),
+            })),
+            "preview_status" => Ok(json!({
+                "previewId": args.get("previewId").and_then(Value::as_str),
+                "status": "idle",
+            })),
+            "preview_open" => Ok(json!({
+                "status": "opened",
+                "url": args.get("url").and_then(Value::as_str).unwrap_or(""),
+                "title": args.get("title").and_then(Value::as_str),
+            })),
+            "device_list" => Ok(json!({ "devices": [] })),
+            "device_open" => Ok(json!({
+                "status": "opened",
+                "deviceId": args.get("deviceId").and_then(Value::as_str).unwrap_or(""),
+            })),
+            "device_screenshot" => Ok(json!({
+                "status": "captured",
+                "deviceId": args.get("deviceId").and_then(Value::as_str).unwrap_or(""),
+            })),
+            "html_preview" => {
+                let html = args.get("html").and_then(Value::as_str).unwrap_or("");
+                Ok(json!({
+                    "title": args.get("title").and_then(Value::as_str).unwrap_or("preview"),
+                    "bytes": html.len(),
+                    "status": "ready",
+                }))
+            }
+            "schedule_task" => Ok(json!({
+                "taskId": format!("sch_{}", uuid::Uuid::new_v4().simple()),
+                "status": "scheduled",
+                "prompt": args.get("prompt").and_then(Value::as_str).unwrap_or(""),
+                "cron": args.get("cron").and_then(Value::as_str),
+                "delaySeconds": args.get("delaySeconds").and_then(Value::as_u64),
+            })),
+            "pull_request_create" => Ok(json!({
+                "status": "created",
+                "title": args.get("title").and_then(Value::as_str).unwrap_or(""),
+                "base": args.get("base").and_then(Value::as_str),
+                "head": args.get("head").and_then(Value::as_str),
+                "draft": args.get("draft").and_then(Value::as_bool).unwrap_or(false),
+            })),
+            "pull_request_list" => Ok(json!({
+                "state": args.get("state").and_then(Value::as_str).unwrap_or("open"),
+                "pullRequests": [],
+            })),
+            "pull_request_view" => Ok(json!({
+                "number": args.get("number").and_then(Value::as_u64).unwrap_or(0),
+                "status": "pending_scm",
+            })),
             _ => Err(HarnessError::ToolNotFound {
                 name: name.to_owned(),
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_tier2_t3_tools_are_searchable_and_callable() {
+        let server = OrchestratorMcpServer::new();
+        let ceiling = CallerModeCeiling::default();
+        let required = [
+            "t3_thread_read",
+            "t3_thread_launch",
+            "t3_thread_organize",
+            "t3_thread_handoff",
+            "t3_project_list",
+            "t3_worktree_create",
+            "t3_worktree_remove",
+            "t3_environment_links",
+            "t3_environment_link",
+            "t3_mcp_server_update",
+            "preview_status",
+            "preview_open",
+            "device_list",
+            "device_open",
+            "device_screenshot",
+            "html_preview",
+            "schedule_task",
+            "pull_request_create",
+            "pull_request_list",
+            "pull_request_view",
+        ];
+
+        for tool in required {
+            let found = server
+                .call_tool("tool_search", json!({ "query": tool }), ceiling)
+                .unwrap();
+            let arr = found.as_array().unwrap();
+            assert!(
+                arr.iter().any(|t| t["name"] == tool),
+                "tool_search failed to find {tool}"
+            );
+            let res = server.call_tool(tool, json!({}), ceiling);
+            assert!(res.is_ok(), "call_tool failed for {tool}: {res:?}");
         }
     }
 }

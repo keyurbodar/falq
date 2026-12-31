@@ -16,10 +16,12 @@
 //! - `shell.*` (1)
 //! - `subscribe{ProjectClones,VcsStatus,VcsBranch,WorktreeSetup}` (4)
 
+pub mod cleanup;
 pub mod diff;
 pub mod forge;
 pub mod fs_safe;
 pub mod git;
+pub mod issue_trackers;
 pub mod remote;
 pub mod schema;
 pub mod search;
@@ -33,7 +35,11 @@ use falq_store::Store;
 use falq_types::RpcMethod;
 use thiserror::Error;
 
+pub use cleanup::{WorktreeCleanupPolicy, WorktreeCleanupReport, run_worktree_cleanup};
 pub use forge::ForgeClient;
+pub use issue_trackers::{
+    GitHubIssuesClient, JiraAuth, JiraClient, LinearClient, LinearWorkflowState,
+};
 pub use schema::init_schema;
 pub use setup::{ProjectCloneTracker, WorktreeSetupTracker};
 pub use types::*;

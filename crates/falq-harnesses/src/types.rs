@@ -10,7 +10,7 @@ use strum::{AsRefStr, Display, EnumCount, EnumIter, EnumString};
 use ts_rs::TS;
 use utoipa::ToSchema;
 
-/// All 7 supported external agent harness drivers (zero built-in LLM harness).
+/// All 9 supported external agent harness drivers (zero built-in LLM harness).
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, AsRefStr,
     Display, EnumString, EnumIter, EnumCount, TS, ToSchema,
@@ -37,6 +37,12 @@ pub enum ProviderDriverKind {
     #[serde(rename = "acp")]
     #[strum(serialize = "acp")]
     Acp,
+    #[serde(rename = "muse")]
+    #[strum(serialize = "muse")]
+    Muse,
+    #[serde(rename = "fx")]
+    #[strum(serialize = "fx")]
+    Fx,
 }
 
 impl ProviderDriverKind {
@@ -51,6 +57,8 @@ impl ProviderDriverKind {
             Self::Pi => "pi",
             Self::Cursor => "cursor-agent",
             Self::Acp => "acp-agent",
+            Self::Muse => "muse",
+            Self::Fx => "fx",
         }
     }
 
@@ -65,6 +73,8 @@ impl ProviderDriverKind {
             Self::Pi => "Pi",
             Self::Cursor => "Cursor Agent",
             Self::Acp => "ACP Agent",
+            Self::Muse => "Muse",
+            Self::Fx => "Fx",
         }
     }
 }

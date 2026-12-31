@@ -14,6 +14,7 @@
 pub mod commands;
 pub mod error;
 pub mod events;
+pub mod goal;
 pub mod projections;
 pub mod schema;
 pub mod service;
@@ -27,6 +28,7 @@ pub use commands::{
 };
 pub use error::OrchestrationError;
 pub use events::{OrchestrationEvent, OrchestrationEventTag, WorkState};
+pub use goal::{GoalPursuitRecord, GoalStatus};
 pub use projections::{
     AgentFeedbackRecord, AgentSessionRecord, AttachmentClaimRecord, CheckpointRecord,
     CommandOutcome, DelegatedTaskRecord, HandoffRecord, ProjectRecord, SearchHit, SideChatRecord,

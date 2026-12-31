@@ -209,6 +209,18 @@ CREATE TABLE IF NOT EXISTS attachments_claims (
     updated_at_ms     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_thread ON attachments_claims(thread_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS orch_goal_pursuits (
+    goal_id           TEXT PRIMARY KEY,
+    thread_id         TEXT NOT NULL,
+    objective         TEXT NOT NULL,
+    criteria_json     TEXT NOT NULL DEFAULT '[]',
+    iteration         INTEGER NOT NULL DEFAULT 0,
+    max_iterations    INTEGER NOT NULL DEFAULT 10,
+    status            TEXT NOT NULL DEFAULT 'active',
+    updated_at_ms     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_orch_goal_pursuits_thread ON orch_goal_pursuits(thread_id, updated_at_ms DESC);
 "#;
 
 /// Idempotently initializes all 12 normalized orchestration tables on `store`.

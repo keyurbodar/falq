@@ -28,7 +28,9 @@ use falq_store::Store;
 use falq_types::RpcMethod;
 use serde_json::{Value, json};
 
-pub use acp_registry::{AcpRegistryEntry, list_acp_registry_entries, search_acp_registry};
+pub use acp_registry::{
+    AcpRegistryEntry, fetch_remote_acp_registry, list_acp_registry_entries, search_acp_registry,
+};
 pub use capabilities::{
     ModelContextBudget, SkillSpec, SlashCommandSpec, discover_skills, discover_slash_commands,
 };
@@ -38,8 +40,8 @@ pub use driver::{
     pump_ndjson_events, write_json_line,
 };
 pub use drivers::{
-    AcpDriver, ClaudeDriver, CodexDriver, CopilotDriver, CursorDriver, OpenCodeDriver, PiDriver,
-    create_driver,
+    AcpDriver, ClaudeDriver, CodexDriver, CopilotDriver, CursorDriver, FxDriver, MuseDriver,
+    OpenCodeDriver, PiDriver, create_driver,
 };
 pub use env::{DEFAULT_SAFE_ENV_KEYS, EnvIsolationPolicy, expand_env_template};
 pub use error::HarnessError;
@@ -492,7 +494,7 @@ data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"sess_prev\"}}\n
 
     #[test]
     fn all_seven_drivers_parse_and_encode() {
-        assert_eq!(ProviderDriverKind::COUNT, 7);
+        assert_eq!(ProviderDriverKind::COUNT, 9);
         let copilot = CopilotDriver::new();
         assert_eq!(
             copilot

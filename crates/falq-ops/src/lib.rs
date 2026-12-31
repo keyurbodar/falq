@@ -12,6 +12,7 @@ pub mod background;
 pub mod guest;
 pub mod keybindings;
 pub mod peer;
+pub mod registry;
 pub mod schema;
 pub mod settings;
 pub mod telemetry;
@@ -28,10 +29,16 @@ use utoipa::ToSchema;
 
 pub use auth::{
     AuthAccessSnapshot, AuthManager, DpopProofClaims, McpClientAccess, PAIRING_CODE_ALPHABET,
-    PAIRING_CODE_LENGTH, ServerAuthPolicy, WsTicketEntry, WsTicketKind, build_access_snapshot,
-    connect_device_verification_code, enforce_scope, format_mcp_approval_code,
-    generate_pairing_token, grantable_scopes, parse_mcp_approval_code, standard_client_scopes,
+    PAIRING_CODE_LENGTH, ServerAuthPolicy, WorkspaceMemberRecord, WorkspaceRole, WsTicketEntry,
+    WsTicketKind, build_access_snapshot, connect_device_verification_code, enforce_scope,
+    format_mcp_approval_code, generate_pairing_token, get_member_role, grantable_scopes,
+    list_members, parse_mcp_approval_code, set_member_role, standard_client_scopes,
     verify_csrf_token,
+};
+pub use registry::{
+    AcpProviderRecord, AcpRegistryEntry, AcpSessionRecord, ActivityTracker,
+    ClientActivityResponse, DiscoveredProvider, OtlpEndpointCheckResponse,
+    ProviderRuntimeModeLimits, SourceControlToolInfo,
 };
 pub use guest::{
     GUEST_SHARE_TTL_MS, GuestMessageRecord, GuestShareCreateInput, GuestShareCreateResult,
@@ -87,6 +94,8 @@ pub struct OpsService {
     pub auth: Arc<AuthManager>,
     pub guest: Arc<GuestShareService>,
     pub peer: Arc<PeerLinksService>,
+    activity: ActivityTracker,
+    started_at_ms: i64,
 }
 
 impl std::fmt::Debug for OpsService {
@@ -124,6 +133,8 @@ impl OpsService {
             auth,
             guest,
             peer,
+            activity: ActivityTracker::new(),
+            started_at_ms: auth::now_ms(),
         }))
     }
 
@@ -328,34 +339,425 @@ impl OpsService {
                     "database": db,
                 }))
             }
-            RpcMethod::ServerUpdateServer
-            | RpcMethod::ServerUpdateServerWithProgress
-            | RpcMethod::ServerRefreshProviders
-            | RpcMethod::ServerGetProviderRuntimeModeLimits
-            | RpcMethod::ServerUpdateProvider
-            | RpcMethod::ServerDiscoverSourceControl
-            | RpcMethod::ServerSearchAcpRegistry
-            | RpcMethod::ServerPrepareAcpRegistryAgent
-            | RpcMethod::ServerUninstallAcpRegistryManagedBinary
-            | RpcMethod::ServerAcceptAcpRegistryUrlAuth
-            | RpcMethod::ServerListAcpRegistrySessions
-            | RpcMethod::ServerImportAcpRegistrySession
-            | RpcMethod::ServerDeleteAcpRegistrySession
-            | RpcMethod::ServerListAcpRegistryProviders
-            | RpcMethod::ServerSetAcpRegistryProvider
-            | RpcMethod::ServerDisableAcpRegistryProvider
-            | RpcMethod::ServerLogoutAcpRegistry
-            | RpcMethod::ServerGetTraceDiagnostics
-            | RpcMethod::ServerCheckOtlpEndpoint
-            | RpcMethod::ServerListTextGeneratorModels
-            | RpcMethod::ServerPrepareTriage
-            | RpcMethod::ServerSignalProcess
-            | RpcMethod::ServerReportClientActivity => {
+            RpcMethod::ServerUpdateServer => {
+                let release = PeerLinksService::release_info();
                 Ok(serde_json::json!({
                     "ok": true,
-                    "method": method.as_ref(),
+                    "updated": false,
+                    "status": "up_to_date",
+                    "version": release.current_version,
+                    "latestVersion": release.latest_version,
+                    "channel": release.channel,
+                    "epoch": self.hub.epoch(),
+                    "checkedAtMs": release.checked_at_ms,
+                }))
+            }
+            RpcMethod::ServerUpdateServerWithProgress => {
+                let release = PeerLinksService::release_info();
+                let checking = serde_json::json!({
+                    "stage": "checking",
+                    "percent": 25,
+                    "version": release.current_version,
+                    "timestampMs": auth::now_ms(),
+                });
+                let _ = self
+                    .hub
+                    .publish("server:lifecycle", "serverUpdateProgress", &checking);
+                let completed_at_ms = auth::now_ms();
+                let complete = serde_json::json!({
+                    "stage": "complete",
+                    "percent": 100,
+                    "updated": false,
+                    "version": release.current_version,
+                    "latestVersion": release.latest_version,
+                    "channel": release.channel,
+                    "updateAvailable": release.update_available,
+                    "completedAtMs": completed_at_ms,
+                });
+                let _ = self
+                    .hub
+                    .publish("server:lifecycle", "serverUpdateProgress", &complete);
+                Ok(complete)
+            }
+            RpcMethod::ServerRefreshProviders => {
+                let providers = registry::discover_providers(&self.store).await?;
+                let refreshed_at_ms = auth::now_ms();
+                let _ = self.hub.publish(
+                    "server:lifecycle",
+                    "providersRefreshed",
+                    &serde_json::json!({
+                        "count": providers.len(),
+                        "refreshedAtMs": refreshed_at_ms,
+                    }),
+                );
+                Ok(serde_json::json!({
+                    "providers": providers,
+                    "refreshedAtMs": refreshed_at_ms,
+                }))
+            }
+            RpcMethod::ServerGetProviderRuntimeModeLimits => {
+                let provider = params.get("provider").and_then(|v| v.as_str());
+                let limits = registry::provider_runtime_mode_limits(provider);
+                to_val(serde_json::to_value(limits))
+            }
+            RpcMethod::ServerUpdateProvider => {
+                let id = params
+                    .get("id")
+                    .or_else(|| params.get("provider"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::InvalidRequest {
+                        reason: "missing_provider_id",
+                        message: "Missing provider id.".to_owned(),
+                        detail: None,
+                    })?;
+                let name = params.get("name").and_then(|v| v.as_str()).map(str::to_owned);
+                let config = params
+                    .get("config")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let auth_state = params
+                    .get("authState")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let binary_path = params
+                    .get("binaryPath")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let enabled = params
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let rec = registry::set_acp_provider(
+                    &self.store,
+                    id,
+                    name,
+                    config,
+                    auth_state,
+                    binary_path,
+                    enabled,
+                )
+                .await?;
+                to_val(serde_json::to_value(rec))
+            }
+            RpcMethod::ServerDiscoverSourceControl => {
+                let tools = registry::discover_source_control_tools().await;
+                to_val(serde_json::to_value(tools))
+            }
+            RpcMethod::ServerSearchAcpRegistry => {
+                let query = params.get("query").and_then(|v| v.as_str());
+                let entries = registry::search_acp_registry(&self.store, query).await?;
+                to_val(serde_json::to_value(entries))
+            }
+            RpcMethod::ServerPrepareAcpRegistryAgent => {
+                let id = params
+                    .get("agentId")
+                    .or_else(|| params.get("id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::InvalidRequest {
+                        reason: "missing_agent_id",
+                        message: "Missing agentId.".to_owned(),
+                        detail: None,
+                    })?;
+                let binary_path = registry::find_in_path(id);
+                let available = binary_path.is_some();
+                let rec = registry::set_acp_provider(
+                    &self.store,
+                    id,
+                    params.get("name").and_then(|v| v.as_str()).map(str::to_owned),
+                    params
+                        .get("config")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({})),
+                    None,
+                    binary_path.clone(),
+                    true,
+                )
+                .await?;
+                Ok(serde_json::json!({
+                    "id": rec.id,
+                    "available": available,
+                    "binaryPath": rec.binary_path,
+                    "managed": false,
+                    "authState": rec.auth_state,
+                    "updatedAtMs": rec.updated_at_ms,
+                }))
+            }
+            RpcMethod::ServerUninstallAcpRegistryManagedBinary => {
+                let id = params
+                    .get("agentId")
+                    .or_else(|| params.get("id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::InvalidRequest {
+                        reason: "missing_agent_id",
+                        message: "Missing agentId.".to_owned(),
+                        detail: None,
+                    })?;
+                let previous_path = registry::uninstall_acp_managed_binary(&self.store, id).await?;
+                Ok(serde_json::json!({
+                    "id": id,
+                    "uninstalled": previous_path.is_some(),
+                    "previousPath": previous_path,
+                    "updatedAtMs": auth::now_ms(),
+                }))
+            }
+            RpcMethod::ServerAcceptAcpRegistryUrlAuth => {
+                let id = params
+                    .get("agentId")
+                    .or_else(|| params.get("id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::InvalidRequest {
+                        reason: "missing_agent_id",
+                        message: "Missing agentId.".to_owned(),
+                        detail: None,
+                    })?;
+                let auth_url = params
+                    .get("url")
+                    .or_else(|| params.get("callbackUrl"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::InvalidRequest {
+                        reason: "missing_auth_url",
+                        message: "Missing url or callbackUrl.".to_owned(),
+                        detail: None,
+                    })?;
+                let rec = registry::accept_acp_url_auth(&self.store, id, auth_url).await?;
+                Ok(serde_json::json!({
+                    "id": rec.id,
+                    "authState": rec.auth_state,
+                    "updatedAtMs": rec.updated_at_ms,
+                }))
+            }
+            RpcMethod::ServerListAcpRegistrySessions => {
+                let provider_id = params.get("providerId").and_then(|v| v.as_str());
+                let sessions = registry::list_acp_sessions(&self.store, provider_id).await?;
+                to_val(serde_json::to_value(sessions))
+            }
+            RpcMethod::ServerImportAcpRegistrySession => {
+                let provider_id = params
+                    .get("providerId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::InvalidRequest {
+                        reason: "missing_provider_id",
+                        message: "Missing providerId.".to_owned(),
+                        detail: None,
+                    })?;
+                let id = params.get("id").and_then(|v| v.as_str()).map(str::to_owned);
+                let title = params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let summary = params
+                    .get("summary")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let session =
+                    registry::import_acp_session(&self.store, id, provider_id, title, summary)
+                        .await?;
+                to_val(serde_json::to_value(session))
+            }
+            RpcMethod::ServerDeleteAcpRegistrySession => {
+                let id = params
+                    .get("id")
+                    .or_else(|| params.get("sessionId"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::InvalidRequest {
+                        reason: "missing_session_id",
+                        message: "Missing session id.".to_owned(),
+                        detail: None,
+                    })?;
+                let deleted = registry::delete_acp_session(&self.store, id).await?;
+                Ok(serde_json::json!({
+                    "id": id,
+                    "deleted": deleted,
+                }))
+            }
+            RpcMethod::ServerListAcpRegistryProviders => {
+                let providers = registry::list_acp_providers(&self.store).await?;
+                to_val(serde_json::to_value(providers))
+            }
+            RpcMethod::ServerSetAcpRegistryProvider => {
+                let id = params
+                    .get("id")
+                    .or_else(|| params.get("providerId"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::InvalidRequest {
+                        reason: "missing_provider_id",
+                        message: "Missing provider id.".to_owned(),
+                        detail: None,
+                    })?;
+                let name = params.get("name").and_then(|v| v.as_str()).map(str::to_owned);
+                let config = params
+                    .get("config")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let auth_state = params
+                    .get("authState")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let binary_path = params
+                    .get("binaryPath")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let enabled = params
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let rec = registry::set_acp_provider(
+                    &self.store,
+                    id,
+                    name,
+                    config,
+                    auth_state,
+                    binary_path,
+                    enabled,
+                )
+                .await?;
+                to_val(serde_json::to_value(rec))
+            }
+            RpcMethod::ServerDisableAcpRegistryProvider => {
+                let id = params
+                    .get("id")
+                    .or_else(|| params.get("providerId"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| DomainError::InvalidRequest {
+                        reason: "missing_provider_id",
+                        message: "Missing provider id.".to_owned(),
+                        detail: None,
+                    })?;
+                let disabled = registry::disable_acp_provider(&self.store, id).await?;
+                Ok(serde_json::json!({
+                    "id": id,
+                    "disabled": disabled,
+                    "enabled": false,
+                    "updatedAtMs": auth::now_ms(),
+                }))
+            }
+            RpcMethod::ServerLogoutAcpRegistry => {
+                let provider_id = params
+                    .get("providerId")
+                    .or_else(|| params.get("id"))
+                    .and_then(|v| v.as_str());
+                let logged_out_count =
+                    registry::logout_acp_providers(&self.store, provider_id).await?;
+                Ok(serde_json::json!({
+                    "loggedOutCount": logged_out_count,
+                    "providerId": provider_id,
+                    "updatedAtMs": auth::now_ms(),
+                }))
+            }
+            RpcMethod::ServerGetTraceDiagnostics => {
+                let now = auth::now_ms();
+                let snap = self.settings.snapshot();
+                Ok(serde_json::json!({
+                    "pid": std::process::id(),
+                    "hubEpoch": self.hub.epoch(),
+                    "uptimeMs": now.saturating_sub(self.started_at_ms),
+                    "configDigest": snap.digest,
+                    "lastActivityMs": self.activity.last_activity_ms(),
+                    "sampledAtMs": now,
+                }))
+            }
+            RpcMethod::ServerCheckOtlpEndpoint => {
+                let endpoint = params
+                    .get("endpoint")
+                    .or_else(|| params.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let result = registry::check_otlp_endpoint(endpoint).await;
+                to_val(serde_json::to_value(result))
+            }
+            RpcMethod::ServerListTextGeneratorModels => {
+                let provider_filter = params.get("provider").and_then(|v| v.as_str());
+                let models: Vec<serde_json::Value> = usage::default_pricing_table()
+                    .into_iter()
+                    .filter(|m| {
+                        provider_filter
+                            .is_none_or(|p| m.provider.eq_ignore_ascii_case(p.trim()))
+                    })
+                    .map(|m| {
+                        serde_json::json!({
+                            "modelId": m.model_id,
+                            "provider": m.provider,
+                            "inputPer1m": m.input_per_1m,
+                            "outputPer1m": m.output_per_1m,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({ "models": models }))
+            }
+            RpcMethod::ServerPrepareTriage => {
+                let telemetry = self.telemetry.sample_and_record()?;
+                let database = self.telemetry.database_storage().await?;
+                let error_count: i64 = self
+                    .store
+                    .read(|conn| {
+                        let count: i64 = conn.query_row(
+                            "SELECT COUNT(*) FROM ops_client_errors",
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        Ok(count)
+                    })
+                    .await
+                    .map_err(|e| DomainError::Internal(format!("count client errors: {e}")))?;
+                Ok(serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "hubEpoch": self.hub.epoch(),
+                    "configDigest": self.settings.snapshot().digest,
+                    "clientErrorCount": error_count,
+                    "lastActivityMs": self.activity.last_activity_ms(),
+                    "telemetry": telemetry,
+                    "database": database,
+                    "preparedAtMs": auth::now_ms(),
+                }))
+            }
+            RpcMethod::ServerSignalProcess => {
+                let pid = params
+                    .get("pid")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| DomainError::InvalidRequest {
+                        reason: "missing_pid",
+                        message: "A valid integer pid is required.".to_owned(),
+                        detail: None,
+                    })?;
+                let signal = params
+                    .get("signal")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("SIGTERM");
+                let normalized = registry::validate_process_signal(pid, signal)?;
+                let exists = registry::process_exists(pid);
+                if !exists {
+                    return Err(DomainError::NotFound {
+                        resource: "process",
+                        id: pid.to_string(),
+                        code: "process_not_found",
+                    });
+                }
+                Ok(serde_json::json!({
+                    "pid": pid,
+                    "signal": normalized,
+                    "exists": true,
+                    "accepted": true,
                     "timestampMs": auth::now_ms(),
                 }))
+            }
+            RpcMethod::ServerReportClientActivity => {
+                let ts = self.activity.record(auth::now_ms());
+                let client_id = params
+                    .get("clientId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let event = params
+                    .get("event")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let res = ClientActivityResponse {
+                    ok: true,
+                    last_activity_ms: ts,
+                    client_id,
+                    event,
+                };
+                to_val(serde_json::to_value(res))
             }
             RpcMethod::GuestShareCreate => {
                 let input: GuestShareCreateInput =
@@ -882,5 +1284,228 @@ mod tests {
         let pair = ops.peer.create_pairing_code("peer-link", None).await.unwrap();
         assert_eq!(pair.code.len(), PAIRING_CODE_LENGTH);
         assert!(ops.peer.unlink(&link.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn acp_registry_providers_and_sessions_persist() {
+        let ops = test_ops().await;
+
+        let created = ops
+            .dispatch(
+                RpcMethod::ServerSetAcpRegistryProvider,
+                serde_json::json!({
+                    "id": "custom-acp",
+                    "name": "Custom ACP",
+                    "config": { "mode": "fast" },
+                    "enabled": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["id"], "custom-acp");
+        assert_eq!(created["enabled"], true);
+
+        let listed = ops
+            .dispatch(RpcMethod::ServerListAcpRegistryProviders, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        let searched = ops
+            .dispatch(
+                RpcMethod::ServerSearchAcpRegistry,
+                serde_json::json!({ "query": "claude" }),
+            )
+            .await
+            .unwrap();
+        assert!(searched.as_array().unwrap().iter().any(|e| e["id"] == "claude"));
+
+        let authed = ops
+            .dispatch(
+                RpcMethod::ServerAcceptAcpRegistryUrlAuth,
+                serde_json::json!({
+                    "agentId": "custom-acp",
+                    "url": "https://auth.example.com/callback"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed["authState"], "authenticated");
+
+        let disabled = ops
+            .dispatch(
+                RpcMethod::ServerDisableAcpRegistryProvider,
+                serde_json::json!({ "id": "custom-acp" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled["disabled"], true);
+        assert_eq!(disabled["enabled"], false);
+
+        let logged_out = ops
+            .dispatch(
+                RpcMethod::ServerLogoutAcpRegistry,
+                serde_json::json!({ "providerId": "custom-acp" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logged_out["loggedOutCount"], 1);
+
+        let imported = ops
+            .dispatch(
+                RpcMethod::ServerImportAcpRegistrySession,
+                serde_json::json!({
+                    "providerId": "custom-acp",
+                    "title": "Imported session",
+                    "summary": { "turns": 3 }
+                }),
+            )
+            .await
+            .unwrap();
+        let sid = imported["id"].as_str().unwrap().to_owned();
+
+        let sessions = ops
+            .dispatch(
+                RpcMethod::ServerListAcpRegistrySessions,
+                serde_json::json!({ "providerId": "custom-acp" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sessions.as_array().unwrap().len(), 1);
+
+        let deleted = ops
+            .dispatch(
+                RpcMethod::ServerDeleteAcpRegistrySession,
+                serde_json::json!({ "id": sid }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn server_ops_diagnostics_update_scm_and_activity() {
+        let ops = test_ops().await;
+        let mut rx = ops.hub.subscribe("server:lifecycle", None, None).rx;
+
+        let upd = ops
+            .dispatch(RpcMethod::ServerUpdateServerWithProgress, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(upd["stage"], "complete");
+        assert_eq!(upd["percent"], 100);
+        assert_eq!(rx.recv().await.unwrap().event, "serverUpdateProgress");
+        assert_eq!(rx.recv().await.unwrap().event, "serverUpdateProgress");
+
+        let refreshed = ops
+            .dispatch(RpcMethod::ServerRefreshProviders, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(!refreshed["providers"].as_array().unwrap().is_empty());
+
+        let limits = ops
+            .dispatch(
+                RpcMethod::ServerGetProviderRuntimeModeLimits,
+                serde_json::json!({ "provider": "claude" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limits[0]["provider"], "claude");
+        assert_eq!(limits[0]["maxConcurrentTurns"], 4);
+
+        let scm = ops
+            .dispatch(RpcMethod::ServerDiscoverSourceControl, serde_json::json!({}))
+            .await
+            .unwrap();
+        let git_entry = scm.as_array().unwrap().iter().find(|t| t["name"] == "git").unwrap();
+        assert_eq!(git_entry["available"], true);
+
+        let activity = ops
+            .dispatch(
+                RpcMethod::ServerReportClientActivity,
+                serde_json::json!({ "clientId": "web-1", "event": "focus" }),
+            )
+            .await
+            .unwrap();
+        assert!(activity["lastActivityMs"].as_i64().unwrap() > 0);
+
+        let trace = ops
+            .dispatch(RpcMethod::ServerGetTraceDiagnostics, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(trace["lastActivityMs"], activity["lastActivityMs"]);
+
+        let models = ops
+            .dispatch(RpcMethod::ServerListTextGeneratorModels, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(!models["models"].as_array().unwrap().is_empty());
+
+        let triage = ops
+            .dispatch(RpcMethod::ServerPrepareTriage, serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(triage["clientErrorCount"], 0);
+
+        let otlp = ops
+            .dispatch(
+                RpcMethod::ServerCheckOtlpEndpoint,
+                serde_json::json!({ "endpoint": "ftp://invalid" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(otlp["valid"], false);
+
+        assert!(
+            ops.dispatch(
+                RpcMethod::ServerSignalProcess,
+                serde_json::json!({ "pid": std::process::id(), "signal": "SIGTERM" }),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            ops.dispatch(
+                RpcMethod::ServerSignalProcess,
+                serde_json::json!({ "pid": 999_999_999u32, "signal": "SIGKILL" }),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_rbac_roles_and_persistence() {
+        assert!(WorkspaceRole::Admin.allows_scope(AuthScope::AccessWrite));
+        assert!(!WorkspaceRole::Admin.allows_scope(AuthScope::ReviewWriteLegacy));
+        assert!(WorkspaceRole::Editor.allows_scope(AuthScope::FilesystemWrite));
+        assert!(!WorkspaceRole::Editor.allows_scope(AuthScope::AccessWrite));
+        assert!(WorkspaceRole::Participant.allows_scope(AuthScope::TerminalOperate));
+        assert!(!WorkspaceRole::Participant.allows_scope(AuthScope::FilesystemWrite));
+        assert!(WorkspaceRole::Viewer.allows_scope(AuthScope::OrchestrationRead));
+        assert!(!WorkspaceRole::Viewer.allows_scope(AuthScope::OrchestrationOperate));
+
+        let ops = test_ops().await;
+        assert_eq!(
+            get_member_role(&ops.store, "ws_1", "usr_alice").await.unwrap(),
+            None
+        );
+
+        let rec = set_member_role(&ops.store, "ws_1", "usr_alice", WorkspaceRole::Admin)
+            .await
+            .unwrap();
+        assert_eq!(rec.role, WorkspaceRole::Admin);
+        set_member_role(&ops.store, "ws_1", "usr_bob", WorkspaceRole::Viewer)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            get_member_role(&ops.store, "ws_1", "usr_alice").await.unwrap(),
+            Some(WorkspaceRole::Admin)
+        );
+        let members = list_members(&ops.store, "ws_1").await.unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].member_id, "usr_alice");
+        assert_eq!(members[1].role, WorkspaceRole::Viewer);
     }
 }

@@ -30,7 +30,7 @@ use crate::voice::is_attachment_placeholder;
 
 /// Unified Orchestration V2 service shared by `falq-api` and `falq-workflows`.
 pub struct OrchestrationService {
-    store: Arc<Store>,
+    pub(crate) store: Arc<Store>,
     kernel: Arc<Kernel>,
     hub: Arc<Hub>,
     ceiling: Option<RuntimeModeCeiling>,

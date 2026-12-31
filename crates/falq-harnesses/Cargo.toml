@@ -17,6 +17,7 @@ falq-types.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 notify-debouncer-mini = "0.5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

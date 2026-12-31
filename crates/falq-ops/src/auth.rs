@@ -5,10 +5,12 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use falq_store::Store;
 use falq_types::{AuthScope, DomainError};
 use moka::future::Cache;
 use rand::RngCore as _;
@@ -506,6 +508,248 @@ impl AuthManager {
             jwk_thumbprint,
         })
     }
+}
+
+/// Pi Roam workspace/thread role-based access control levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceRole {
+    Admin,
+    Editor,
+    Participant,
+    Viewer,
+}
+
+impl WorkspaceRole {
+    /// Returns the canonical lowercase role string persisted in SQLite.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Editor => "editor",
+            Self::Participant => "participant",
+            Self::Viewer => "viewer",
+        }
+    }
+
+    /// Parses a persisted role string (case-insensitive).
+    #[must_use]
+    pub fn from_role_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "admin" => Some(Self::Admin),
+            "editor" => Some(Self::Editor),
+            "participant" => Some(Self::Participant),
+            "viewer" => Some(Self::Viewer),
+            _ => None,
+        }
+    }
+
+    /// Exhaustively checks whether this role allows the requested [`AuthScope`].
+    #[must_use]
+    pub const fn allows_scope(&self, scope: AuthScope) -> bool {
+        match (self, scope) {
+            (_, AuthScope::ReviewWriteLegacy) => false,
+            (
+                Self::Admin,
+                AuthScope::OrchestrationRead
+                | AuthScope::OrchestrationOperate
+                | AuthScope::SettingsWrite
+                | AuthScope::ProvidersManage
+                | AuthScope::EnvironmentMaintain
+                | AuthScope::PreviewOperate
+                | AuthScope::DiagnosticsRead
+                | AuthScope::TerminalRead
+                | AuthScope::TerminalOperate
+                | AuthScope::FilesystemRead
+                | AuthScope::FilesystemWrite
+                | AuthScope::SourceControlWrite
+                | AuthScope::AccessRead
+                | AuthScope::AccessWrite
+                | AuthScope::RelayRead
+                | AuthScope::RelayWrite
+                | AuthScope::RelayConfigureAdmin,
+            ) => true,
+            (
+                Self::Editor,
+                AuthScope::OrchestrationRead
+                | AuthScope::OrchestrationOperate
+                | AuthScope::SettingsWrite
+                | AuthScope::ProvidersManage
+                | AuthScope::PreviewOperate
+                | AuthScope::DiagnosticsRead
+                | AuthScope::TerminalRead
+                | AuthScope::TerminalOperate
+                | AuthScope::FilesystemRead
+                | AuthScope::FilesystemWrite
+                | AuthScope::SourceControlWrite
+                | AuthScope::AccessRead
+                | AuthScope::RelayRead
+                | AuthScope::RelayWrite,
+            ) => true,
+            (
+                Self::Editor,
+                AuthScope::EnvironmentMaintain
+                | AuthScope::AccessWrite
+                | AuthScope::RelayConfigureAdmin,
+            ) => false,
+            (
+                Self::Participant,
+                AuthScope::OrchestrationRead
+                | AuthScope::OrchestrationOperate
+                | AuthScope::PreviewOperate
+                | AuthScope::DiagnosticsRead
+                | AuthScope::TerminalRead
+                | AuthScope::TerminalOperate
+                | AuthScope::FilesystemRead
+                | AuthScope::AccessRead
+                | AuthScope::RelayRead,
+            ) => true,
+            (
+                Self::Participant,
+                AuthScope::SettingsWrite
+                | AuthScope::ProvidersManage
+                | AuthScope::EnvironmentMaintain
+                | AuthScope::FilesystemWrite
+                | AuthScope::SourceControlWrite
+                | AuthScope::AccessWrite
+                | AuthScope::RelayWrite
+                | AuthScope::RelayConfigureAdmin,
+            ) => false,
+            (
+                Self::Viewer,
+                AuthScope::OrchestrationRead
+                | AuthScope::DiagnosticsRead
+                | AuthScope::TerminalRead
+                | AuthScope::FilesystemRead
+                | AuthScope::AccessRead
+                | AuthScope::RelayRead,
+            ) => true,
+            (
+                Self::Viewer,
+                AuthScope::OrchestrationOperate
+                | AuthScope::SettingsWrite
+                | AuthScope::ProvidersManage
+                | AuthScope::EnvironmentMaintain
+                | AuthScope::PreviewOperate
+                | AuthScope::TerminalOperate
+                | AuthScope::FilesystemWrite
+                | AuthScope::SourceControlWrite
+                | AuthScope::AccessWrite
+                | AuthScope::RelayWrite
+                | AuthScope::RelayConfigureAdmin,
+            ) => false,
+        }
+    }
+}
+
+/// Persisted workspace RBAC membership record (`ops_workspace_members`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMemberRecord {
+    pub workspace_id: String,
+    pub member_id: String,
+    pub role: WorkspaceRole,
+    pub updated_at_ms: i64,
+}
+
+/// Assigns or updates a member's [`WorkspaceRole`] in SQLite.
+pub async fn set_member_role(
+    store: &Arc<Store>,
+    workspace_id: &str,
+    member_id: &str,
+    role: WorkspaceRole,
+) -> Result<WorkspaceMemberRecord, DomainError> {
+    let ws = workspace_id.trim();
+    let member = member_id.trim();
+    if ws.is_empty() || member.is_empty() {
+        return Err(DomainError::InvalidRequest {
+            reason: "invalid_workspace_member",
+            message: "workspaceId and memberId are required.".to_owned(),
+            detail: None,
+        });
+    }
+    let now = now_ms();
+    let ws_s = ws.to_owned();
+    let member_s = member.to_owned();
+    let role_s = role.as_str().to_owned();
+    store
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO ops_workspace_members (workspace_id, member_id, role, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(workspace_id, member_id) DO UPDATE SET
+                   role = excluded.role,
+                   updated_at_ms = excluded.updated_at_ms",
+                rusqlite::params![ws_s, member_s, role_s, now],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| DomainError::Internal(format!("set member role: {e}")))?;
+
+    Ok(WorkspaceMemberRecord {
+        workspace_id: ws.to_owned(),
+        member_id: member.to_owned(),
+        role,
+        updated_at_ms: now,
+    })
+}
+
+/// Fetches a member's [`WorkspaceRole`] from SQLite, if assigned.
+pub async fn get_member_role(
+    store: &Arc<Store>,
+    workspace_id: &str,
+    member_id: &str,
+) -> Result<Option<WorkspaceRole>, DomainError> {
+    let ws_s = workspace_id.trim().to_owned();
+    let member_s = member_id.trim().to_owned();
+    store
+        .read(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT role FROM ops_workspace_members WHERE workspace_id = ?1 AND member_id = ?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![ws_s, member_s])?;
+            if let Some(row) = rows.next()? {
+                let role_str: String = row.get(0)?;
+                Ok(WorkspaceRole::from_role_str(&role_str))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| DomainError::Internal(format!("get member role: {e}")))
+}
+
+/// Lists all RBAC memberships for a workspace ordered by member ID.
+pub async fn list_members(
+    store: &Arc<Store>,
+    workspace_id: &str,
+) -> Result<Vec<WorkspaceMemberRecord>, DomainError> {
+    let ws_s = workspace_id.trim().to_owned();
+    store
+        .read(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT workspace_id, member_id, role, updated_at_ms
+                 FROM ops_workspace_members
+                 WHERE workspace_id = ?1
+                 ORDER BY member_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([ws_s], |r| {
+                    let role_str: String = r.get(2)?;
+                    let role = WorkspaceRole::from_role_str(&role_str).unwrap_or(WorkspaceRole::Viewer);
+                    Ok(WorkspaceMemberRecord {
+                        workspace_id: r.get(0)?,
+                        member_id: r.get(1)?,
+                        role,
+                        updated_at_ms: r.get(3)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .await
+        .map_err(|e| DomainError::Internal(format!("list workspace members: {e}")))
 }
 
 pub(crate) fn now_ms() -> i64 {

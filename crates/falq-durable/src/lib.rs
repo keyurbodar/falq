@@ -8,8 +8,10 @@
 //! - Durable In-Turn Background Tasks (`task-N`) & Zero-RAM In-Turn Schedules
 
 pub mod bg_tasks;
+pub mod leases;
 
 pub use bg_tasks::{BgTaskRecord, InTurnScheduleRecord, InTurnScheduleSpec};
+pub use leases::{FileGuard, LeaseError, LeaseMode, WorkspaceLease, WorkspaceLeaseManager};
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -27,7 +29,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumString};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 
 /// Canonical durable run lifecycle status.
@@ -225,6 +227,7 @@ pub struct Kernel {
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     objects: LockFreeMap<Arc<str>, Weak<Mutex<()>>>,
     comp_handlers: RwLock<HashMap<String, CompensationFn>>,
+    timer_notify: Arc<Notify>,
 }
 
 impl std::fmt::Debug for Kernel {
@@ -251,11 +254,17 @@ impl Kernel {
             clock,
             objects: LockFreeMap::new(),
             comp_handlers: RwLock::new(HashMap::new()),
+            timer_notify: Arc::new(Notify::new()),
         })
     }
 
     fn now_ms(&self) -> i64 {
         (self.clock)()
+    }
+
+    /// Wakes the event-driven timer recovery loop immediately.
+    pub fn notify_timers(&self) {
+        self.timer_notify.notify_one();
     }
 
     /// Registers a named LIFO saga compensation handler.
@@ -688,6 +697,7 @@ impl Kernel {
                 Ok(())
             })
             .await?;
+        self.timer_notify.notify_one();
         Err(DurableError::Suspended)
     }
 
@@ -1356,6 +1366,21 @@ impl Kernel {
         Ok(counts)
     }
 
+    /// Returns the earliest unfired durable timer timestamp (`MIN(wake_at_ms)`), if any.
+    pub async fn next_due_at_ms(&self) -> Result<Option<i64>, DurableError> {
+        let next = self
+            .store
+            .read(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT MIN(wake_at_ms) FROM durable_timers WHERE fired = 0",
+                )?;
+                let val: Option<i64> = stmt.query_row([], |r| r.get(0))?;
+                Ok(val)
+            })
+            .await?;
+        Ok(next)
+    }
+
     /// Fires all due zero-RAM timers (`wake_at_ms <= now`), transitions waiting runs to `running`,
     /// and returns the woken `run_id`s.
     pub async fn poll_due_timers(&self) -> Result<Vec<String>, DurableError> {
@@ -1441,11 +1466,13 @@ impl Kernel {
         Ok(resumable)
     }
 
-    /// Spawns the single lightweight background timer & early-signal sweeper task.
+    /// Spawns the event-driven, zero-polling background timer & early-signal recovery task.
+    /// Uses `timer_notify` + `tokio::time::sleep_until` to the earliest `next_due_at_ms` from SQLite
+    /// (0% CPU when idle, instant wakeup when a new earlier timer is inserted).
     /// Shuts down cleanly when `shutdown` is cancelled.
     pub fn spawn_recovery_loop<F>(
         self: &Arc<Self>,
-        poll_interval: Duration,
+        _poll_interval: Duration,
         shutdown: CancellationToken,
         on_wake: F,
     ) -> tokio::task::JoinHandle<()>
@@ -1454,20 +1481,46 @@ impl Kernel {
     {
         let kernel = Arc::clone(self);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(poll_interval.max(Duration::from_millis(50)));
-            let mut ticks = 0u64;
+            let mut wakes = 0u64;
             loop {
-                tokio::select! {
-                    () = shutdown.cancelled() => break,
-                    _ = ticker.tick() => {
-                        if let Ok(woken) = kernel.poll_due_timers().await {
-                            for run_id in woken {
-                                on_wake(run_id);
-                            }
-                        }
-                        ticks = ticks.wrapping_add(1);
-                        if ticks.is_multiple_of(60) {
+                // Fire any timers already due before computing the next sleep deadline.
+                if let Ok(woken) = kernel.poll_due_timers().await {
+                    let count = woken.len() as u64;
+                    for run_id in woken {
+                        on_wake(run_id);
+                    }
+                    if count > 0 {
+                        wakes = wakes.wrapping_add(count);
+                        if wakes.is_multiple_of(60) {
                             let _ = kernel.prune_expired_early_signals().await;
+                        }
+                    }
+                }
+
+                // Register notification BEFORE querying SQLite so we never miss a concurrent insert.
+                let notified = kernel.timer_notify.notified();
+                tokio::pin!(notified);
+
+                let next_due = kernel.next_due_at_ms().await.ok().flatten();
+                match next_due {
+                    Some(wake_ms) => {
+                        let now_ms = kernel.now_ms();
+                        if wake_ms <= now_ms {
+                            continue;
+                        }
+                        let wait = Duration::from_millis((wake_ms - now_ms) as u64);
+                        let deadline = tokio::time::Instant::now() + wait;
+                        tokio::select! {
+                            () = shutdown.cancelled() => break,
+                            () = &mut notified => continue,
+                            () = tokio::time::sleep_until(deadline) => {}
+                        }
+                    }
+                    None => {
+                        // Zero-CPU idle wait until shutdown or a new durable timer is scheduled.
+                        tokio::select! {
+                            () = shutdown.cancelled() => break,
+                            () = &mut notified => continue,
                         }
                     }
                 }

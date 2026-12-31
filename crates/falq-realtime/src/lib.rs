@@ -1,6 +1,7 @@
 //! Layer 1 Realtime Engine (`yawc` WS + `(epoch, offset)` recovery ring + `eyeball-im` `RowSplice` + `quinn` QUIC).
 
 pub mod pack;
+pub mod presence;
 pub mod tunnel;
 pub mod ws;
 
@@ -15,6 +16,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 pub use pack::{EventFrame, PACK_FRAME_MAGIC, RowSplice, decode_packed_frame, encode_packed_frame};
+pub use presence::{PresenceHub, PresenceMember, PresenceStatus};
 
 /// Canonical WebSocket subprotocol matching `socket.ts`.
 pub const FALQ_SOCKET_PROTOCOL: &str = "falq.v1";

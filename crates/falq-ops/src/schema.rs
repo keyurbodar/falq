@@ -135,18 +135,33 @@ CREATE TABLE IF NOT EXISTS ops_peer_requests (
     FOREIGN KEY (link_id) REFERENCES ops_peer_links(id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS ops_acp_registry_providers (
+CREATE TABLE IF NOT EXISTS ops_acp_providers (
     id TEXT PRIMARY KEY,
-    config_json TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    config_json TEXT NOT NULL DEFAULT '{}',
+    auth_state TEXT NOT NULL DEFAULT 'signed_out',
+    binary_path TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     updated_at_ms INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS ops_acp_registry_sessions (
+CREATE TABLE IF NOT EXISTS ops_acp_sessions (
     id TEXT PRIMARY KEY,
     provider_id TEXT NOT NULL,
-    summary_json TEXT NOT NULL,
+    title TEXT,
+    summary_json TEXT NOT NULL DEFAULT '{}',
     created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ops_acp_sessions_provider
+    ON ops_acp_sessions (provider_id, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS ops_workspace_members (
+    workspace_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, member_id)
 );
 "#;
 

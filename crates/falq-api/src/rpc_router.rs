@@ -1644,13 +1644,48 @@ pub async fn dispatch_rpc(
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("proj_{}", CommandId::generate()));
             let name = opt_str(&params, "name").unwrap_or("Scratch Project").to_owned();
-            let workspace_root = opt_str(&params, "workspaceRoot")
-                .or_else(|| opt_str(&params, "root"))
-                .unwrap_or(".")
-                .to_owned();
+            let raw_root = opt_str(&params, "workspaceRoot").or_else(|| opt_str(&params, "root"));
+            let default_branch = opt_str(&params, "defaultBranch").map(str::to_owned);
             let is_scratch = matches!(method, RpcMethod::ProjectsEnsureScratch)
                 || opt_bool(&params, "isScratch").unwrap_or(false);
-            let default_branch = opt_str(&params, "defaultBranch").map(str::to_owned);
+
+            let workspace_root = if matches!(method, RpcMethod::ProjectsEnsureScratch) {
+                match raw_root {
+                    Some(r) if !r.trim().is_empty() && r.trim() != "." => {
+                        let p = Path::new(r.trim());
+                        std::fs::create_dir_all(p).map_err(|e| {
+                            DomainError::Internal(format!("create scratch directory: {e}"))
+                        })?;
+                        r.trim().to_owned()
+                    }
+                    _ => {
+                        let base = std::env::var_os("HOME")
+                            .map(|h| std::path::PathBuf::from(h).join(".falq").join("scratch"))
+                            .unwrap_or_else(|| std::env::temp_dir().join("falq-scratch"));
+                        let dir = base.join(&id);
+                        std::fs::create_dir_all(&dir).map_err(|e| {
+                            DomainError::Internal(format!("create scratch directory: {e}"))
+                        })?;
+                        dir.to_string_lossy().into_owned()
+                    }
+                }
+            } else if matches!(method, RpcMethod::ProjectsCreateNew) {
+                let ws = raw_root.unwrap_or(".").trim().to_owned();
+                if !ws.is_empty() && ws != "." {
+                    let dir = Path::new(&ws);
+                    std::fs::create_dir_all(dir).map_err(|e| {
+                        DomainError::Internal(format!("create project directory: {e}"))
+                    })?;
+                    if opt_bool(&params, "initGit").unwrap_or(true) && !dir.join(".git").exists() {
+                        falq_scm::git::git_init(dir, default_branch.as_deref())
+                            .await
+                            .map_err(scm_err)?;
+                    }
+                }
+                ws
+            } else {
+                raw_root.unwrap_or(".").to_owned()
+            };
             let now = falq_scm::types::now_ms();
             state
                 .scm

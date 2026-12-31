@@ -8,6 +8,7 @@
 
 pub mod blobs;
 pub mod cache;
+pub mod onepassword;
 pub mod vault;
 
 use std::fmt;
@@ -23,6 +24,10 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use blobs::{BlobMeta, BlobStore};
 pub use cache::{CacheStore, DocPreviewEntry, ETagEntry, HostTelemetryBucket, HostTelemetrySample};
+pub use onepassword::{
+    DEFAULT_OP_TIMEOUT, OpSecretRef, parse_op_uri, resolve_op_secret, resolve_op_secret_cached,
+    resolve_op_secret_with_timeout,
+};
 pub use vault::Vault;
 
 /// T3 Code `DatabaseStorage.ts` compaction recommendation threshold (1 GiB).

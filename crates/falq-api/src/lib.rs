@@ -25,8 +25,8 @@ use falq_durable::Kernel;
 use falq_harnesses::HarnessService;
 use falq_ops::{OpsService, ServerAuthPolicy};
 use falq_orchestration::OrchestrationService;
-use falq_realtime::Hub;
 use falq_realtime::ws::{WsQuery, WsRpcDispatchFn, ws_upgrade_with_rpc};
+use falq_realtime::{Hub, PresenceHub};
 use falq_runtime_io::RuntimeIo;
 use falq_scm::ScmService;
 use falq_store::Store;
@@ -49,6 +49,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub kernel: Arc<Kernel>,
     pub hub: Arc<Hub>,
+    pub presence: Arc<PresenceHub>,
     pub harnesses: Arc<HarnessService>,
     pub orchestration: Arc<OrchestrationService>,
     pub scm: Arc<ScmService>,
@@ -71,6 +72,7 @@ impl AppState {
     pub async fn init(store: Arc<Store>) -> Result<Arc<Self>, DomainError> {
         let kernel = Kernel::new(Arc::clone(&store));
         let hub = Hub::new();
+        let presence = PresenceHub::new();
 
         falq_orchestration::init_schema(&store)
             .await
@@ -120,6 +122,7 @@ impl AppState {
             store,
             kernel,
             hub,
+            presence,
             harnesses,
             orchestration,
             scm,
@@ -172,6 +175,36 @@ pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>
         .route("/api/v1/blobs/{id}/raw", get(blob_download_handler))
         .route("/api/auth/websocket-ticket", post(ws_ticket_default_handler))
         .route("/api/auth/websocket-ticket/{use_kind}", post(ws_ticket_handler))
+        .route(
+            "/api/auth/session",
+            get(auth_session_get_handler)
+                .post(auth_session_post_handler)
+                .delete(auth_session_delete_handler),
+        )
+        .route(
+            "/api/v1/auth/session",
+            get(auth_session_get_handler)
+                .post(auth_session_post_handler)
+                .delete(auth_session_delete_handler),
+        )
+        .route(
+            "/api/v1/projects/directory-status",
+            get(directory_status_handler),
+        )
+        .route(
+            "/api/v1/projects/recover-directory",
+            post(recover_directory_handler),
+        )
+        .route("/api/v1/workspace/raw", get(workspace_raw_handler))
+        .route("/api/preview-stream", get(preview_stream_handler))
+        .route("/api/preview/tunnel", get(preview_tunnel_handler))
+        .route("/api/event-log/events", post(event_log_events_handler))
+        .route(
+            "/api/observability/v1/traces",
+            post(observability_traces_handler),
+        )
+        .route("/api/device-hub", get(device_hub_handler))
+        .route("/api/accessibility", get(accessibility_handler))
         .route("/api/guest/{share_id}/render", get(guest_render_handler))
         .route("/api/v1/guest/{share_id}/render", get(guest_render_handler))
         .with_state(state);
@@ -391,6 +424,324 @@ async fn guest_render_handler(
     }
 }
 
+fn build_local_session_json(state: &AppState) -> Value {
+    let policy = state.ops.auth.policy();
+    let snapshot = falq_ops::auth::build_access_snapshot(
+        true,
+        Some("local-session".to_owned()),
+        policy.allowed_scopes.clone(),
+        None,
+        None,
+    );
+    json!({
+        "ok": true,
+        "authenticated": snapshot.authenticated,
+        "sessionMethod": "loopback-local",
+        "role": "owner",
+        "subject": snapshot.subject,
+        "scopes": snapshot.scopes,
+        "permissions": snapshot.permissions,
+        "auth": {
+            "requireAuth": policy.require_auth,
+            "requireCsrf": policy.require_csrf,
+            "requireDpop": policy.require_dpop,
+            "allowLoopbackBypass": policy.allow_loopback_bypass,
+        },
+    })
+}
+
+async fn auth_session_get_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(build_local_session_json(&state))
+}
+
+async fn auth_session_post_handler(State(state): State<Arc<AppState>>, _body: Bytes) -> Json<Value> {
+    Json(build_local_session_json(&state))
+}
+
+async fn auth_session_delete_handler() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "authenticated": false,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectoryStatusQuery {
+    path: String,
+}
+
+async fn directory_status_handler(Query(query): Query<DirectoryStatusQuery>) -> Json<Value> {
+    let trimmed = query.path.trim();
+    let p = std::path::Path::new(trimmed);
+    let exists = !trimmed.is_empty() && p.is_dir();
+    let is_git_repo = exists && p.join(".git").exists();
+    Json(json!({
+        "exists": exists,
+        "missing": !exists,
+        "path": trimmed,
+        "isGitRepo": is_git_repo,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoverDirectoryBody {
+    action: String,
+    path: String,
+    #[serde(alias = "new_path")]
+    new_path: Option<String>,
+    #[serde(alias = "init_git")]
+    init_git: Option<bool>,
+}
+
+async fn recover_directory_handler(Json(body): Json<RecoverDirectoryBody>) -> Response {
+    match body.action.as_str() {
+        "recreate" => {
+            let trimmed = body.path.trim();
+            if trimmed.is_empty() {
+                return domain_error_response(&DomainError::InvalidRequest {
+                    reason: "invalid_path",
+                    message: "path is required".to_owned(),
+                    detail: None,
+                });
+            }
+            let target = std::path::Path::new(trimmed);
+            if let Err(e) = std::fs::create_dir_all(target) {
+                return domain_error_response(&DomainError::Internal(format!(
+                    "failed to recreate directory: {e}"
+                )));
+            }
+            if body.init_git.unwrap_or(false)
+                && !target.join(".git").exists()
+                && let Err(e) = falq_scm::git::git_init(target, None).await
+            {
+                return domain_error_response(&DomainError::Internal(format!(
+                    "failed to initialize git repository: {e}"
+                )));
+            }
+            let is_git_repo = target.join(".git").exists();
+            Json(json!({
+                "ok": true,
+                "action": "recreate",
+                "path": trimmed,
+                "isGitRepo": is_git_repo,
+            }))
+            .into_response()
+        }
+        "relocate" => {
+            let Some(new_path) = body.new_path.as_deref().map(str::trim) else {
+                return domain_error_response(&DomainError::InvalidRequest {
+                    reason: "missing_new_path",
+                    message: "newPath is required for relocate".to_owned(),
+                    detail: None,
+                });
+            };
+            if new_path.is_empty() || !std::path::Path::new(new_path).is_dir() {
+                return domain_error_response(&DomainError::NotFound {
+                    resource: "directory",
+                    id: new_path.to_owned(),
+                    code: "directory_not_found",
+                });
+            }
+            Json(json!({
+                "ok": true,
+                "action": "relocate",
+                "path": new_path,
+                "newPath": new_path,
+                "new_path": new_path,
+            }))
+            .into_response()
+        }
+        other => domain_error_response(&DomainError::InvalidRequest {
+            reason: "invalid_action",
+            message: format!("unsupported directory recovery action: {other}"),
+            detail: None,
+        }),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceRawQuery {
+    root: String,
+    path: String,
+}
+
+fn guess_content_type(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js" | "mjs" | "cjs") => "text/javascript; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("wasm") => "application/wasm",
+        Some("pdf") => "application/pdf",
+        Some("txt" | "md" | "rs" | "ts" | "tsx" | "toml" | "yaml" | "yml" | "sh") => {
+            "text/plain; charset=utf-8"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
+fn compute_etag_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("\"{hash:016x}-{}\"", bytes.len())
+}
+
+async fn workspace_raw_handler(
+    Query(query): Query<WorkspaceRawQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let root = query.root.trim();
+    let rel = query.path.trim();
+    if root.is_empty() || rel.is_empty() {
+        return domain_error_response(&DomainError::InvalidRequest {
+            reason: "invalid_workspace_path",
+            message: "root and path query parameters are required".to_owned(),
+            detail: None,
+        });
+    }
+
+    let rel_path = std::path::Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return domain_error_response(&DomainError::Forbidden {
+            code: "path_traversal_denied",
+            reason: "path_traversal",
+            message: "workspace raw path must be relative and within root".to_owned(),
+        });
+    }
+
+    let root_path = std::path::Path::new(root);
+    let Ok(canon_root) = std::fs::canonicalize(root_path) else {
+        return domain_error_response(&DomainError::NotFound {
+            resource: "workspace_root",
+            id: root.to_owned(),
+            code: "workspace_root_not_found",
+        });
+    };
+
+    let candidate = canon_root.join(rel_path);
+    let Ok(canon_target) = std::fs::canonicalize(&candidate) else {
+        return domain_error_response(&DomainError::NotFound {
+            resource: "workspace_file",
+            id: rel.to_owned(),
+            code: "workspace_file_not_found",
+        });
+    };
+
+    if !canon_target.starts_with(&canon_root) {
+        return domain_error_response(&DomainError::Forbidden {
+            code: "path_traversal_denied",
+            reason: "path_escape",
+            message: "resolved path escapes workspace root".to_owned(),
+        });
+    }
+
+    if !canon_target.is_file() {
+        return domain_error_response(&DomainError::NotFound {
+            resource: "workspace_file",
+            id: rel.to_owned(),
+            code: "workspace_file_not_found",
+        });
+    }
+
+    match tokio::fs::read(&canon_target).await {
+        Ok(data) => {
+            let etag = compute_etag_hex(&data);
+            if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                && inm.trim() == etag
+            {
+                return StatusCode::NOT_MODIFIED.into_response();
+            }
+            let content_type = guess_content_type(&canon_target);
+            let mut resp = (StatusCode::OK, data).into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            if let Ok(et) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(header::ETAG, et);
+            }
+            resp
+        }
+        Err(e) => domain_error_response(&DomainError::Internal(format!(
+            "failed to read workspace file: {e}"
+        ))),
+    }
+}
+
+async fn preview_stream_handler(State(state): State<Arc<AppState>>) -> Response {
+    match state.runtime_io.previews.list(None).await {
+        Ok(list) => Json(json!({
+            "ok": true,
+            "epoch": state.hub.epoch(),
+            "previews": list,
+        }))
+        .into_response(),
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+async fn preview_tunnel_handler(State(state): State<Arc<AppState>>) -> Response {
+    match state.runtime_io.previews.list(None).await {
+        Ok(list) => Json(json!({
+            "ok": true,
+            "epoch": state.hub.epoch(),
+            "tunnel": "local",
+            "previews": list,
+        }))
+        .into_response(),
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+async fn event_log_events_handler(body: Bytes) -> (StatusCode, Json<Value>) {
+    tracing::debug!(bytes = body.len(), "accepted client event log payload");
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true })))
+}
+
+async fn observability_traces_handler(body: Bytes) -> (StatusCode, Json<Value>) {
+    tracing::debug!(bytes = body.len(), "accepted client trace payload");
+    (StatusCode::ACCEPTED, Json(json!({ "ok": true })))
+}
+
+async fn device_hub_handler(State(state): State<Arc<AppState>>) -> Response {
+    match state.runtime_io.devices.list() {
+        Ok(devices) => Json(json!({
+            "ok": true,
+            "devices": devices,
+        }))
+        .into_response(),
+        Err(err) => domain_error_response(&err),
+    }
+}
+
+async fn accessibility_handler() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "supported": true,
+    }))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -468,5 +819,235 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dl_304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn web_http_routes_directory_recovery_raw_and_telemetry() {
+        let store = Store::open(StoreOptions::default()).unwrap();
+        let state = AppState::init(store).await.unwrap();
+        let app = build_router(state);
+
+        // 1. Directory status detects missing dir -> recover (recreate) creates it -> exists: true
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_dir = tmp.path().join("recovered-proj");
+        let missing_str = missing_dir.to_string_lossy().into_owned();
+        let encoded = missing_str.replace('/', "%2F");
+
+        let status_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/projects/directory-status?path={encoded}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_before.status(), StatusCode::OK);
+        let bytes_before = axum::body::to_bytes(status_before.into_body(), 16_384)
+            .await
+            .unwrap();
+        let json_before: Value = serde_json::from_slice(&bytes_before).unwrap();
+        assert_eq!(json_before["exists"], false);
+        assert_eq!(json_before["missing"], true);
+
+        let recover_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/projects/recover-directory")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "action": "recreate", "path": missing_str }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recover_resp.status(), StatusCode::OK);
+        assert!(missing_dir.is_dir());
+
+        let status_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/projects/directory-status?path={encoded}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_after.status(), StatusCode::OK);
+        let bytes_after = axum::body::to_bytes(status_after.into_body(), 16_384)
+            .await
+            .unwrap();
+        let json_after: Value = serde_json::from_slice(&bytes_after).unwrap();
+        assert_eq!(json_after["exists"], true);
+        assert_eq!(json_after["missing"], false);
+
+        // 2. Auth session GET / POST / DELETE
+        let sess_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sess_get.status(), StatusCode::OK);
+        let sess_bytes = axum::body::to_bytes(sess_get.into_body(), 65_536)
+            .await
+            .unwrap();
+        let sess_json: Value = serde_json::from_slice(&sess_bytes).unwrap();
+        assert_eq!(sess_json["authenticated"], true);
+
+        let sess_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/auth/session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sess_del.status(), StatusCode::OK);
+
+        // 3. Workspace raw serves file with Content-Type & ETag, and rejects .. traversal
+        let sample_file = tmp.path().join("hello.txt");
+        std::fs::write(&sample_file, "hello workspace raw").unwrap();
+        let root_enc = tmp.path().to_string_lossy().replace('/', "%2F");
+
+        let raw_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/workspace/raw?root={root_enc}&path=hello.txt"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw_ok.status(), StatusCode::OK);
+        assert!(raw_ok.headers().contains_key(header::ETAG));
+        assert!(raw_ok.headers().contains_key(header::CONTENT_TYPE));
+
+        let raw_traversal = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/workspace/raw?root={root_enc}&path=..%2Fetc%2Fpasswd"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(raw_traversal.status(), StatusCode::FORBIDDEN);
+
+        // 4. Event log & observability traces return 202 Accepted
+        let ev_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/event-log/events")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"events":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ev_resp.status(), StatusCode::ACCEPTED);
+
+        let tr_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/observability/v1/traces")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"resourceSpans":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tr_resp.status(), StatusCode::ACCEPTED);
+
+        // 5. Device hub, accessibility, preview-stream, preview/tunnel
+        for uri in [
+            "/api/device-hub",
+            "/api/accessibility",
+            "/api/preview-stream",
+            "/api/preview/tunnel",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed route {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn projects_ensure_scratch_and_create_new_are_disk_real() {
+        let store = Store::open(StoreOptions::default()).unwrap();
+        let state = AppState::init(store).await.unwrap();
+        let app = build_router(state);
+
+        // ProjectsEnsureScratch creates a real directory on disk when root is omitted
+        let scratch_req = Request::builder()
+            .method("POST")
+            .uri("/api/rpc")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "method": "projects.ensureScratch",
+                    "params": { "id": format!("scratch_test_{}", uuid::Uuid::new_v4()) },
+                    "id": 10
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let scratch_resp = app.clone().oneshot(scratch_req).await.unwrap();
+        assert_eq!(scratch_resp.status(), StatusCode::OK);
+        let scratch_bytes = axum::body::to_bytes(scratch_resp.into_body(), 16_384)
+            .await
+            .unwrap();
+        let scratch_json: Value = serde_json::from_slice(&scratch_bytes).unwrap();
+        let scratch_path = scratch_json["result"]["workspaceRoot"].as_str().unwrap();
+        assert_ne!(scratch_path, ".");
+        assert!(std::path::Path::new(scratch_path).is_dir());
+        let _ = std::fs::remove_dir_all(scratch_path);
+
+        // ProjectsCreateNew creates a real directory + initializes git repo
+        let tmp = tempfile::tempdir().unwrap();
+        let new_proj = tmp.path().join("disk-proj");
+        let new_proj_str = new_proj.to_string_lossy().into_owned();
+        let create_req = Request::builder()
+            .method("POST")
+            .uri("/api/rpc")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "method": "projects.createNew",
+                    "params": { "name": "Disk Proj", "workspaceRoot": new_proj_str },
+                    "id": 11
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let create_resp = app.clone().oneshot(create_req).await.unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        assert!(new_proj.is_dir());
+        assert!(new_proj.join(".git").exists());
     }
 }

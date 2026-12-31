@@ -148,6 +148,26 @@ pub fn default_models_for(driver: ProviderDriverKind) -> Vec<ModelDescriptor> {
             supports_fast_mode: false,
             is_default: true,
         }],
+        ProviderDriverKind::Muse => vec![ModelDescriptor {
+            id: "muse-default".to_owned(),
+            name: "Muse Default".to_owned(),
+            driver,
+            context_window: 200_000,
+            supports_thinking: true,
+            supports_effort: true,
+            supports_fast_mode: false,
+            is_default: true,
+        }],
+        ProviderDriverKind::Fx => vec![ModelDescriptor {
+            id: "fx-default".to_owned(),
+            name: "Fx Default".to_owned(),
+            driver,
+            context_window: 200_000,
+            supports_thinking: true,
+            supports_effort: true,
+            supports_fast_mode: false,
+            is_default: true,
+        }],
     }
 }
 
@@ -165,6 +185,8 @@ pub fn evaluate_compatibility(
         ProviderDriverKind::Pi => ">=0.84.3",
         ProviderDriverKind::Cursor => ">=2026.05.09",
         ProviderDriverKind::Acp => ">=1.5.1",
+        ProviderDriverKind::Muse => ">=0.1.0",
+        ProviderDriverKind::Fx => ">=0.1.0",
     };
     let status = if version.is_some() {
         CompatibilityStatus::Supported

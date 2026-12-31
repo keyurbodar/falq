@@ -137,8 +137,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 |run_id| tracing::debug!(%run_id, "woke due durable timer"),
             );
 
-            // Periodic idle SQLite WAL checkpoint + 4ms budgeted incremental vacuum.
+            // Periodic idle SQLite WAL checkpoint + 4ms budgeted incremental vacuum + worktreeCleanup.
             let maint_store = std::sync::Arc::clone(&state.store);
+            let maint_ops = std::sync::Arc::clone(&state.ops);
             let maint_shutdown = shutdown.clone();
             let maint_handle = tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -149,6 +150,81 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ = tick.tick() => {
                             let _ = maint_store.reclaim_incremental_budgeted(4).await;
                             let _ = maint_store.run_idle_maintenance().await;
+
+                            if let Some(ref val) = maint_ops.settings.snapshot().settings.worktree_cleanup
+                                && !val.is_null()
+                            {
+                                let policy = falq_scm::WorktreeCleanupPolicy::from_settings_json(val);
+                                let mut roots = Vec::<PathBuf>::new();
+                                if let Ok(db_roots) = maint_store
+                                    .read(|conn| {
+                                        let mut out = Vec::<String>::new();
+                                        if let Ok(mut stmt) =
+                                            conn.prepare("SELECT root_path FROM projects")
+                                            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+                                        {
+                                            for row in rows.flatten() {
+                                                if !row.is_empty() {
+                                                    out.push(row);
+                                                }
+                                            }
+                                        }
+                                        if let Ok(mut stmt) =
+                                            conn.prepare("SELECT workspace_root FROM scm_projects")
+                                            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+                                        {
+                                            for row in rows.flatten() {
+                                                if !row.is_empty() {
+                                                    out.push(row);
+                                                }
+                                            }
+                                        }
+                                        Ok(out)
+                                    })
+                                    .await
+                                {
+                                    for r in db_roots {
+                                        let p = PathBuf::from(r);
+                                        if p.is_dir() && !roots.contains(&p) {
+                                            roots.push(p);
+                                        }
+                                    }
+                                }
+                                if let Ok(cwd) = std::env::current_dir()
+                                    && cwd.is_dir()
+                                    && !roots.contains(&cwd)
+                                {
+                                    roots.push(cwd);
+                                }
+                                for root in roots {
+                                    match falq_scm::run_worktree_cleanup(&root, &[], &policy).await {
+                                        Ok(report) if !report.pruned.is_empty() => {
+                                            tracing::info!(
+                                                repo = %root.display(),
+                                                scanned = report.scanned,
+                                                pruned = report.pruned.len(),
+                                                skipped_dirty = report.skipped_dirty.len(),
+                                                dry_run = policy.dry_run,
+                                                "worktreeCleanup completed"
+                                            );
+                                        }
+                                        Ok(report) => {
+                                            tracing::debug!(
+                                                repo = %root.display(),
+                                                scanned = report.scanned,
+                                                "worktreeCleanup found no eligible worktrees"
+                                            );
+                                        }
+                                        Err(e) => {
+                                            tracing::debug!(
+                                                repo = %root.display(),
+                                                error = %e,
+                                                "worktreeCleanup skipped repo"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

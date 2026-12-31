@@ -1,21 +1,40 @@
 //! Agent Client Protocol (ACP) JSON-RPC 2.0 adapter for Gemini, Antigravity, and custom ACP harnesses.
+//!
+//! Uses `agent-client-protocol` typed schemas and handles bidirectional agent→client reverse
+//! JSON-RPC requests (`fs/read_text_file`, `fs/write_text_file`, `terminal/create`,
+//! `terminal/output`, `terminal/kill`) enforced by a canonical workspace root jail.
 
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    ClientCapabilities, CreateTerminalRequest, CreateTerminalResponse, FileSystemCapabilities,
+    InitializeRequest, KillTerminalRequest, KillTerminalResponse, ReadTextFileRequest,
+    ReadTextFileResponse, TerminalExitStatus, TerminalOutputRequest, TerminalOutputResponse,
+    WriteTextFileRequest, WriteTextFileResponse,
+};
 use falq_types::RuntimeMode;
 use falq_types::ports::BoxFuture;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{Mutex, mpsc};
 
-use crate::driver::{HarnessStream, ProviderDriver, pump_ndjson_events, write_json_line};
+use crate::driver::{HarnessStream, ProviderDriver, write_json_line};
 use crate::error::HarnessError;
 use crate::types::{
     ApprovalDecision, DriverEvent, HarnessOptions, ProviderCapabilities, ProviderDriverKind,
     TokenUsage, TurnRequest,
 };
 
-/// Generic ACP JSON-RPC 2.0 driver (supports Gemini, Antigravity, Kiro, and custom ACP registry agents).
+/// Generic ACP JSON-RPC 2.0 driver (supports Gemini, Antigravity, Kiro, Muse, Fx, and custom ACP registry agents).
 #[derive(Clone, Debug)]
 pub struct AcpDriver {
     agent_id: String,
+    workspace_root: Option<PathBuf>,
 }
 
 impl Default for AcpDriver {
@@ -29,12 +48,313 @@ impl AcpDriver {
     pub fn new(agent_id: impl Into<String>) -> Self {
         Self {
             agent_id: agent_id.into(),
+            workspace_root: None,
         }
+    }
+
+    /// Configures the canonical workspace root directory used to jail reverse `fs/*` and `terminal/*` requests.
+    #[must_use]
+    pub fn with_workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
     }
 
     #[must_use]
     pub fn agent_id(&self) -> &str {
         &self.agent_id
+    }
+
+    #[must_use]
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
+    }
+}
+
+struct ManagedTerminal {
+    child: tokio::process::Child,
+    output: Arc<Mutex<Vec<u8>>>,
+    output_byte_limit: usize,
+    truncated: Arc<Mutex<bool>>,
+    exit_code: Option<u32>,
+}
+
+impl ManagedTerminal {
+    async fn capture_output(&mut self) -> (String, bool, Option<TerminalExitStatus>) {
+        if self.exit_code.is_none()
+            && let Ok(Some(status)) = self.child.try_wait()
+        {
+            self.exit_code = status.code().and_then(|c| u32::try_from(c).ok());
+        }
+        let bytes = self.output.lock().await;
+        let truncated = *self.truncated.lock().await;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let exit_status = self
+            .exit_code
+            .map(|code| TerminalExitStatus::new().exit_code(code));
+        let _ = self.output_byte_limit;
+        (text, truncated, exit_status)
+    }
+}
+
+fn resolve_workspace_root(configured: Option<&Path>) -> Result<PathBuf, String> {
+    let base = match configured {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| format!("failed to resolve cwd: {e}"))?,
+    };
+    base.canonicalize()
+        .map_err(|e| format!("failed to canonicalize workspace root: {e}"))
+}
+
+fn resolve_existing_jailed_path(root: &Path, requested: &Path) -> Result<PathBuf, String> {
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|e| format!("path error: {e}"))?;
+    if !canonical.starts_with(root) {
+        return Err("path escapes workspace root".to_owned());
+    }
+    Ok(canonical)
+}
+
+fn resolve_write_jailed_path(root: &Path, requested: &Path) -> Result<PathBuf, String> {
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    // Reject parent-dir traversal segments up front for non-existent paths.
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err("path escapes workspace root".to_owned());
+        }
+    }
+    // Canonicalize nearest existing ancestor to prevent symlink escapes.
+    let mut ancestor = candidate.as_path();
+    let mut suffix_parts = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            return Err("invalid write path".to_owned());
+        };
+        suffix_parts.push(name.to_owned());
+        let Some(parent) = ancestor.parent() else {
+            return Err("invalid write path".to_owned());
+        };
+        ancestor = parent;
+    }
+    let mut resolved = ancestor
+        .canonicalize()
+        .map_err(|e| format!("path error: {e}"))?;
+    if !resolved.starts_with(root) {
+        return Err("path escapes workspace root".to_owned());
+    }
+    for part in suffix_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    if !resolved.starts_with(root) {
+        return Err("path escapes workspace root".to_owned());
+    }
+    Ok(resolved)
+}
+
+fn jsonrpc_ok(id: &Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_err(id: &Value, code: i32, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        }
+    })
+}
+
+fn slice_text_lines(content: &str, line: Option<u32>, limit: Option<u32>) -> String {
+    if line.is_none() && limit.is_none() {
+        return content.to_owned();
+    }
+    let start = line.unwrap_or(1).saturating_sub(1) as usize;
+    let lines: Vec<&str> = content.lines().collect();
+    if start >= lines.len() {
+        return String::new();
+    }
+    let end = match limit {
+        Some(n) => start.saturating_add(n as usize).min(lines.len()),
+        None => lines.len(),
+    };
+    lines[start..end].join("\n")
+}
+
+async fn handle_reverse_request(
+    method: &str,
+    id: &Value,
+    params: Value,
+    workspace_root: Option<&Path>,
+    terminals: &mut BTreeMap<String, ManagedTerminal>,
+) -> Option<Value> {
+    match method {
+        "fs/read_text_file" => {
+            let req: ReadTextFileRequest = match serde_json::from_value(params) {
+                Ok(r) => r,
+                Err(e) => return Some(jsonrpc_err(id, -32602, format!("invalid params: {e}"))),
+            };
+            let root = match resolve_workspace_root(workspace_root) {
+                Ok(r) => r,
+                Err(e) => return Some(jsonrpc_err(id, -32603, e)),
+            };
+            let target = match resolve_existing_jailed_path(&root, &req.path) {
+                Ok(p) => p,
+                Err(e) => return Some(jsonrpc_err(id, -32602, e)),
+            };
+            let raw = match tokio::fs::read_to_string(&target).await {
+                Ok(c) => c,
+                Err(e) => return Some(jsonrpc_err(id, -32603, format!("read failed: {e}"))),
+            };
+            let content = slice_text_lines(&raw, req.line, req.limit);
+            let resp = ReadTextFileResponse::new(content);
+            match serde_json::to_value(resp) {
+                Ok(v) => Some(jsonrpc_ok(id, v)),
+                Err(e) => Some(jsonrpc_err(id, -32603, format!("serialize failed: {e}"))),
+            }
+        }
+        "fs/write_text_file" => {
+            let req: WriteTextFileRequest = match serde_json::from_value(params) {
+                Ok(r) => r,
+                Err(e) => return Some(jsonrpc_err(id, -32602, format!("invalid params: {e}"))),
+            };
+            let root = match resolve_workspace_root(workspace_root) {
+                Ok(r) => r,
+                Err(e) => return Some(jsonrpc_err(id, -32603, e)),
+            };
+            let target = match resolve_write_jailed_path(&root, &req.path) {
+                Ok(p) => p,
+                Err(e) => return Some(jsonrpc_err(id, -32602, e)),
+            };
+            if let Some(parent) = target.parent()
+                && let Err(e) = tokio::fs::create_dir_all(parent).await
+            {
+                return Some(jsonrpc_err(id, -32603, format!("mkdir failed: {e}")));
+            }
+            if let Err(e) = tokio::fs::write(&target, req.content.as_bytes()).await {
+                return Some(jsonrpc_err(id, -32603, format!("write failed: {e}")));
+            }
+            match serde_json::to_value(WriteTextFileResponse::new()) {
+                Ok(v) => Some(jsonrpc_ok(id, v)),
+                Err(e) => Some(jsonrpc_err(id, -32603, format!("serialize failed: {e}"))),
+            }
+        }
+        "terminal/create" => {
+            let req: CreateTerminalRequest = match serde_json::from_value(params) {
+                Ok(r) => r,
+                Err(e) => return Some(jsonrpc_err(id, -32602, format!("invalid params: {e}"))),
+            };
+            let root = match resolve_workspace_root(workspace_root) {
+                Ok(r) => r,
+                Err(e) => return Some(jsonrpc_err(id, -32603, e)),
+            };
+            let cwd = match req.cwd {
+                Some(ref p) => match resolve_existing_jailed_path(&root, p) {
+                    Ok(c) => c,
+                    Err(e) => return Some(jsonrpc_err(id, -32602, e)),
+                },
+                None => root,
+            };
+            let mut cmd = Command::new(&req.command);
+            cmd.args(&req.args)
+                .current_dir(cwd)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for env_var in &req.env {
+                cmd.env(&env_var.name, &env_var.value);
+            }
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return Some(jsonrpc_err(id, -32603, format!("spawn failed: {e}"))),
+            };
+            let limit = req
+                .output_byte_limit
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(1024 * 1024);
+            let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+            let truncated = Arc::new(Mutex::new(false));
+            if let Some(mut stdout) = child.stdout.take() {
+                let buf = Arc::clone(&output);
+                let trunc = Arc::clone(&truncated);
+                tokio::spawn(async move {
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match stdout.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let mut guard = buf.lock().await;
+                                guard.extend_from_slice(&tmp[..n]);
+                                if guard.len() > limit {
+                                    let drop_len = guard.len() - limit;
+                                    guard.drain(0..drop_len);
+                                    *trunc.lock().await = true;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            let terminal_id = format!("term_{}", uuid::Uuid::new_v4().simple());
+            terminals.insert(
+                terminal_id.clone(),
+                ManagedTerminal {
+                    child,
+                    output,
+                    output_byte_limit: limit,
+                    truncated,
+                    exit_code: None,
+                },
+            );
+            let resp = CreateTerminalResponse::new(terminal_id);
+            match serde_json::to_value(resp) {
+                Ok(v) => Some(jsonrpc_ok(id, v)),
+                Err(e) => Some(jsonrpc_err(id, -32603, format!("serialize failed: {e}"))),
+            }
+        }
+        "terminal/output" => {
+            let req: TerminalOutputRequest = match serde_json::from_value(params) {
+                Ok(r) => r,
+                Err(e) => return Some(jsonrpc_err(id, -32602, format!("invalid params: {e}"))),
+            };
+            let Some(term) = terminals.get_mut(&*req.terminal_id.0) else {
+                return Some(jsonrpc_err(id, -32602, "terminal not found"));
+            };
+            let (out, trunc, exit_status) = term.capture_output().await;
+            let resp = TerminalOutputResponse::new(out, trunc).exit_status(exit_status);
+            match serde_json::to_value(resp) {
+                Ok(v) => Some(jsonrpc_ok(id, v)),
+                Err(e) => Some(jsonrpc_err(id, -32603, format!("serialize failed: {e}"))),
+            }
+        }
+        "terminal/kill" => {
+            let req: KillTerminalRequest = match serde_json::from_value(params) {
+                Ok(r) => r,
+                Err(e) => return Some(jsonrpc_err(id, -32602, format!("invalid params: {e}"))),
+            };
+            let Some(term) = terminals.get_mut(&*req.terminal_id.0) else {
+                return Some(jsonrpc_err(id, -32602, "terminal not found"));
+            };
+            let _ = term.child.kill().await;
+            match serde_json::to_value(KillTerminalResponse::new()) {
+                Ok(v) => Some(jsonrpc_ok(id, v)),
+                Err(e) => Some(jsonrpc_err(id, -32603, format!("serialize failed: {e}"))),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -84,17 +404,18 @@ impl ProviderDriver for AcpDriver {
         events: mpsc::Sender<DriverEvent>,
     ) -> BoxFuture<'a, Result<(), HarnessError>> {
         Box::pin(async move {
+            let init_params = InitializeRequest::new(ProtocolVersion::LATEST).client_capabilities(
+                ClientCapabilities::new()
+                    .fs(FileSystemCapabilities::new()
+                        .read_text_file(true)
+                        .write_text_file(true))
+                    .terminal(true),
+            );
             let init = json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
-                "params": {
-                    "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "fs": { "readTextFile": true, "writeTextFile": true },
-                        "terminal": true
-                    }
-                }
+                "params": serde_json::to_value(init_params)?
             });
             write_json_line(stream, &init).await?;
 
@@ -139,7 +460,57 @@ impl ProviderDriver for AcpDriver {
             });
             write_json_line(stream, &prompt_req).await?;
 
-            pump_ndjson_events(self, stream, &events).await
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let mut terminals: BTreeMap<String, ManagedTerminal> = BTreeMap::new();
+
+            loop {
+                line.clear();
+                let bytes_read = reader.read_line(&mut line).await?;
+                if bytes_read == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                // Intercept bidirectional agent→client reverse JSON-RPC requests.
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                    && let Some(method) = val.get("method").and_then(Value::as_str)
+                    && let Some(id) = val.get("id")
+                    && let Some(response) = handle_reverse_request(
+                        method,
+                        id,
+                        val.get("params").cloned().unwrap_or_else(|| json!({})),
+                        self.workspace_root.as_deref(),
+                        &mut terminals,
+                    )
+                    .await
+                {
+                    write_json_line(reader.get_mut(), &response).await?;
+                    continue;
+                }
+
+                let parsed = self.parse_line(trimmed)?;
+                let mut done = false;
+                for ev in parsed {
+                    if matches!(
+                        ev,
+                        DriverEvent::TurnCompleted { .. } | DriverEvent::TurnFailed { .. }
+                    ) {
+                        done = true;
+                    }
+                    if events.send(ev).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                if done {
+                    break;
+                }
+            }
+
+            Ok(())
         })
     }
 
@@ -177,7 +548,7 @@ impl ProviderDriver for AcpDriver {
         let val: Value = serde_json::from_str(line)?;
         let mut out = Vec::new();
 
-        // JSON-RPC notifications from ACP agents.
+        // JSON-RPC notifications and agent-initiated permission requests from ACP agents.
         if let Some(method) = val.get("method").and_then(Value::as_str) {
             match method {
                 "session/update" => {
@@ -372,5 +743,117 @@ impl ProviderDriver for AcpDriver {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use falq_types::{InteractionMode, ThreadId};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn acp_bidirectional_fs_read_update_and_permission_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("hello.txt");
+        tokio::fs::write(&file_path, "line1\nline2\nline3").await.unwrap();
+
+        let driver = AcpDriver::new("gemini").with_workspace_root(dir.path());
+        let req = TurnRequest {
+            thread_id: ThreadId::new("thr_acp"),
+            turn_id: "trn_acp".to_owned(),
+            prompt_prefix: "prefix".to_owned(),
+            dynamic_context: String::new(),
+            user_prompt: "read hello".to_owned(),
+            runtime_mode: RuntimeMode::ApprovalRequired,
+            interaction_mode: InteractionMode::Default,
+            options: HarnessOptions::default(),
+        };
+
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let file_path_str = file_path.to_string_lossy().into_owned();
+        let peer = tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server);
+            let mut br = BufReader::new(r);
+            for expected in ["initialize", "session/new", "session/prompt"] {
+                let mut line = String::new();
+                br.read_line(&mut line).await.unwrap();
+                assert!(line.contains(expected), "missing {expected} in {line}");
+            }
+
+            // 1. Agent asks client to read file inside workspace root.
+            let read_req = json!({
+                "jsonrpc": "2.0",
+                "id": "fs_1",
+                "method": "fs/read_text_file",
+                "params": {
+                    "sessionId": "s_1",
+                    "path": file_path_str,
+                    "line": 2,
+                    "limit": 1
+                }
+            });
+            w.write_all(read_req.to_string().as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+            w.flush().await.unwrap();
+
+            let mut fs_resp_line = String::new();
+            br.read_line(&mut fs_resp_line).await.unwrap();
+            let fs_resp: Value = serde_json::from_str(&fs_resp_line).unwrap();
+            assert_eq!(fs_resp["id"], "fs_1");
+            assert_eq!(fs_resp["result"]["content"], "line2");
+
+            // 2. Agent attempts path traversal outside workspace root -> must be rejected.
+            let traversal_req = json!({
+                "jsonrpc": "2.0",
+                "id": "fs_2",
+                "method": "fs/read_text_file",
+                "params": {
+                    "sessionId": "s_1",
+                    "path": "/etc/passwd"
+                }
+            });
+            w.write_all(traversal_req.to_string().as_bytes())
+                .await
+                .unwrap();
+            w.write_all(b"\n").await.unwrap();
+            w.flush().await.unwrap();
+
+            let mut err_resp_line = String::new();
+            br.read_line(&mut err_resp_line).await.unwrap();
+            let err_resp: Value = serde_json::from_str(&err_resp_line).unwrap();
+            assert_eq!(err_resp["id"], "fs_2");
+            assert!(err_resp.get("error").is_some(), "expected traversal error");
+
+            // 3. Agent emits session/update, session/request_permission, and completion.
+            let frames = [
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"read ok"}}}}"#,
+                r#"{"jsonrpc":"2.0","id":"perm_7","method":"session/request_permission","params":{"toolCall":{"title":"write_file","rawInput":{"path":"a.rs"}}}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s_1","stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}"#,
+            ];
+            for frame in frames {
+                w.write_all(frame.as_bytes()).await.unwrap();
+                w.write_all(b"\n").await.unwrap();
+            }
+            w.flush().await.unwrap();
+        });
+
+        let (tx, mut rx) = mpsc::channel(16);
+        driver.run_turn(&mut client, &req, tx).await.unwrap();
+        peer.await.unwrap();
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(matches!(events[0], DriverEvent::TextDelta { ref text } if text == "read ok"));
+        assert!(matches!(
+            events[1],
+            DriverEvent::ApprovalRequested { ref request_id, ref tool_name, .. }
+                if request_id == "perm_7" && tool_name == "write_file"
+        ));
+        assert!(matches!(events[2], DriverEvent::SessionStarted { .. }));
+        assert!(matches!(events[3], DriverEvent::TurnCompleted { .. }));
     }
 }

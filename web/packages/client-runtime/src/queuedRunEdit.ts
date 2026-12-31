@@ -6,9 +6,9 @@ import type { M } from "gt-i18n";
  * once, when the projection reports it, wherever the user is in the app. It also
  * owns the edit's save, because a save outlives the view that started it.
  */
-import type { RunId } from "@falq/contracts/baseSchemas";
-import type { ComposerContextRecord } from "@falq/contracts/composerContext";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { RunId } from "@t3tools/contracts/baseSchemas";
+import type { ComposerContextRecord } from "@t3tools/contracts/composerContext";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
@@ -79,18 +79,21 @@ export function pinnedQueuedEditModel(edit: {
 }
 
 /**
- * Why a queued message can't be opened in the composer now, or null when it
- * can. An open question takes the composer over for its answer, so an edit
- * begun then would happen out of sight and could be sent before it is seen.
+ * Why a queued message can't be opened in the composer now, or null when it can. An open
+ * question takes the composer over, so an edit could be sent before it is seen. Another
+ * message's open edit would lose what was typed.
  */
 export function queuedRunEditBlockedReason(
   input: {
     readonly openQuestionCount: number;
+    readonly otherEditOpen?: boolean;
   },
   resolve: M = mSource,
 ): string | null {
-  return input.openQuestionCount > 0
-    ? resolve(msg("Answer the question to edit queued messages"))
+  if (input.openQuestionCount > 0)
+    return resolve(msg("Answer the question to edit queued messages"));
+  return input.otherEditOpen === true
+    ? resolve(msg("Save or cancel the current edit to edit another message"))
     : null;
 }
 

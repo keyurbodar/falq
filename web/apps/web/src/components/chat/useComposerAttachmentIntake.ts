@@ -8,12 +8,12 @@ import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-} from "@falq/contracts/chatAttachment";
+} from "@t3tools/contracts/chatAttachment";
 import {
   type ComposerContextReference,
   firstLaterAttachmentPosition,
   stripInlineContextReferences,
-} from "@falq/client-runtime/composer-editor/inline-context-references";
+} from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
@@ -26,7 +26,7 @@ import {
 } from "../../composerDraftStore";
 import { type ComposerPromptEditorHandle } from "../ComposerPromptEditorTiptap";
 import type { PendingUserInputProgress } from "../../pendingUserInput";
-import type { ComposerAttachmentInsertion } from "@falq/client-runtime/composer-editor/attachment-insertion";
+import type { ComposerAttachmentInsertion } from "@t3tools/client-runtime/composer-editor/attachment-insertion";
 import { type PendingUserInput } from "../../session-logic";
 import { changeQuestionAttachmentPreparation } from "../../questionAttachments";
 import {
@@ -45,15 +45,15 @@ import {
   fileAttachmentTooLargeMessage,
   formatAttachmentSize,
   uploadTooLargeMessage,
-} from "@falq/client-runtime/state/attachments";
+} from "@t3tools/client-runtime/state/attachments";
 import { fileContextReference, imageContextReference } from "~/lib/composerContextRecords";
 import { isMacPlatform, randomUUID } from "~/lib/utils";
-import type { IndirectUploadRoute } from "@falq/client-runtime/connection";
+import type { IndirectUploadRoute } from "@t3tools/client-runtime/connection";
 import {
   nextPastedTextFileName,
   pastedTextDisposition,
   wouldTextPasteExceedLimit,
-} from "@falq/client-runtime/text-paste";
+} from "@t3tools/client-runtime/text-paste";
 import { readResizeImageAttachments } from "../../hooks/useResizeImageAttachments";
 import {
   inheritComposerImageThumbnail,
@@ -85,6 +85,8 @@ export interface LocalFilePathFallbackEntry {
  * their inline chips, folds large pastes into text attachments, and confirms removing a referenced image.
  */
 export function useComposerAttachmentIntake(input: {
+  /** Another command has the Paste as Text keys, so the large-paste toast must not suggest them. */
+  readonly isPasteAsTextShortcutTaken: () => boolean;
   readonly activeThreadId: ChatComposerProps["activeThreadId"];
   readonly activePendingProgress: PendingUserInputProgress | null;
   readonly activePendingIsResponding: boolean;
@@ -149,6 +151,7 @@ export function useComposerAttachmentIntake(input: {
 }) {
   const m = useMessages();
   const {
+    isPasteAsTextShortcutTaken,
     activeThreadId,
     activePendingProgress,
     activePendingIsResponding,
@@ -419,12 +422,15 @@ export function useComposerAttachmentIntake(input: {
       insertFileReferences(storedFiles, addition.later, options?.selection);
       if (options?.source?._tag === "pasted-text" && storedFiles.length > 0) {
         const attached = storedFiles[0]!;
+        const size = formatAttachmentSize(attached.sizeBytes, m, getFormattingLocale());
         toastManager.add({
           type: "info",
           title: m(msg`Large paste attached as ${{ name: attached.name }}`),
-          description: m(
-            msg`${{ size: formatAttachmentSize(attached.sizeBytes, m, getFormattingLocale()) }} · Use ${{ shortcut: isMacPlatform(navigator.platform) ? "⌘⇧V" : "Ctrl+Shift+V" }} to keep a large paste inline.`,
-          ),
+          description: isPasteAsTextShortcutTaken()
+            ? size
+            : m(
+                msg`${{ size }} · Use ${{ shortcut: isMacPlatform(navigator.platform) ? "⌘⇧V" : "Ctrl+Shift+V" }} to keep a large paste inline.`,
+              ),
           data: { hideCopyButton: true },
         });
       }

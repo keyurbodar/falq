@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/global-date -- Tests exercise local calendar snooze boundaries.
 import * as DateTime from "effect/DateTime";
-import { RunId, RuntimeRequestId, ThreadId, TurnId } from "@falq/contracts/baseSchemas";
-import type { SnoozePresetSetting } from "@falq/contracts/settings";
+import { RunId, RuntimeRequestId, ThreadId, TurnId } from "@t3tools/contracts/baseSchemas";
+import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -211,6 +211,21 @@ describe("canSnooze", () => {
         { now: NOW },
       ),
     ).toBe(false);
+  });
+
+  it("allows snoozing a failed v2 thread within the queued-turn start grace window", () => {
+    const failedV2 = {
+      ...makeShell({}),
+      runtime: { status: "failed", updatedAt: "2026-04-10T11:59:30.000Z" },
+      latestRun: {
+        status: "failed",
+        requestedAt: "2026-04-10T11:58:00.000Z",
+        startedAt: "2026-04-10T11:58:05.000Z",
+        completedAt: "2026-04-10T11:59:30.000Z",
+      },
+      latestUserMessageAt: "2026-04-10T11:59:45.000Z",
+    };
+    expect(canSnooze(failedV2, { now: NOW })).toBe(true);
   });
 });
 

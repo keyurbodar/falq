@@ -1,5 +1,5 @@
-import type { AssetResource } from "@falq/contracts/assets";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { AssetResource } from "@t3tools/contracts/assets";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { use, useEffect, useRef, useState } from "react";
 
 import { useAssetUrlState } from "~/assets/assetUrls";

@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import * as Atom from "effect/reactivity/Atom";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -39,7 +39,7 @@ const mocks = vi.hoisted(() => ({
     ),
 }));
 
-vi.mock("@falq/client-runtime/state/runtime", async () => {
+vi.mock("@t3tools/client-runtime/state/runtime", async () => {
   const Effect = await import("effect/Effect");
   return {
     awaitAtomResult: (...args: ReadonlyArray<unknown>) =>
@@ -112,7 +112,6 @@ class TestXmlHttpRequest {
   static requests: TestXmlHttpRequest[] = [];
 
   status = 0;
-  responseText = "";
   timeout = 0;
   method: string | null = null;
   url: string | null = null;
@@ -289,38 +288,6 @@ describe("attachmentUploadQueue", () => {
       getUploadedAttachments({ environmentId: firstEnvironment, images })?.map((image) => image.id),
     ).toEqual(["pending-test-3", "pending-test-2"]);
     expect(TestXmlHttpRequest.requests).toHaveLength(3);
-  });
-
-  it("sends a Falq server its headers and uses the id it stored the file under", async () => {
-    mocks.readPreparedConnection.mockReturnValue({
-      transport: "falq",
-      httpBaseUrl: "https://environment.test/",
-      httpAuthorization: { _tag: "Bearer", token: "k3y" },
-    });
-    const image = { ...makeImage("image-1"), name: "né 1.png" };
-    startAttachmentUpload({ environmentId: firstEnvironment, image });
-    await Promise.resolve();
-    const [refused] = TestXmlHttpRequest.requests;
-    expect(Object.fromEntries(refused!.headers)).toEqual({
-      "content-type": "image/png",
-      "x-filename": "n%C3%A9%201.png",
-      Authorization: "Bearer k3y",
-    });
-    // Falq answers 200 for a file it did not keep.
-    refused!.responseText = JSON.stringify({ ok: false, error: "disk full" });
-    refused!.complete();
-    await awaitAttachmentUploads([image.id]);
-    expect(readAttachmentUpload(image.id)).toMatchObject({ status: "failed" });
-
-    retryAttachmentUpload({ environmentId: firstEnvironment, image });
-    await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(2));
-    const stored = TestXmlHttpRequest.requests[1]!;
-    stored.responseText = JSON.stringify({ ok: true, id: "blob-1" });
-    stored.complete();
-    await awaitAttachmentUploads([image.id]);
-    expect(
-      getUploadedAttachments({ environmentId: firstEnvironment, images: [image] }),
-    ).toMatchObject([{ id: "blob-1", name: "né 1.png" }]);
   });
 
   it("uploads images immediately and sends attachment references", async () => {

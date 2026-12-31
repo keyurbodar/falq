@@ -1,20 +1,20 @@
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   StorageCleanupReport,
   StorageCleanupSettings,
   WorktreeCleanupRules,
-} from "@falq/contracts/settings";
-import { scopeThreadRef } from "@falq/client-runtime/environment";
-import { resolvePastedPath } from "@falq/shared/path";
-import { resolveWorktreeCleanup } from "@falq/shared/projectSettings";
+} from "@t3tools/contracts/settings";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { resolvePastedPath } from "@t3tools/shared/path";
+import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { useRef, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import { Link } from "@tanstack/react-router";
 import {
   isAtomCommandInterrupted,
   atomCommandFailureMessage,
-} from "@falq/client-runtime/state/runtime";
-import { visibleLinkedThreads } from "@falq/client-runtime/state/threads";
+} from "@t3tools/client-runtime/state/runtime";
+import { visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
 import { formatBytes } from "../../lib/formatBytes";
 import { environmentAtomList, environmentIdsKey } from "../../state/environmentAtomList";
 import { useAnyEnvironmentHiding, useEnvironmentThreadRefs } from "../../state/entities";
@@ -25,8 +25,8 @@ import { environmentThreadShells } from "../../state/threads";
 import { useThreadTitle } from "../../state/threadTitles";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { WORKTREE_KEEP_WHEN } from "@falq/client-runtime/worktree-cleanup-settings";
-import { formatRelativeTimeLabel } from "@falq/client-runtime/relative-time";
+import { WORKTREE_KEEP_WHEN } from "@t3tools/client-runtime/worktree-cleanup-settings";
+import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useDebouncedValue } from "../../state/queries";
 import { AnimatedHeight } from "../AnimatedHeight";

@@ -2,17 +2,17 @@ import type {
   GitCommandError,
   VcsSwitchRefInput,
   VcsSwitchRefResult,
-} from "@falq/contracts/git";
+} from "@t3tools/contracts/git";
 import type {
   ServerSettings,
   ServerSettingsError,
   ServerSettingsPatch,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import type {
   VcsError,
   VcsListRemotesResult,
   VcsProcessExitFailureKind,
-} from "@falq/contracts/vcs";
+} from "@t3tools/contracts/vcs";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -145,4 +145,4 @@ export class SourceControlHost extends Context.Service<
       ) => Effect.Effect<VcsSwitchRefResult, GitCommandError>;
     };
   }
->()("@falq/source-control-core/server/SourceControlHost") {}
+>()("@t3tools/source-control-core/server/SourceControlHost") {}

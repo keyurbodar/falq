@@ -1,4 +1,4 @@
-import { MessageId, RunId } from "@falq/contracts/baseSchemas";
+import { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import { type ComponentProps } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -84,9 +84,9 @@ describe("ThreadActivityAnnouncer", () => {
 
     expect(heard).toEqual([
       ["Working", ""],
-      ["Working", "Falq: Checking the repo"],
-      ["Needs approval", "Falq: Checking the repo"],
-      ["Needs approval", "Falq: Checking the repo"],
+      ["Working", "T3 Code: Checking the repo"],
+      ["Needs approval", "T3 Code: Checking the repo"],
+      ["Needs approval", "T3 Code: Checking the repo"],
       ["Needs approval", "Running rg"],
     ]);
   });

@@ -1,15 +1,15 @@
-import type { ProjectId } from "@falq/contracts/baseSchemas";
-import type { ExecutionEnvironmentCapabilities } from "@falq/contracts/environment";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
 import type {
   ServerSettings,
   ServerSettingsPatch,
   WorktreeCleanup,
   WorktreeCleanupRules,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import {
   type ProjectSettingSources,
   resolveWorktreeCleanup,
-} from "@falq/shared/projectSettings";
+} from "@t3tools/shared/projectSettings";
 import { msg, type Msg, part, plural } from "gt-i18n";
 
 /** What cleanup leaves alone. */

@@ -1,10 +1,10 @@
-import { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import {
   decodeComposerContextFragment,
   encodeComposerContextFragment,
-} from "@falq/shared/composerContextClipboard";
-import { threadLinkContextReferences } from "@falq/shared/composerContextReferences";
+} from "@t3tools/shared/composerContextClipboard";
+import { threadLinkContextReferences } from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
 
 import { resolveThreadReferenceCopyTarget } from "./threadReference.ts";

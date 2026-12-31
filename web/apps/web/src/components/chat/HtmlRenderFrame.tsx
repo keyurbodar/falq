@@ -1,6 +1,6 @@
-import type { AssetResource } from "@falq/contracts/assets";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { AssetResource } from "@t3tools/contracts/assets";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   clampHtmlRenderFitHeight,
   HTML_RENDER_COLUMN_WIDTH,
@@ -10,7 +10,7 @@ import {
   htmlRenderFileName,
   htmlRenderFitHeight,
   type HtmlRenderReference,
-} from "@falq/shared/htmlRender";
+} from "@t3tools/shared/htmlRender";
 import { T, useGT, Var } from "gt-react";
 import { Maximize2Icon } from "lucide-react";
 import { type ComponentProps, useEffect, useState } from "react";

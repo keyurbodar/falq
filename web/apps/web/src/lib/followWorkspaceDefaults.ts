@@ -1,7 +1,7 @@
-import { scopeProjectRef } from "@falq/client-runtime/environment";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ServerSettings } from "@falq/contracts/settings";
-import { resolveProjectSettings } from "@falq/shared/projectSettings";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSettings } from "@t3tools/contracts/settings";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
 import { DraftId, type DraftThreadState, useComposerDraftStore } from "../composerDraftStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";

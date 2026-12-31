@@ -1,11 +1,11 @@
-import { viewedImagePreviewPath } from "@falq/shared/mediaPreview";
-import { COMPUTER_USE_TOOL_SOURCE, dynamicToolSurface } from "@falq/shared/toolActivity";
+import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
+import { COMPUTER_USE_TOOL_SOURCE, dynamicToolSurface } from "@t3tools/shared/toolActivity";
 import type {
   ToolActivityIcon,
   ToolActivityNativeAppReference,
   ToolActivitySource,
   ToolActivitySurface,
-} from "@falq/contracts/providerRuntime";
+} from "@t3tools/contracts/providerRuntime";
 
 export interface ExtractedToolActivityPresentation {
   readonly viewedImagePath?: string;

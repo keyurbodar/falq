@@ -1,9 +1,9 @@
-import { isProviderInstallActive } from "@falq/client-runtime/provider-install";
+import { isProviderInstallActive } from "@t3tools/client-runtime/provider-install";
 import type {
   ChatGptHandoffState,
   ProviderAuthState,
   ProviderInstallState,
-} from "@falq/contracts/providerSetup";
+} from "@t3tools/contracts/providerSetup";
 
 /**
  * Whether the `started` install left a usable runtime; `undefined` until settled.

@@ -1,4 +1,4 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import { useEnvironmentScope } from "../../state/session";
 import { useEnvironmentsWithScope, readEnvironmentScope } from "../../state/session";
@@ -26,34 +26,34 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { T, useGT, useMessages } from "gt-react";
-import { AuthOrchestrationOperateScope, AuthSettingsWriteScope } from "@falq/contracts/auth";
+import { AuthOrchestrationOperateScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import type {
   KeybindingCommand,
   KeybindingRule,
   KeybindingShortcut,
   KeybindingWhenNode,
-} from "@falq/contracts/keybindings";
+} from "@t3tools/contracts/keybindings";
 import type {
   ServerConfigIssue,
   ServerRemoveKeybindingInput,
   ServerUpsertKeybindingInput,
-} from "@falq/contracts/server";
+} from "@t3tools/contracts/server";
 import {
   mergeWithDefaultKeybindings,
   parseKeybindingWhenExpression,
-} from "@falq/shared/keybindings";
+} from "@t3tools/shared/keybindings";
 import {
   keybindingIssueReason,
   removableKeybindingIssueTarget,
-} from "@falq/client-runtime/keybinding-issues";
+} from "@t3tools/client-runtime/keybinding-issues";
 import {
   omitUnsetWhenConditions,
   unsetWhenCondition,
-} from "@falq/client-runtime/keybinding-when";
+} from "@t3tools/client-runtime/keybinding-when";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 
 import { isElectron } from "../../env";
 import { useOpenInPreferredEditor } from "../../editorPreferences";

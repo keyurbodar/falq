@@ -1,5 +1,5 @@
-import { scopedIdleCompaction } from "@falq/client-runtime/provider-advanced";
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { scopedIdleCompaction } from "@t3tools/client-runtime/provider-advanced";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import { useAtomValue } from "@effect/atom-react";
 import { BoringSidebarRow } from "./BoringSidebarSettings";
@@ -16,8 +16,8 @@ import { CheckIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, plural, part, type Msg } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
-import type { DesktopUpdateChannel } from "@falq/contracts/ipc";
-import { ProviderDriverKind, type ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { DesktopUpdateChannel } from "@t3tools/contracts/ipc";
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   AgentFeedbackMode,
   IDLE_COMPACTION_MODES,
@@ -33,14 +33,14 @@ import {
   type DiffLayout,
   type ResponseStreamingMode,
   type QuitConfirmationMode,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import {
   managedUpdatesDenial,
   managedUpdatesMessage,
-} from "@falq/client-runtime/contract-labels";
-import { desktopDownloadPage, desktopUpdateChannelOf } from "@falq/shared/cliRelease";
-import { createModelSelection, pickModelSelection } from "@falq/shared/model";
-import { resolvePastedPath } from "@falq/shared/path";
+} from "@t3tools/client-runtime/contract-labels";
+import { desktopDownloadPage, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
+import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
+import { resolvePastedPath } from "@t3tools/shared/path";
 import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import { HOSTED_APP_CHANNEL, HOSTED_APP_CHANNEL_LABEL } from "../../branding";
@@ -131,7 +131,7 @@ import {
   SettingsSection,
 } from "./settingsLayout";
 import { useSearchableSetting, useSettingsSubsection } from "./settingsSearch";
-import { nativeLanguageName, SYSTEM_LANGUAGE } from "@falq/client-runtime/locales";
+import { nativeLanguageName, SYSTEM_LANGUAGE } from "@t3tools/client-runtime/locales";
 import { SUPPORTED_LOCALES } from "../../i18n/locales";
 import { BackgroundActivitySettingsRow } from "./BackgroundActivitySettings";
 import { AdvancedSettings } from "./AdvancedSettings";
@@ -144,7 +144,7 @@ import { useCheckProviderUpdates } from "../ProviderUpdatesAction";
 import { canUpdateServer } from "../ServerUpdateAction";
 import { confirmAndInstallLocalUpdate, downloadLocalUpdate } from "../sidebar/SidebarUpdatePill";
 import { useUpdateEverythingRun } from "../sidebar/updateEverythingRun";
-import { channelSwitchLabel } from "../sidebar/updateEverything.logic";
+import { awaitsTrackSwitch, channelSwitchLabel } from "../sidebar/updateEverything.logic";
 import { isHostedByThisApp } from "../sidebar/useUpdateEverything";
 
 const RESPONSE_STREAMING_MODE_LABELS: Record<ResponseStreamingMode, string> = {
@@ -222,10 +222,14 @@ function AboutVersionSection() {
       (environment, index) =>
         environment.connection.phase === "connected" &&
         canUpdateServer(sessionStates[index]!) &&
-        !isHostedByThisApp(environment) &&
-        environment.serverConfig !== null &&
-        desktopUpdateChannelOf(environment.serverConfig.environment.serverVersion) !==
+        awaitsTrackSwitch(
+          {
+            serverConfig: environment.serverConfig,
+            hostedByThisApp: isHostedByThisApp(environment),
+          },
           selectedUpdateChannel,
+          messages,
+        ),
     ).length;
 
   const handleButtonClick = async () => {
@@ -2484,6 +2488,7 @@ export function ThreadsSettingsPanel() {
                             textGenerationModelSelection,
                             instanceId,
                             model,
+                            textGenerationModelInstanceEntries,
                           ),
                         },
                         textGenerationProviders,

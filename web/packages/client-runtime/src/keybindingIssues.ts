@@ -1,4 +1,4 @@
-import type { ServerConfigIssue, ServerRemoveKeybindingInput } from "@falq/contracts/server";
+import type { ServerConfigIssue, ServerRemoveKeybindingInput } from "@t3tools/contracts/server";
 import { msg } from "gt-i18n";
 
 /** What is wrong with a keybinding issue, as a message to resolve where it renders. */

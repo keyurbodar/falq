@@ -1,9 +1,9 @@
 import type {
   AuthClientMetadataDeviceType,
   AuthClientPresentationMetadata,
-} from "@falq/contracts/auth";
-import type { ClientOs } from "@falq/contracts/baseSchemas";
-import type { DesktopBridge } from "@falq/contracts/ipc";
+} from "@t3tools/contracts/auth";
+import type { ClientOs } from "@t3tools/contracts/baseSchemas";
+import type { DesktopBridge } from "@t3tools/contracts/ipc";
 
 export interface BrowserIdentity {
   readonly userAgent: string;
@@ -78,7 +78,7 @@ export function clientPresentationMetadata(input: {
   if (input.desktopBridge !== undefined) {
     return {
       // oxlint-disable-next-line t3code/no-untranslated-copy -- client label stored on the server
-      label: "Falq Desktop",
+      label: "T3 Code Desktop",
       deviceType: "desktop",
       os: clientOsFromElectronPlatform(input.desktopBridge.getClientPlatform()),
       surface: "desktop",
@@ -88,7 +88,7 @@ export function clientPresentationMetadata(input: {
 
   return {
     // oxlint-disable-next-line t3code/no-untranslated-copy -- client label stored on the server
-    label: "Falq Web",
+    label: "T3 Code Web",
     deviceType: browserDeviceType(input.identity),
     os: browserClientOs(input.identity),
     surface: "web",

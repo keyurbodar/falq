@@ -6,15 +6,16 @@ import {
   threadErrorSummary,
   usageLimitRunPresentedAsLatest,
   usageLimitNoticeResetAt,
-} from "@falq/shared/orchestrationV2ThreadError";
-import type { RunId, ThreadId } from "@falq/contracts/baseSchemas";
-import { PROVIDER_DISPLAY_NAMES, type ProviderOptionDescriptor } from "@falq/contracts/model";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+} from "@t3tools/shared/orchestrationV2ThreadError";
+import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_DISPLAY_NAMES, type ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
   latestProviderTurnForAttempt,
   ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE,
+  SKILL_REQUIRES_NEW_TURN_CODE,
   OrchestrationV2DispatchCommandError,
   orchestrationV2RunWorkStartedAt,
   WORKSPACE_MISSING_ERROR_CODE,
@@ -25,14 +26,14 @@ import {
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2LimitRecovery,
   type OrchestrationV2ThreadProjection,
-} from "@falq/contracts/orchestrationV2";
-import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProvider, ServerProviderModel } from "@falq/contracts/server";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
 import {
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
   isPullRequestWatchTask,
-} from "@falq/shared/orchestrationV2PendingBackgroundWork";
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import {
   DEFAULT_VARIANT_CHOICE_ID,
   getModelSelectionStringOptionValue,
@@ -40,9 +41,9 @@ import {
   getProviderOptionStatedValue,
   resolveSelectableModel,
   withLegacyUltracodeEffort,
-} from "@falq/shared/model";
-import { unsentManualContinuationSource } from "@falq/shared/orchestrationV2ManualContinuation";
-import { formatDuration } from "@falq/shared/orchestrationTimingCopy";
+} from "@t3tools/shared/model";
+import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
+import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
@@ -1117,6 +1118,27 @@ export function splitPendingBackgroundWork(
 
 const isDispatchCommandError = Schema.is(OrchestrationV2DispatchCommandError);
 
+export function queuedSkillRestart(
+  error: unknown,
+  activeRun: OrchestrationV2ThreadProjection["runs"][number] | null | undefined,
+  resolve: M,
+) {
+  if (
+    !isDispatchCommandError(error) ||
+    error.code !== SKILL_REQUIRES_NEW_TURN_CODE ||
+    !activeRun?.activeAttemptId
+  ) {
+    return null;
+  }
+  return {
+    input: { targetRunId: activeRun.id, restartForSkillAttemptId: activeRun.activeAttemptId },
+    title: resolve(msg("Skill cannot be steered without a new turn")),
+    message: resolve(msg("This provider doesn't allow sending skills in a steer.")),
+    confirmText: resolve(msg("Stop turn and send")),
+    cancelText: resolve(msg("Keep queued")),
+  };
+}
+
 /** Whether the server rejected a command until the thread's background work is stopped. */
 export function isBackgroundWorkRefusal(error: unknown): boolean {
   return (
@@ -1164,15 +1186,14 @@ export function providerGoalControls(input: {
   /** The thread's provider driver; unset until its provider is known. */
   readonly driver: ProviderDriverKind | null | undefined;
   readonly busy: boolean;
-  readonly allowNativeGoalControls?: boolean;
 }) {
   const { driver, goal } = input;
-  const canClear = input.allowNativeGoalControls === true || driver !== "antigravity";
+  const canClear = driver !== "antigravity";
   return {
     canClear,
     canResume:
       canClear &&
-      (input.allowNativeGoalControls === true || driver !== "claudeAgent") &&
+      driver !== "claudeAgent" &&
       !input.busy &&
       goal.status !== "active" &&
       goal.status !== "complete",

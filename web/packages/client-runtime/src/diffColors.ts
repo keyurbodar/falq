@@ -1,4 +1,4 @@
-import type { DiffColorScheme } from "@falq/contracts/settings";
+import type { DiffColorScheme } from "@t3tools/contracts/settings";
 import { msg } from "gt-i18n";
 
 export const DIFF_COLOR_SCHEMES: ReadonlyArray<{

@@ -1,19 +1,19 @@
-import { scopedThreadKey, scopeThreadRef } from "@falq/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
   leadFor,
   nextShownOrder,
   type EnvironmentThreadSearchMatch,
   type ShownOrder,
-} from "@falq/client-runtime/state/thread-search";
+} from "@t3tools/client-runtime/state/thread-search";
 import {
   foldSearchQuery,
   isMessageWordMatch,
   PALETTE_MESSAGE_LIMIT,
   pickedQuery,
   rankMessageMatches,
-} from "@falq/shared/paletteSearch";
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/shared/paletteSearch";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import * as Atom from "effect/reactivity/Atom";
@@ -36,7 +36,7 @@ import { threadEnvironment } from "../state/threads";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { useAtomCommand } from "../state/use-atom-command";
 import { buildThreadRouteParams } from "../threadRoutes";
-import { formatRelativeTimeLabel } from "@falq/client-runtime/relative-time";
+import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
 import type { SidebarThreadSummary } from "../types";
 import { buildThreadActionItems, ITEM_ICON_CLASS } from "./CommandPalette.logic";
 import { useEnvironmentLookups, useProjectLookups } from "./CommandPaletteLookups";
@@ -332,6 +332,7 @@ export function useCommandPaletteThreadItems(input: {
     threadMessageItems,
     leadingMessageValue: leadFor(order, threadSearchQuery),
     now,
+    holdSearchOrder: messageSearch.holdOrder,
     isSearchPending: messageSearch.isPending,
     isSearchFailed: messageSearch.failed,
   };

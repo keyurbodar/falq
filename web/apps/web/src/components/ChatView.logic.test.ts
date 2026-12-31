@@ -1,6 +1,6 @@
 import { deriveRevertTurnCountByUserMessageId } from "../session-logic";
-import { findRevertCheckpoint } from "@falq/client-runtime/state/thread-checkpoints";
-import { rewindFileRestore } from "@falq/client-runtime/state/thread-repositories";
+import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
+import { rewindFileRestore } from "@t3tools/client-runtime/state/thread-repositories";
 import { rewindToMessage } from "./chat/chatViewSend";
 import * as session from "../state/session";
 import {
@@ -18,7 +18,7 @@ import {
 import {
   environmentContextRecord,
   threadContextRecord,
-} from "@falq/shared/composerContextReferences";
+} from "@t3tools/shared/composerContextReferences";
 import {
   planComposerTurn,
   deriveAvailableRevertTurnCounts,
@@ -45,18 +45,18 @@ import {
   ProviderThreadId,
   ThreadId,
   RunId,
-} from "@falq/contracts/baseSchemas";
-import { ChatAttachmentId } from "@falq/contracts/chatAttachment";
-import { ComposerContextId } from "@falq/contracts/composerContext";
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import { ComposerContextId } from "@t3tools/contracts/composerContext";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 import { resolveThreadErrorBanner } from "./ChatView.logic";
 import { deriveProviderInstanceEntries } from "../providerInstances";
 import {
   ensureInlineContextReferences,
   formatInlineContextReference,
-} from "@falq/client-runtime/composer-editor/inline-context-references";
+} from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import * as Option from "effect/Option";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as AsyncResult from "effect/reactivity/AsyncResult";

@@ -1,4 +1,4 @@
-import { foldSearchText } from "@falq/shared/path";
+import { foldSearchText } from "@t3tools/shared/path";
 import { useLegendListRef } from "~/hooks/useLegendListRef";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { T, useGT } from "gt-react";

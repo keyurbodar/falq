@@ -1,5 +1,5 @@
-import type { EnvironmentIssueEntry } from "@falq/client-runtime/issue-list";
-import { formatCount } from "@falq/shared/usageFormat";
+import type { EnvironmentIssueEntry } from "@t3tools/client-runtime/issue-list";
+import { formatCount } from "@t3tools/shared/usageFormat";
 import { MessageSquareIcon } from "lucide-react";
 import { memo } from "react";
 

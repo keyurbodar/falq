@@ -1,4 +1,4 @@
-import { presentThreadShell } from "@falq/client-runtime/state/shell";
+import { presentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   EnvironmentId,
   MessageId,
@@ -7,13 +7,13 @@ import {
   TurnItemId,
   ProjectId,
   ThreadId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2TurnItem,
   OrchestrationV2ThreadProjection,
-} from "@falq/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 
 import type { ChatMessage, Thread } from "./types";

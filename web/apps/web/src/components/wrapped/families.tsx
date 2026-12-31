@@ -1,6 +1,6 @@
-import { getProviderClient } from "@falq/client-runtime/provider-clients";
-import type { WrappedFamily } from "@falq/contracts/wrapped";
-import type { WrappedReport } from "@falq/shared/wrappedReport";
+import { getProviderClient } from "@t3tools/client-runtime/provider-clients";
+import type { WrappedFamily } from "@t3tools/contracts/wrapped";
+import type { WrappedReport } from "@t3tools/shared/wrappedReport";
 import type { CSSProperties } from "react";
 
 import { CLAUDE_LOGO_PATH, OPENAI_LOGO_PATH } from "../logoPaths";

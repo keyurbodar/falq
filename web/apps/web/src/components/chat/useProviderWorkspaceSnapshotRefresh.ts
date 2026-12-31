@@ -1,11 +1,11 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   createProviderWorkspaceSnapshotRefreshAtomFamily,
   isProviderWorkspaceSnapshotScanning,
   type ProviderWorkspaceSnapshotRefreshState,
-} from "@falq/client-runtime/providerSkills";
+} from "@t3tools/client-runtime/providerSkills";
 import * as Atom from "effect/reactivity/Atom";
 
 import { serverEnvironment } from "../../state/server";

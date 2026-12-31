@@ -1,21 +1,21 @@
-import { AuthRelayReadScope, AuthRelayWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { AuthRelayReadScope, AuthRelayWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   EnvironmentHttpBadRequestError,
   EnvironmentHttpConflictError,
   EnvironmentHttpForbiddenError,
   EnvironmentHttpInternalServerError,
   EnvironmentHttpUnauthorizedError,
-} from "@falq/contracts/environmentConnectHttp";
+} from "@t3tools/contracts/environmentConnectHttp";
 import {
   EnvironmentCloudEndpointUnavailableError,
   type EnvironmentCloudLinkStateResult,
-} from "@falq/contracts/environmentHttp";
+} from "@t3tools/contracts/environmentHttp";
 import type {
   RelayEnvironmentLinkResponse,
   RelayManagedEndpointProviderKind,
-} from "@falq/contracts/relay";
-import { WS_METHODS } from "@falq/contracts/rpc";
+} from "@t3tools/contracts/relay";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

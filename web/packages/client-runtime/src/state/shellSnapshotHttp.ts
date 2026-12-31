@@ -1,5 +1,5 @@
-import { EnvironmentHttpCommonError } from "@falq/contracts/environmentHttp";
-import { OrchestrationV2ShellResumable } from "@falq/contracts/orchestrationV2";
+import { EnvironmentHttpCommonError } from "@t3tools/contracts/environmentHttp";
+import { OrchestrationV2ShellResumable } from "@t3tools/contracts/orchestrationV2";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -133,7 +133,7 @@ export class ShellSnapshotLoader extends Context.Service<
       options?: ShellSnapshotOptions,
     ) => Effect.Effect<Option.Option<ShellHttpAnswer>>;
   }
->()("@falq/client-runtime/state/shellSnapshotHttp/ShellSnapshotLoader") {}
+>()("@t3tools/client-runtime/state/shellSnapshotHttp/ShellSnapshotLoader") {}
 
 export const layer: Layer.Layer<ShellSnapshotLoader, never, HttpClient.HttpClient> = Layer.effect(
   ShellSnapshotLoader,
@@ -147,8 +147,6 @@ export const layer: Layer.Layer<ShellSnapshotLoader, never, HttpClient.HttpClien
     );
     return ShellSnapshotLoader.of({
       load: Effect.fn("ShellSnapshotLoader.load")(function (prepared, options) {
-        // Falq's session reads its bootstrap itself and delivers it with the subscription.
-        if (prepared.transport === "falq") return Effect.succeed(Option.none<ShellHttpAnswer>());
         return fetchEnvironmentShellSnapshot({
           prepared,
           signer,

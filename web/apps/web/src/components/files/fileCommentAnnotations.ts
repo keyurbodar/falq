@@ -10,7 +10,6 @@ export interface FileCommentAnnotationEntry {
   startLine: number;
   endLine: number;
   text: string;
-  restored?: boolean;
 }
 
 export interface FileCommentAnnotationGroup {

@@ -1,15 +1,16 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   ServerInstallation,
   ServerSelfUpdateCapability,
-} from "@falq/contracts/environment";
-import type { ServerConfig } from "@falq/contracts/server";
-import type { ServerUpdateState } from "@falq/client-runtime/state/server";
-import { compareSemverVersions, parseSemver } from "@falq/shared/semver";
+} from "@t3tools/contracts/environment";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
+import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
 
 import { APP_VERSION } from "./branding";
-import { getLocalStorageItem, jsonCodec, setLocalStorageItem } from "./hooks/useLocalStorage";
+import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
 import type { MessageResolver } from "./i18n/messages";
 
 export interface VersionMismatch {
@@ -30,20 +31,11 @@ export function dismissServerUpdateFailure(state: ServerUpdateState): void {
   if (state.status === "failed") dismissedServerUpdateFailures.add(state);
 }
 
-interface VersionMismatchDismissals {
-  readonly keys: readonly string[];
-}
-
-const VersionMismatchDismissalsSchema = jsonCodec<VersionMismatchDismissals>((raw) => {
-  if (typeof raw !== "object" || raw === null || !("keys" in raw)) {
-    throw new TypeError("Expected VersionMismatchDismissals object");
-  }
-  const { keys } = raw as { keys: unknown };
-  if (!Array.isArray(keys) || !keys.every((k): k is string => typeof k === "string")) {
-    throw new TypeError("Expected string array for keys");
-  }
-  return { keys };
+const VersionMismatchDismissalsSchema = Schema.Struct({
+  keys: Schema.Array(Schema.String),
 });
+
+type VersionMismatchDismissals = typeof VersionMismatchDismissalsSchema.Type;
 
 function normalizeVersion(version: string | null | undefined): string | null {
   const trimmed = version?.trim();
@@ -85,7 +77,7 @@ export function resolveVersionMismatch(
     clientVersion: normalizedClientVersion,
     serverVersion: normalizedServerVersion,
     hint: resolve(
-      msg("Version mismatch. Try syncing the client and server to the same Falq version."),
+      msg("Version mismatch. Try syncing the client and server to the same T3 Code version."),
     ),
   };
 }

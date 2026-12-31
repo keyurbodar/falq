@@ -2,7 +2,7 @@ import {
   isDeliveredProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 
 export function unsentManualContinuationSource(
   run: Pick<OrchestrationV2Run, "manualContinuationOfRunId"> | undefined,

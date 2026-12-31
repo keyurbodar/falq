@@ -38,20 +38,6 @@ export function isChunkLoadError(error: unknown): boolean {
 
 export const chunkLoadState = { reloadScheduled: false };
 
-let appBooted = false;
-let chunkUpdateAvailableHandler: (() => void) | null = null;
-
-export function markAppBooted(): void {
-  appBooted = true;
-}
-
-export function registerChunkUpdateAvailableHandler(handler: () => void): () => void {
-  chunkUpdateAvailableHandler = handler;
-  return () => {
-    if (chunkUpdateAvailableHandler === handler) chunkUpdateAvailableHandler = null;
-  };
-}
-
 let pendingOptionalLoads = 0;
 const optionalChunkErrors = new WeakSet<object>();
 const requiredChunkLoadErrors = new WeakSet<object>();
@@ -92,10 +78,6 @@ export function trackRequiredChunkLoad<T>(load: () => Promise<T>): Promise<T> {
 }
 
 function scheduleChunkReload(): boolean {
-  if (appBooted && chunkUpdateAvailableHandler) {
-    chunkUpdateAvailableHandler();
-    return false;
-  }
   if (!reloadOnceForChunkLoadError()) return false;
   chunkLoadState.reloadScheduled = true;
   return true;

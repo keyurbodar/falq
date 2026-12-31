@@ -6,19 +6,19 @@ import * as NodeDns from "node:dns";
 import * as NodeOS from "node:os";
 import * as NodeSea from "node:sea";
 
-export const Platform = Context.Reference<NodeJS.Platform>("@falq/shared/HostProcess/Platform", {
+export const Platform = Context.Reference<NodeJS.Platform>("@t3tools/shared/HostProcess/Platform", {
   defaultValue: () => process.platform,
 });
 
 export const Architecture = Context.Reference<NodeJS.Architecture>(
-  "@falq/shared/HostProcess/Architecture",
+  "@t3tools/shared/HostProcess/Architecture",
   {
     defaultValue: () => process.arch,
   },
 );
 
 export const KernelRelease = Context.Reference<string>(
-  "@falq/shared/HostProcess/KernelRelease",
+  "@t3tools/shared/HostProcess/KernelRelease",
   {
     defaultValue: () => NodeOS.release(),
   },
@@ -47,7 +47,7 @@ function readGlibcVersionRuntime(): string | undefined {
 }
 
 export const LinuxLibc = Context.Reference<"gnu" | "musl">(
-  "@falq/shared/HostProcess/LinuxLibc",
+  "@t3tools/shared/HostProcess/LinuxLibc",
   {
     defaultValue: () => (readGlibcVersionRuntime() === undefined ? "musl" : "gnu"),
   },
@@ -55,17 +55,17 @@ export const LinuxLibc = Context.Reference<"gnu" | "musl">(
 
 /** The running glibc, such as `2.39`; undefined off glibc. */
 export const GlibcVersion = Context.Reference<string | undefined>(
-  "@falq/shared/HostProcess/GlibcVersion",
+  "@t3tools/shared/HostProcess/GlibcVersion",
   {
     defaultValue: readGlibcVersionRuntime,
   },
 );
 
-export const Hostname = Context.Reference<string>("@falq/shared/HostProcess/Hostname", {
+export const Hostname = Context.Reference<string>("@t3tools/shared/HostProcess/Hostname", {
   defaultValue: () => NodeOS.hostname(),
 });
 
-export const Username = Context.Reference<string | null>("@falq/shared/HostProcess/Username", {
+export const Username = Context.Reference<string | null>("@t3tools/shared/HostProcess/Username", {
   defaultValue: () => {
     try {
       return NodeOS.userInfo().username.trim() || null;
@@ -76,46 +76,46 @@ export const Username = Context.Reference<string | null>("@falq/shared/HostProce
 });
 
 export const HomeDirectory = Context.Reference<string>(
-  "@falq/shared/HostProcess/HomeDirectory",
+  "@t3tools/shared/HostProcess/HomeDirectory",
   {
     defaultValue: () => NodeOS.homedir(),
   },
 );
 
 export const Environment = Context.Reference<NodeJS.ProcessEnv>(
-  "@falq/shared/HostProcess/Environment",
+  "@t3tools/shared/HostProcess/Environment",
   {
     defaultValue: () => process.env,
   },
 );
 
 export const WorkingDirectory = Context.Reference<string>(
-  "@falq/shared/HostProcess/WorkingDirectory",
+  "@t3tools/shared/HostProcess/WorkingDirectory",
   {
     defaultValue: () => process.cwd(),
   },
 );
 
 export const ExecutablePath = Context.Reference<string>(
-  "@falq/shared/HostProcess/ExecutablePath",
+  "@t3tools/shared/HostProcess/ExecutablePath",
   {
     defaultValue: () => process.execPath,
   },
 );
 
 export const Arguments = Context.Reference<ReadonlyArray<string>>(
-  "@falq/shared/HostProcess/Arguments",
+  "@t3tools/shared/HostProcess/Arguments",
   {
     defaultValue: () => process.argv,
   },
 );
 
 /** Original shell command spelling; argv[0] and execPath instead identify the resolved binary. */
-export const InvokedAs = Context.Reference<string>("@falq/shared/HostProcess/InvokedAs", {
+export const InvokedAs = Context.Reference<string>("@t3tools/shared/HostProcess/InvokedAs", {
   defaultValue: () => process.argv0,
 });
 
-export const IsExecutable = Context.Reference<boolean>("@falq/shared/HostProcess/IsExecutable", {
+export const IsExecutable = Context.Reference<boolean>("@t3tools/shared/HostProcess/IsExecutable", {
   defaultValue: () => NodeSea.isSea(),
 });
 
@@ -130,7 +130,7 @@ export class HostnameLookupError extends Schema.TaggedError<HostnameLookupError>
 
 /** Includes hostname-resolved addresses absent from interfaces, such as Debian's 127.0.1.1 used by Firefox locks. */
 export const Addresses = Context.Reference<Effect.Effect<ReadonlySet<string>>>(
-  "@falq/shared/HostProcess/Addresses",
+  "@t3tools/shared/HostProcess/Addresses",
   {
     // The enclosing operation owns the span for this inline handler.
     defaultValue: Effect.fnUntraced(function* () {
@@ -155,7 +155,7 @@ export const Addresses = Context.Reference<Effect.Effect<ReadonlySet<string>>>(
  * (macOS utun, WireGuard, tun), which no LAN peer reaches.
  */
 export const TunnelAddresses = Context.Reference<Effect.Effect<ReadonlySet<string>>>(
-  "@falq/shared/HostProcess/TunnelAddresses",
+  "@t3tools/shared/HostProcess/TunnelAddresses",
   {
     defaultValue: () =>
       Effect.sync(
@@ -173,7 +173,7 @@ export const TunnelAddresses = Context.Reference<Effect.Effect<ReadonlySet<strin
 
 export const NetworkInterfaces = Context.Reference<
   () => ReturnType<typeof NodeOS.networkInterfaces>
->("@falq/shared/HostProcess/NetworkInterfaces", {
+>("@t3tools/shared/HostProcess/NetworkInterfaces", {
   defaultValue: () => NodeOS.networkInterfaces,
 });
 
@@ -195,7 +195,7 @@ const readInternetAddress = Effect.promise(async () => {
 
 /** The local IPv4 address new internet connections use; undefined offline and on Windows. */
 export const InternetAddress = Context.Reference<Effect.Effect<string | undefined>>(
-  "@falq/shared/HostProcess/InternetAddress",
+  "@t3tools/shared/HostProcess/InternetAddress",
   {
     // Not tried on Windows yet: the UDP bind may make its firewall ask the user.
     defaultValue: () =>
@@ -204,18 +204,18 @@ export const InternetAddress = Context.Reference<Effect.Effect<string | undefine
 );
 
 export const AvailableMemoryBytes = Context.Reference<() => number>(
-  "@falq/shared/HostProcess/AvailableMemoryBytes",
+  "@t3tools/shared/HostProcess/AvailableMemoryBytes",
   { defaultValue: () => process.availableMemory },
 );
 
 export const TotalMemoryBytes = Context.Reference<() => number>(
-  "@falq/shared/HostProcess/TotalMemoryBytes",
+  "@t3tools/shared/HostProcess/TotalMemoryBytes",
   {
     defaultValue: () => NodeOS.totalmem,
   },
 );
 
-export const UserId = Context.Reference<number | undefined>("@falq/shared/HostProcess/UserId", {
+export const UserId = Context.Reference<number | undefined>("@t3tools/shared/HostProcess/UserId", {
   defaultValue: () => process.getuid?.(),
 });
 

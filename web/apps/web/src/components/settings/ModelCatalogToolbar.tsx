@@ -1,6 +1,6 @@
-import { speechLanguageLabel } from "@falq/client-runtime/speech-model-search";
+import { speechLanguageLabel } from "@t3tools/client-runtime/speech-model-search";
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
-import { foldSearchText } from "@falq/shared/path";
+import { foldSearchText } from "@t3tools/shared/path";
 import { ArrowDownUpIcon, LanguagesIcon, SearchIcon } from "lucide-react";
 import { T, useGT, useLocale } from "gt-react";
 import { useState } from "react";

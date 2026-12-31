@@ -1,16 +1,16 @@
 import { scopedProjectKey, scopeProjectRef } from "../environment/scoped.ts";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   repositoryGroupingDisplayNameOf,
   repositoryGroupingKeyOf,
   type ScopedProjectRef,
-} from "@falq/contracts/environment";
-import type { SidebarProjectGroupingMode, ClientSettings } from "@falq/contracts/settings";
+} from "@t3tools/contracts/environment";
+import type { SidebarProjectGroupingMode, ClientSettings } from "@t3tools/contracts/settings";
 import {
   isUncPath,
   isWindowsAbsolutePath,
   normalizeProjectPathForDispatch,
-} from "@falq/shared/path";
+} from "@t3tools/shared/path";
 
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 import { normalizeProjectPathForComparison, preferredPathSeparator } from "./projects.ts";

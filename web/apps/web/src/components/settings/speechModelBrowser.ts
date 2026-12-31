@@ -1,6 +1,6 @@
-import type { EnvironmentSpeechModel, SpeechBenchmarkTier } from "@falq/contracts/speech";
-import { speechModelMatchesSearch } from "@falq/client-runtime/speech-model-search";
-import { recommendSpeechModels } from "@falq/shared/speech";
+import type { EnvironmentSpeechModel, SpeechBenchmarkTier } from "@t3tools/contracts/speech";
+import { speechModelMatchesSearch } from "@t3tools/client-runtime/speech-model-search";
+import { recommendSpeechModels } from "@t3tools/shared/speech";
 
 export type SpeechModelSort = "recommended" | "size" | "accuracy" | "speed";
 

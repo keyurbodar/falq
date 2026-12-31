@@ -1,11 +1,11 @@
 import type * as React from "react";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   PullRequestCheck,
   PullRequestChecksState,
   PullRequestRef,
-} from "@falq/contracts/pullRequest";
+} from "@t3tools/contracts/pullRequest";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 

@@ -1,37 +1,39 @@
 import { useAtomValue } from "@effect/atom-react";
-import { parseScopedThreadKey, scopedThreadKey } from "@falq/client-runtime/environment";
-import { parseThreadKey, threadKey } from "@falq/client-runtime/state/entities";
+import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   threadErrorText,
+  threadFamilyRead,
   type ThreadSyncError,
   visibilityParentKey,
-} from "@falq/client-runtime/state/threads";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+} from "@t3tools/client-runtime/state/threads";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
-import { Navigate, useNavigate, useRouterState } from "@tanstack/react-router";
+import * as Atom from "effect/reactivity/Atom";
+import { Link, Navigate, useNavigate, useRouterState } from "@tanstack/react-router";
 import { T, useMessages } from "gt-react";
 import { useEffect, useState } from "react";
 
 import ChatView from "./ChatView";
 import { PoppedOutThreadState } from "./ThreadPopoutHost";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
+import {
+  BackgroundThreadContext,
+  HiddenThreadContext,
+  useDeferredBackgroundInert,
+} from "./chat/backgroundThread";
+import { Button } from "./ui/button";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
-import { environmentCatalog } from "../connection/catalog";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { isElectron } from "../env";
-import { resolveLegacyFalqRedirect } from "../lib/falqLegacyEnv";
-import { readPreparedConnection } from "../state/session";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
-import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
-import { publicTargetId, resolvePublicThreadId } from "../plugins/hostModels";
-import { usePaneScope, usePaneThreadId } from "../plugins/paneScope";
 import { useThreadPopout } from "../threadPopoutStore";
 import { useAnyEnvironmentHiding, useQuietThreadShell } from "../state/entities";
 import { environmentUnreachableAtom } from "../state/presentation";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { useEnvironmentShellStatus } from "../state/shell";
+import { serverEnvironment } from "../state/server";
+import { environmentShell, useEnvironmentShellStatus } from "../state/shell";
 import { environmentThreadShells, threadFamilies, useEnvironmentThread } from "../state/threads";
 import {
   buildThreadRouteParams,
@@ -40,6 +42,8 @@ import {
   type ThreadRouteRenderState,
   type ThreadRouteTarget,
 } from "../threadRoutes";
+
+const NO_THREAD = Atom.make(undefined);
 
 /**
  * Keeps the family of an open thread the shell leaves out (an older settled thread) in the shell
@@ -86,17 +90,17 @@ export function useThreadLoadFailure(
  * Unkeyed so navigating between server threads reuses one ChatView. Rendered by the `_chat`
  * layout, since an element only survives a route swap when the same parent renders it. Draft
  * promotion runs in the draft store; this only follows the redirect it leaves behind.
+ * `background` keeps the thread mounted, inert and in place under Settings or Usage.
  */
-export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTarget }) {
-  // In a tiled pane the pane says which thread this is, and only the pane of the thread in the
-  // address may change the address.
-  const inPane = usePaneScope() !== null;
-  const routeId = publicTargetId(useThreadRouteTarget());
-  const paneThreadId = usePaneThreadId(publicTargetId(routeTarget));
-  const paneTarget = inPane && paneThreadId !== null ? resolvePublicThreadId(paneThreadId) : null;
-  const target = paneTarget ?? routeTarget;
-  const followsRoute = !inPane || paneThreadId === routeId;
+export function ThreadRouteView({
+  target,
+  background = false,
+}: {
+  target: ThreadRouteTarget;
+  background?: boolean;
+}) {
   const navigate = useNavigate();
+  const inert = useDeferredBackgroundInert(background);
   // Matches still name the thread being left while a navigation away from it loads.
   const navigating = useRouterState({ select: (state) => state.isLoading });
   const draftId = target.kind === "draft" ? target.draftId : null;
@@ -107,24 +111,6 @@ export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTa
     draftId === null ? null : store.getPromotedDraftRedirect(draftId),
   );
   const serverThreadRef = target.kind === "server" ? target.threadRef : null;
-  const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
-  let primaryEnvId: EnvironmentId | null = null;
-  for (const [id, entry] of catalog.entries) {
-    if (entry.target._tag === "PrimaryConnectionTarget") {
-      primaryEnvId = id;
-      break;
-    }
-  }
-  const primaryTransport =
-    primaryEnvId === null ? undefined : readPreparedConnection(primaryEnvId)?.transport;
-  const legacyFalqRedirectEnvId =
-    serverThreadRef !== null && catalog.isReady
-      ? resolveLegacyFalqRedirect({
-          environmentId: serverThreadRef.environmentId,
-          catalogEntries: catalog.entries,
-          primaryTransport,
-        })
-      : null;
   const serverThreadShell = useQuietThreadShell(serverThreadRef);
   // One view per thread: its own window has the chat, so this one offers the way back.
   const poppedOut = useThreadPopout(serverThreadRef) !== undefined;
@@ -180,9 +166,8 @@ export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTa
   const hidingAnywhere = useAnyEnvironmentHiding();
   const draftRedirectShell = useQuietThreadShell(draftRedirect ?? null);
   const hiddenByTagFilter = serverThreadRef !== null && hiddenKeys.has(threadKey(serverThreadRef));
-  // Cached detail can predate a tag or an archive, so while hiding an off-shell thread opens only
-  // as the child of a loaded, visible parent (lineage never changes); anything else stays closed.
-  const offShellBlocked =
+  // A new visit cannot rely on cached detail to decide whether a root is visible.
+  const needsVisibilityCheck =
     hidingAnywhere &&
     unlistedThreadRef !== null &&
     !(
@@ -190,7 +175,41 @@ export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTa
       unlistedParentShell !== null &&
       !hiddenKeys.has(unlistedParentKey)
     );
+  const checkingVisibility = useAtomValue(
+    needsVisibilityCheck
+      ? threadFamilies.familyAtom(unlistedThreadRef.environmentId, unlistedThreadRef.threadId)
+      : NO_THREAD,
+    (family) => family !== undefined && threadFamilyRead(family) === "pending",
+  );
+  const removedAt = useAtomValue(
+    unlistedThreadRef === null
+      ? NO_THREAD
+      : environmentShell.stateValueAtom(unlistedThreadRef.environmentId),
+    (shell) => shell?.removedAt.get(unlistedThreadRef!.threadId),
+  );
+  // Only a continuously open route can keep its cached detail through a partial shell.
+  const key = serverThreadRef === null ? null : scopedThreadKey(serverThreadRef);
+  const [openKey, setOpenKey] = useState<string | null>(null);
+  const previouslyOpen = key !== null && openKey === key;
+  const hiddenTags = useAtomValue(
+    needsVisibilityCheck
+      ? serverEnvironment.hiddenThreadTagsAtom(unlistedThreadRef.environmentId)
+      : NO_THREAD,
+  );
+  // An already visible thread can stay mounted while its family loads, unless its parent is hidden
+  // or, for a root, its detail learned a hidden tag first.
+  const offShellBlocked =
+    needsVisibilityCheck &&
+    !(
+      previouslyOpen &&
+      checkingVisibility &&
+      (unlistedParentKey === null
+        ? !hiddenTags?.some((tag) => unlistedThread?.tags?.includes(tag))
+        : !hiddenKeys.has(unlistedParentKey))
+    );
   const renderState = resolveThreadRouteRenderState({
+    previouslyOpen,
+    removedAt,
     bootstrapComplete,
     serverThreadExists: serverThreadShell !== null,
     serverThreadDeleted: serverThreadShell?.deletedAt != null,
@@ -198,6 +217,14 @@ export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTa
     draftThreadExists: draftThread !== null,
     environmentUnreachable,
   });
+  const nextOpenKey =
+    renderState === "ready" &&
+    !hiddenByTagFilter &&
+    !offShellBlocked &&
+    (bootstrapComplete || openKey === key)
+      ? key
+      : null;
+  if (nextOpenKey !== openKey) setOpenKey(nextOpenKey);
   const loadFailure = useThreadLoadFailure(
     unlistedThreadRef,
     renderState,
@@ -213,11 +240,11 @@ export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTa
       const { clearPendingFileDropsForThread } = useSidebarPendingFileDropStore.getState();
       clearPendingFileDropsForThread(target.threadRef);
       // A navigation under way, such as archive opening the project's draft, is not replaced.
-      if (!navigating && followsRoute) {
+      if (!background && !navigating) {
         void navigate({ to: "/", replace: true });
       }
     }
-  }, [bootstrapComplete, followsRoute, navigate, navigating, renderState, target]);
+  }, [background, bootstrapComplete, navigate, navigating, renderState, target]);
 
   let view: React.ReactNode = null;
   let redirect: React.ReactNode = null;
@@ -273,19 +300,6 @@ export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTa
     } else {
       redirect = <Navigate to="/" replace />;
     }
-  } else if (legacyFalqRedirectEnvId !== null) {
-    redirect = (
-      <Navigate
-        to="/$environmentId/$threadId"
-        params={buildThreadRouteParams({
-          environmentId: legacyFalqRedirectEnvId,
-          threadId: target.threadRef.threadId,
-        })}
-        search
-        hash
-        replace
-      />
-    );
   } else if (renderState === "unreachable" || (offShellBlocked && environmentUnreachable)) {
     view = <UnreachableEnvironmentState />;
   } else if (hiddenByTagFilter) {
@@ -293,8 +307,10 @@ export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTa
   } else if (loadFailure !== null) {
     view = <ThreadLoadFailedState error={loadFailure} />;
   } else if (offShellBlocked) {
-    // Before the shell bootstraps, a listed visible thread can still look off-shell.
-    if (bootstrapComplete && unlistedThread !== null) redirect = <Navigate to="/" replace />;
+    // A fresh shell can omit a visible settled root until its family arrives.
+    if (bootstrapComplete && unlistedThread !== null && !checkingVisibility) {
+      redirect = <Navigate to="/" replace />;
+    }
   } else if (poppedOut) {
     view = (
       <>
@@ -313,34 +329,16 @@ export function ThreadRouteView({ target: routeTarget }: { target: ThreadRouteTa
     );
   }
 
-  if (!followsRoute) {
-    const missing = view === null && (redirect !== null || renderState === "missing");
-    redirect = missing ? <PaneThreadGoneState /> : null;
-  }
-
   return (
     <SidebarInset
-      className={
-        inPane
-          ? "h-full min-h-0 overflow-hidden overscroll-y-none"
-          : "h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh"
-      }
+      className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh"
+      inert={inert}
     >
-      {view}
-      {redirect}
+      <BackgroundThreadContext value={background}>
+        <HiddenThreadContext value={background}>{view}</HiddenThreadContext>
+      </BackgroundThreadContext>
+      {background ? null : redirect}
     </SidebarInset>
-  );
-}
-
-function PaneThreadGoneState() {
-  return (
-    <Empty className="flex-1">
-      <EmptyHeader>
-        <EmptyTitle>
-          <T>This thread is not available</T>
-        </EmptyTitle>
-      </EmptyHeader>
-    </Empty>
   );
 }
 
@@ -369,6 +367,11 @@ function UnreachableEnvironmentState() {
           <T>This thread is on an environment this app is not connected to.</T>
         </EmptyDescription>
       </EmptyHeader>
+      <EmptyContent>
+        <Button render={<Link to="/settings/connections" />} size="sm">
+          <T>Open Environments</T>
+        </Button>
+      </EmptyContent>
     </Empty>
   );
 }

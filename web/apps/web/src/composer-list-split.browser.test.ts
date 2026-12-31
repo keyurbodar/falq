@@ -13,7 +13,7 @@ import {
   ComposerTaskItemExtension,
   serializeEditorDoc,
   splitOrLiftListItem,
-} from "@falq/client-runtime/composer-editor/rich-text-doc";
+} from "@t3tools/client-runtime/composer-editor/rich-text-doc";
 
 // ProseMirror's DOM observer can flush on a timer after a test ends, which
 // throws once its DOM is gone, so every editor is acquired with `using`.
@@ -83,6 +83,17 @@ describe("Backspace at the start of a line", () => {
       expect(storedDraft(editor)).toBe(expected);
     },
   );
+
+  it("restarts the nested items a lifted item adopts", () => {
+    using editor = makeEditor("9. Plan\n   1. First\n   2. Second\n   3. Third\n      - Deep");
+    placeCaret(editor, "Second");
+    // The keyboardShortcut command misplaces the later steps of a multi-step edit.
+    const event = new KeyboardEvent("keydown", { key: "Backspace" });
+    expect(editor.view.someProp("handleKeyDown", (fn) => fn(editor.view, event))).toBe(true);
+    expect(storedDraft(editor)).toBe(
+      "9. Plan\n   1. First\n10. Second\n    1. Third\n       - Deep",
+    );
+  });
 });
 
 describe("blocks that a list item or quote cannot hold", () => {

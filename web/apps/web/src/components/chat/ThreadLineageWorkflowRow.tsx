@@ -2,12 +2,12 @@ import {
   workflowMemberModelSelection,
   type SubagentWorkflowGroup,
   type RuntimeSubagent,
-} from "@falq/client-runtime/state/subagentRuntime";
-import type { SideThreadOpenIntent } from "@falq/client-runtime/side-thread";
+} from "@t3tools/client-runtime/state/subagentRuntime";
+import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProvider } from "@falq/contracts/server";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { msg, T, useGT, useMessages, plural, part, type Msg } from "gt-react";
 import { ChevronDownIcon, SquareIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";

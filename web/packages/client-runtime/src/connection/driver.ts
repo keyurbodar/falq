@@ -16,12 +16,10 @@ import * as HttpClient from "effect/http/HttpClient";
 
 import type { ConnectionCatalogEntry, ConnectionRoute } from "./catalog.ts";
 import type {
-  BearerConnectionTarget,
   ConnectionAttemptError,
   ConnectionAttemptStage,
   ConnectionTarget,
   PreparedConnection,
-  PrimaryConnectionTarget,
 } from "./model.ts";
 import { ConnectionTransientError } from "./model.ts";
 import { isHostCredentialRefusal, mapRemoteEnvironmentError } from "./errors.ts";
@@ -65,31 +63,6 @@ export interface EnvironmentConnectionLease extends RouteConnection {
 }
 
 export type RouteCheck = "answered" | "silent" | "unchecked";
-
-export interface PrimaryBearerTarget {
-  readonly target: BearerConnectionTarget;
-  readonly httpBaseUrl: string;
-  readonly wsBaseUrl: string;
-  readonly bearerToken: string | null;
-}
-
-export interface PrimaryTransport {
-  readonly prepare: (
-    target: PrimaryConnectionTarget,
-  ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
-  readonly prepareBearer?: (
-    input: PrimaryBearerTarget,
-  ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
-  readonly connect: (
-    prepared: PreparedConnection,
-  ) => Effect.Effect<RpcSession.RpcSession, ConnectionAttemptError, Scope.Scope>;
-  readonly check: (host: Pick<PrimaryConnectionTarget, "httpBaseUrl">) => Effect.Effect<RouteCheck>;
-}
-
-export const PrimaryConnectionTransport = Context.Reference<PrimaryTransport | null>(
-  "@falq/client-runtime/connection/driver/PrimaryConnectionTransport",
-  { defaultValue: () => null },
-);
 /**
  * "unprepared" means the route answered its check but could not be prepared;
  * "refused" means its host refused this device's credential.
@@ -103,7 +76,7 @@ export type RouteOrder = "responsive" | "saved";
  * routes a shared head start, trading slower relay fallback for saved priority.
  */
 export const ConnectionRouteOrder = Context.Reference<RouteOrder>(
-  "@falq/client-runtime/connection/driver/ConnectionRouteOrder",
+  "@t3tools/client-runtime/connection/driver/ConnectionRouteOrder",
   { defaultValue: () => "responsive" },
 );
 
@@ -150,7 +123,7 @@ export class ConnectionDriver extends Context.Service<
     /** Asks the host behind a live session to answer a fresh request on the session's own origin. */
     readonly checkHost: (prepared: PreparedConnection) => Effect.Effect<RouteCheck>;
   }
->()("@falq/client-runtime/connection/driver/ConnectionDriver") {}
+>()("@t3tools/client-runtime/connection/driver/ConnectionDriver") {}
 
 const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")(function* <R>(
   entry: ConnectionCatalogEntry,
@@ -547,19 +520,16 @@ export const make = Effect.gen(function* () {
       prepared.socketHeaders !== undefined && prepared.httpAuthorization?._tag === "Bearer"
         ? prepared.httpAuthorization.token
         : undefined;
-    const primaryTransport = yield* PrimaryConnectionTransport;
     const session = yield* Effect.gen(function* () {
       yield* reportProgress({ stage: "opening", prepared });
-      const opened = yield* primaryTransport !== null && prepared.transport === "falq"
-        ? primaryTransport.connect(prepared)
-        : sessions.connect(prepared);
+      const opened = yield* sessions.connect(prepared);
       yield* reportProgress({ stage: "synchronizing", prepared, session: opened });
       yield* opened.ready;
       return opened;
     }).pipe(
       Effect.catchIf(
         (error) =>
-          prepared.transport !== "falq" && directBearerToken !== undefined &&
+          directBearerToken !== undefined &&
           error._tag === "ConnectionTransientError" &&
           error.reason === "transport",
         (transportError) =>

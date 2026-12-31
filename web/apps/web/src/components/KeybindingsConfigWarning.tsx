@@ -1,10 +1,10 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { EditorId } from "@falq/contracts/editor";
-import type { ServerConfigIssue } from "@falq/contracts/server";
-import { keybindingIssueReason } from "@falq/client-runtime/keybinding-issues";
-import { squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EditorId } from "@t3tools/contracts/editor";
+import type { ServerConfigIssue } from "@t3tools/contracts/server";
+import { keybindingIssueReason } from "@t3tools/client-runtime/keybinding-issues";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { useMessages, T, useGT, Var } from "gt-react";
 
 import { useOpenInPreferredEditor } from "../editorPreferences";

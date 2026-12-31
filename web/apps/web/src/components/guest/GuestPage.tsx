@@ -1,6 +1,6 @@
 import { APP_DISPLAY_NAME } from "~/branding";
 import { useBroadcastModeEnabled } from "~/hooks/useBroadcastMode";
-import { GuestMessageId } from "@falq/contracts/baseSchemas";
+import { GuestMessageId } from "@t3tools/contracts/baseSchemas";
 import {
   GUEST_MESSAGE_MAX_LENGTH,
   GUEST_HISTORY_ROUTE,
@@ -10,19 +10,19 @@ import {
   type GuestRedeemRequest,
   type ThreadGuestMessage,
   type ThreadGuestMessageStatus,
-} from "@falq/contracts/guestShare";
-import type { GuestShareView, GuestThreadModel } from "@falq/contracts/guestStream";
+} from "@t3tools/contracts/guestShare";
+import type { GuestShareView, GuestThreadModel } from "@t3tools/contracts/guestStream";
 import {
   OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadProjection,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { formatAttachmentSize } from "@falq/client-runtime/state/attachments";
+import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import {
   EMPTY_EARLIER_HISTORY_CONTINUATION_BUDGET,
   nextEarlierHistoryContinuationBudget,
-} from "@falq/client-runtime/state/thread-history-merge";
+} from "@t3tools/client-runtime/state/thread-history-merge";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { ArrowUpIcon, PaperclipIcon, XIcon } from "lucide-react";
 import {

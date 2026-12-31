@@ -1,7 +1,7 @@
 import { msg } from "gt-i18n";
-import { translatableMessage } from "../errors/translatable.ts";
-import { remapComposerContextAttachments } from "@falq/shared/composerContextReferences";
-import type { ThreadToolOverrides } from "@falq/contracts/agentTools";
+import { translatableMessage, withI18nMessage } from "../errors/translatable.ts";
+import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
+import type { ThreadToolOverrides } from "@t3tools/contracts/agentTools";
 import {
   CommandId,
   CheckpointId,
@@ -10,43 +10,47 @@ import {
   type NodeId,
   type PlanId,
   type ProjectId,
+  type RunAttemptId,
   type RunId,
   type RuntimeRequestId,
   type ThreadId,
   type GuestMessageId,
   type GuestShareId,
-} from "@falq/contracts/baseSchemas";
-import type { ChatAttachment, UploadChatAttachment } from "@falq/contracts/chatAttachment";
-import type { ThreadEnvMode } from "@falq/contracts/environment";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+} from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment, UploadChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ThreadEnvMode } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { OrchestrationDispatchCommandError } from "@t3tools/contracts/orchestrationDispatch";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2CheckpointUnavailableError,
+  OrchestrationV2DispatchCommandError,
   type OrchestrationV2Command,
   type OrchestrationV2CreationSource,
   type OrchestrationV2GetThreadProjectionInput,
   type ThreadGroup,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import type {
   ProjectIconOverride,
   ProjectScript,
   ProjectTrackedFolder,
-} from "@falq/contracts/project";
+} from "@t3tools/contracts/project";
 import type {
   ProviderApprovalDecision,
   ProviderInteractionMode,
   ProviderUserInputAnswers,
   RuntimeMode,
-} from "@falq/contracts/providerPolicy";
-import { WS_METHODS } from "@falq/contracts/rpc";
-import type { ThreadLinkedPullRequest } from "@falq/contracts/threadPullRequest";
-import { derivePendingBackgroundWork } from "@falq/shared/orchestrationV2PendingBackgroundWork";
-import { visibleThreadPullRequests } from "@falq/shared/threadPullRequests";
+} from "@t3tools/contracts/providerPolicy";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
+import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
@@ -155,7 +159,7 @@ export type MarkThreadUnreadInput = ThreadCommandInput;
 
 export interface UpdateThreadMetadataInput extends ThreadCommandInput {
   readonly limitRecovery?:
-    | import("@falq/contracts/orchestrationV2").OrchestrationV2LimitRecoveryUpdate
+    | import("@t3tools/contracts/orchestrationV2").OrchestrationV2LimitRecoveryUpdate
     | null;
   readonly title?: string;
   readonly modelSelection?: ModelSelection;
@@ -226,8 +230,8 @@ export interface StartThreadTurnInput extends ThreadCommandInput {
     readonly role: "user";
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment | UploadChatAttachment>;
-    readonly context?: import("@falq/contracts/composerContext").OrchestrationMessageContext;
-    readonly idleCompaction?: import("@falq/contracts/orchestrationV2").OrchestrationV2IdleCompaction;
+    readonly context?: import("@t3tools/contracts/composerContext").OrchestrationMessageContext;
+    readonly idleCompaction?: import("@t3tools/contracts/orchestrationV2").OrchestrationV2IdleCompaction;
   };
   readonly modelSelection?: ModelSelection;
   readonly titleSeed?: string;
@@ -265,7 +269,7 @@ export interface RespondToThreadUserInputInput extends ThreadCommandInput {
   readonly requestId: RuntimeRequestId;
   readonly answers: ProviderUserInputAnswers;
   readonly modelSelection?: ModelSelection;
-  readonly attachmentsByQuestionId?: import("@falq/contracts/providerPolicy").UserInputAttachments;
+  readonly attachmentsByQuestionId?: import("@t3tools/contracts/providerPolicy").UserInputAttachments;
 }
 
 export interface DismissThreadUserInputInput extends ThreadCommandInput {
@@ -305,6 +309,7 @@ export interface ResumeThreadQueueInput extends ThreadCommandInput {
 }
 
 export interface PromoteQueuedRunInput extends ThreadCommandInput {
+  readonly restartForSkillAttemptId?: RunAttemptId;
   readonly queuedRunId: RunId;
   readonly targetRunId: RunId;
 }
@@ -333,7 +338,7 @@ export interface EditQueuedRunInput extends ThreadCommandInput {
   readonly edit?: {
     readonly messageId: MessageId;
     readonly attachments: ReadonlyArray<ChatAttachment | UploadChatAttachment>;
-    readonly context?: import("@falq/contracts/composerContext").OrchestrationMessageContext;
+    readonly context?: import("@t3tools/contracts/composerContext").OrchestrationMessageContext;
   };
 }
 
@@ -729,10 +734,52 @@ export const unarchiveThread = Effect.fn("EnvironmentCommands.unarchiveThread")(
   return yield* simpleThreadCommand("thread.unarchive", input);
 });
 
+const isOrchestrationDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
+const isOrchestrationV2DispatchCommandError = Schema.is(OrchestrationV2DispatchCommandError);
+
+const SETTLE_BLOCKER_MESSAGES: ReadonlyArray<readonly [string, string]> = [
+  [
+    "is waiting on an approval or question. Answer it before settling.",
+    msg("This thread is waiting on an approval or question. Answer it before settling."),
+  ],
+  [
+    "is still running. Stop it before settling.",
+    msg("This thread is still running. Stop it before settling."),
+  ],
+  [
+    "has a queued message. Send it or remove it from the queue before settling.",
+    msg("This thread has a queued message. Send it or remove it from the queue before settling."),
+  ],
+  [
+    "is still running background agents or commands, and settling would end them.",
+    msg(
+      "This thread is still running background agents or commands, and settling would end them. Wait for them to finish, open the thread to stop them, or snooze it instead.",
+    ),
+  ],
+];
+
+/** Localizes refused `thread.settle` errors, including older servers that prefix the thread id. */
+function localizeSettleThreadError<E>(error: E): E {
+  if (
+    !isOrchestrationV2DispatchCommandError(error) &&
+    !isOrchestrationDispatchCommandError(error)
+  ) {
+    return error;
+  }
+  for (const [needle, localized] of SETTLE_BLOCKER_MESSAGES) {
+    if (error.message.includes(needle)) {
+      return withI18nMessage(error, localized);
+    }
+  }
+  return error;
+}
+
 export const settleThread = Effect.fn("EnvironmentCommands.settleThread")(function* (
   input: SettleThreadInput,
 ) {
-  return yield* simpleThreadCommand("thread.settle", input);
+  return yield* simpleThreadCommand("thread.settle", input).pipe(
+    Effect.mapError(localizeSettleThreadError),
+  );
 });
 
 export const pinThread = Effect.fn("EnvironmentCommands.pinThread")(function* (
@@ -1363,6 +1410,9 @@ export const promoteQueuedRun = Effect.fn("EnvironmentCommands.promoteQueuedRun"
       threadId: input.threadId,
       queuedRunId: input.queuedRunId,
       targetRunId: input.targetRunId,
+      ...(input.restartForSkillAttemptId === undefined
+        ? {}
+        : { restartForSkillAttemptId: input.restartForSkillAttemptId }),
     }),
   );
 });

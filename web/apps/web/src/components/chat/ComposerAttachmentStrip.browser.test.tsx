@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { expect, it } from "vite-plus/test";
 import { cdp } from "vite-plus/test/browser";
 

@@ -1,21 +1,22 @@
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { T, msg, useGT, useMessages } from "gt-react";
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { type EnvironmentConnectionPresentation } from "@falq/client-runtime/connection";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { type EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import { WifiOffIcon } from "lucide-react";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { environmentCatalog } from "../../connection/catalog";
-import { ConnectionDiagnosisHeadline } from "./ConnectionDiagnosisHeadline";
+import { retryClerkLoad } from "../clerk/clerkLoadFailure";
+import { ConnectionDiagnosisHeadline } from "../settings/ConnectionDiagnosisDetails";
 import { isDesktopLocalConnectionTarget } from "../../connection/desktopLocal";
 import {
   useEnvironmentDisconnectDelay,
@@ -27,33 +28,14 @@ import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 import { ENVIRONMENT_RECONNECT_WARNING_GRACE_MS } from "../ChatView.logic";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
-import { ServerUpdateAction, serverUpdateStageLabel } from "../ServerUpdateAction";
+import { refusedUpdateReason, serverUpdateFailureText } from "@t3tools/client-runtime/state/server";
+import {
+  ServerUpdateAction,
+  ServerUpdateErrorText,
+  serverUpdateStageLabel,
+} from "../ServerUpdateAction";
 import { useAutoBalanceUpdateBanner } from "./useAutoBalanceUpdateBanner";
 import { ComposerServerUpdateIcon } from "./ComposerServerUpdateStatus";
-import {
-  buildLowDiskBannerItem,
-  buildMissingDirectoryBannerItem,
-  LowDiskSpaceBanner,
-  MissingDirectoryBanner,
-  requestRecoverDirectory,
-  requestStorageCleanup,
-  type DirectoryRecoveryAction,
-  type DirectoryRecoveryResult,
-  type DiskSpaceStatus,
-  type MissingDirectoryStatus,
-  type OsApiConnection,
-  type StorageCleanupResult,
-} from "./OsStatusBanners";
-export {
-  LowDiskSpaceBanner,
-  MissingDirectoryBanner,
-  type DirectoryRecoveryAction,
-  type DirectoryRecoveryResult,
-  type DiskSpaceStatus,
-  type MissingDirectoryStatus,
-  type OsApiConnection,
-  type StorageCleanupResult,
-};
 import {
   dismissServerUpdateFailure,
   isServerUpdateFailureDismissed,
@@ -77,11 +59,6 @@ interface SystemComposerBannersInput {
   readonly hasMultipleRegisteredEnvironments: boolean;
   readonly automaticEnvironment: boolean;
   readonly autoUpdateEnvironments: ReadonlyArray<EnvironmentPresentation>;
-  readonly diskSpaceStatus?: DiskSpaceStatus | null;
-  readonly missingDirectoryStatus?: MissingDirectoryStatus | null;
-  readonly osApiConnection?: OsApiConnection;
-  readonly onDiskCleanedUp?: (result: StorageCleanupResult) => void;
-  readonly onDirectoryRecovered?: (result: DirectoryRecoveryResult) => void;
 }
 
 /**
@@ -98,11 +75,6 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     hasMultipleRegisteredEnvironments,
     automaticEnvironment,
     autoUpdateEnvironments,
-    diskSpaceStatus,
-    missingDirectoryStatus,
-    osApiConnection,
-    onDiskCleanedUp,
-    onDirectoryRecovered,
   } = input;
   const gt = useGT();
   const messages = useMessages();
@@ -190,7 +162,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
   const versionMismatchServerLabel =
     versionMismatchServerName !== null
       ? gt`${{ environment: versionMismatchServerName }} server`
-      : gt({ context: "noun, the Falq server" })`server`;
+      : gt({ context: "noun, the T3 Code server" })`server`;
   const serverUpdateEnvironmentId = activeThreadEnvironmentId;
   const versionMismatchSelfUpdate = resolveServerSelfUpdateCapability(serverConfig);
   const versionMismatchInstallation = serverConfig?.environment.capabilities.serverInstallation;
@@ -201,49 +173,6 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
   const [dismissedServerUpdateState, setDismissedServerUpdateState] = useState<
     typeof serverUpdateState | null
   >(null);
-  const [dismissedDiskKey, setDismissedDiskKey] = useState<string | null>(null);
-  const [diskCleanupBusy, setDiskCleanupBusy] = useState(false);
-  const [diskCleanupFeedback, setDiskCleanupFeedback] = useState<string | null>(null);
-  const [directoryBusyAction, setDirectoryBusyAction] = useState<DirectoryRecoveryAction | null>(
-    null,
-  );
-  const [directoryFeedback, setDirectoryFeedback] = useState<string | null>(null);
-  const handleDiskCleanupStable = useStableCallback(async () => {
-    setDiskCleanupBusy(true);
-    setDiskCleanupFeedback(null);
-    const result = await requestStorageCleanup(osApiConnection);
-    setDiskCleanupBusy(false);
-    if (result.ok) {
-      setDiskCleanupFeedback("Storage cleanup complete.");
-      onDiskCleanedUp?.(result);
-    } else {
-      setDiskCleanupFeedback(result.error ?? "Storage cleanup failed.");
-    }
-  });
-  const handleDirectoryRecoveryStable = useStableCallback(
-    async (action: DirectoryRecoveryAction) => {
-      if (!missingDirectoryStatus) return;
-      setDirectoryBusyAction(action);
-      setDirectoryFeedback(null);
-      const result = await requestRecoverDirectory({
-        action,
-        path: missingDirectoryStatus.path,
-        ...(missingDirectoryStatus.threadId !== undefined
-          ? { threadId: missingDirectoryStatus.threadId }
-          : {}),
-        ...(missingDirectoryStatus.projectId !== undefined
-          ? { projectId: missingDirectoryStatus.projectId }
-          : {}),
-        ...(osApiConnection !== undefined ? { connection: osApiConnection } : {}),
-      });
-      setDirectoryBusyAction(null);
-      if (result.ok) {
-        onDirectoryRecovered?.(result);
-      } else {
-        setDirectoryFeedback(result.error ?? "Directory recovery failed.");
-      }
-    },
-  );
   const serverUpdateFailureDismissed =
     serverUpdateState === dismissedServerUpdateState ||
     isServerUpdateFailureDismissed(serverUpdateState);
@@ -272,6 +201,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       (unavailableConnection.phase === "connecting" ||
         unavailableConnection.phase === "reconnecting");
     const awaitingApproval = unavailableConnection?.awaitingApproval === true;
+    const signInMissing = unavailableConnection?.signInMissing === true;
     const suppressUnavailableBanner =
       environmentReconnecting &&
       !awaitingApproval &&
@@ -288,11 +218,15 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
         icon: <WifiOffIcon />,
         title: awaitingApproval
           ? gt`${{ environment: activeEnvironmentUnavailableState.label }} is waiting to approve this device`
-          : environmentReconnecting
-            ? gt`${{ environment: activeEnvironmentUnavailableState.label }} is reconnecting`
-            : gt`${{ environment: activeEnvironmentUnavailableState.label }} is offline`,
+          : signInMissing
+            ? gt`T3 Connect sign-in did not load`
+            : environmentReconnecting
+              ? gt`${{ environment: activeEnvironmentUnavailableState.label }} is reconnecting`
+              : gt`${{ environment: activeEnvironmentUnavailableState.label }} is offline`,
         description: awaitingApproval ? (
           (unavailableConnection.error ?? undefined)
+        ) : signInMissing ? (
+          gt`Reload to reconnect ${{ environment: activeEnvironmentUnavailableState.label }}.`
         ) : activeEnvironment ? (
           <ConnectionDiagnosisHeadline environment={activeEnvironment} />
         ) : undefined,
@@ -304,14 +238,16 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
             <Button
               size="xs"
               variant="ghost"
-              disabled={unavailableConnection.phase === "connecting"}
+              disabled={!signInMissing && unavailableConnection.phase === "connecting"}
               onClick={() =>
-                void handleReconnectActiveEnvironmentStable(
-                  activeEnvironmentUnavailableState.environmentId,
-                )
+                signInMissing
+                  ? retryClerkLoad()
+                  : void handleReconnectActiveEnvironmentStable(
+                      activeEnvironmentUnavailableState.environmentId,
+                    )
               }
             >
-              {environmentReconnecting ? gt`Retry now` : gt`Reconnect`}
+              {signInMissing ? gt`Reload` : environmentReconnecting ? gt`Retry now` : gt`Reconnect`}
             </Button>
           </>
         ),
@@ -340,12 +276,15 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
               ? gt`Could not update server`
               : gt`Updating server`,
         description:
-          serverUpdateState.status === "failed"
-            ? serverUpdateState.message
-            : serverUpdateStageLabel(serverUpdateState.stage, messages),
+          serverUpdateState.status === "failed" ? (
+            <ServerUpdateErrorText message={serverUpdateFailureText(serverUpdateState, messages)} />
+          ) : (
+            serverUpdateStageLabel(serverUpdateState.stage, messages)
+          ),
         actions: !updateFailed ? (
           disconnectAction
         ) : !versionMismatch ||
+          refusedUpdateReason(serverConfig, versionMismatch.clientVersion) !== null ||
           (versionMismatchSelfUpdate === "desktop-managed" &&
             !versionMismatchDesktopAppUpdate) ? undefined : (
           <ServerUpdateAction
@@ -371,30 +310,6 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       });
     }
     if (autoBalanceUpdateBanner) items.push(autoBalanceUpdateBanner);
-    const diskKey = diskSpaceStatus
-      ? `${diskSpaceStatus.disk_mount_path ?? "root"}:${Math.round(diskSpaceStatus.disk_used_pct)}`
-      : null;
-    if (diskSpaceStatus && diskSpaceStatus.low_disk_space && dismissedDiskKey !== diskKey) {
-      items.push(
-        buildLowDiskBannerItem({
-          status: diskSpaceStatus,
-          busy: diskCleanupBusy,
-          feedback: diskCleanupFeedback,
-          onCleanup: () => void handleDiskCleanupStable(),
-          onDismiss: () => setDismissedDiskKey(diskKey),
-        }),
-      );
-    }
-    if (missingDirectoryStatus && missingDirectoryStatus.path.trim().length > 0) {
-      items.push(
-        buildMissingDirectoryBannerItem({
-          status: missingDirectoryStatus,
-          busyAction: directoryBusyAction,
-          feedback: directoryFeedback,
-          onAction: (action) => void handleDirectoryRecoveryStable(action),
-        }),
-      );
-    }
     return items;
   })() as ComposerBannerStackItem[];
 }

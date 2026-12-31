@@ -4,7 +4,7 @@ import {
   MessageId,
   RunId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2ConversationMessage,
@@ -12,8 +12,8 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import type { ServerConfig } from "@falq/contracts/server";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -273,9 +273,9 @@ describe("makeEnvironmentThreadState text-delta resync", () => {
             return options?.initialConfig?.(call) ?? Effect.succeed(CONFIG);
           }),
           subscribeServerConfig: () => Stream.empty,
-          socketOpened: Effect.void,
           ready: Effect.void,
           probe: Effect.void,
+          socketOpened: Effect.void,
           inboundFrames: Effect.succeed(0),
           awaitingReply: Effect.succeed(false),
           closed: Effect.never,

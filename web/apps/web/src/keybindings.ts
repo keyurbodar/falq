@@ -8,7 +8,7 @@ import {
   type ThreadJumpKeybindingCommand,
   MODEL_PICKER_JUMP_KEYBINDING_COMMANDS,
   THREAD_JUMP_KEYBINDING_COMMANDS,
-} from "@falq/contracts/keybindings";
+} from "@t3tools/contracts/keybindings";
 import {
   createKeybindingShortcutMatcher,
   duplicateSymbolLetterKey,
@@ -23,13 +23,13 @@ import {
   type ShortcutKeyboardLayoutMap,
   shiftedBracketKey,
   shortcutKeyFromEvent as sharedShortcutKeyFromEvent,
-} from "@falq/shared/keybindings";
+} from "@t3tools/shared/keybindings";
 import { isElectron } from "./env";
 import { isEditableFocused } from "./lib/editableFocus";
 import { projectScriptIdFromCommand } from "./projectScripts";
-import { getKeyboardLayoutMap } from "@falq/shared/keyboardLayout";
+import { getKeyboardLayoutMap } from "@t3tools/shared/keyboardLayout";
 
-export type { ShortcutModifierStateLike } from "@falq/shared/keybindings";
+export type { ShortcutModifierStateLike } from "@t3tools/shared/keybindings";
 export function shortcutKeyFromEvent(
   event: Pick<ShortcutEventLike, "key" | "code" | "shiftKey" | "altKey">,
   platform: string,
@@ -670,6 +670,16 @@ export function isUseSelectionForFindShortcut(
     resolveEventKeys(event).has("e")
   );
 }
+
+/** The system copy chord, which is not a configurable command. */
+export const COPY_SHORTCUT: KeybindingShortcut = {
+  key: "c",
+  modKey: true,
+  metaKey: false,
+  ctrlKey: false,
+  shiftKey: false,
+  altKey: false,
+};
 
 /** Mod+G steps an open find bar to the next match and Mod+Shift+G to the previous one. */
 export function findStepFromShortcut(

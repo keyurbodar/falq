@@ -1,11 +1,11 @@
 import { T, useGT, useMessages } from "gt-react";
-import { searchMatchHintLabel } from "@falq/shared/paletteSearchCopy";
+import { searchMatchHintLabel } from "@t3tools/shared/paletteSearchCopy";
 import {
   findSearchTokenRanges,
   splitSearchText,
   type SearchMatchHint,
   type SearchRange,
-} from "@falq/shared/paletteSearch";
+} from "@t3tools/shared/paletteSearch";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection, textDirection } from "~/textDirection";
 

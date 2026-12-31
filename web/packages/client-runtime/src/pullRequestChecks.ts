@@ -2,7 +2,7 @@ import type {
   PullRequestCheck,
   PullRequestChecks,
   PullRequestDetail,
-} from "@falq/contracts/pullRequest";
+} from "@t3tools/contracts/pullRequest";
 
 export function resolvePullRequestDetailChecks(
   detail: PullRequestDetail | null,

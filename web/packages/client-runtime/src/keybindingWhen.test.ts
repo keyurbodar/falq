@@ -1,4 +1,4 @@
-import type { KeybindingWhenNode } from "@falq/contracts/keybindings";
+import type { KeybindingWhenNode } from "@t3tools/contracts/keybindings";
 import { describe, expect, it } from "vite-plus/test";
 import { omitUnsetWhenConditions, unsetWhenCondition } from "./keybindingWhen.ts";
 

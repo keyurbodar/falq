@@ -1,6 +1,6 @@
-import { resolveOfficialAcpRegistryIconUrl } from "@falq/contracts/acpRegistry";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderDriverKind } from "@falq/contracts/providerInstance";
+import { resolveOfficialAcpRegistryIconUrl } from "@t3tools/contracts/acpRegistry";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 
 import type { EnvironmentThreadShell } from "./models.ts";
 import {

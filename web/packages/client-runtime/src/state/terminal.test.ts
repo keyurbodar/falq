@@ -1,7 +1,7 @@
 import { it as effectIt } from "@effect/vitest";
-import { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import { WS_METHODS } from "@falq/contracts/rpc";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   TerminalWriteInput,
@@ -12,7 +12,7 @@ import {
   type TerminalOpenInput,
   type TerminalResizeInput,
   type TerminalSessionSnapshot,
-} from "@falq/contracts/terminal";
+} from "@t3tools/contracts/terminal";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -648,7 +648,7 @@ effectIt.effect(
             type: "output",
             threadId,
             terminalId: "term-1",
-            data: "world\r\n",
+            data: "\u001b]11;?\u001b\\\u001b[6nworld\r\n",
             sequence: 3,
           });
           return yield* waitForVersion(firstRegistry, 2);
@@ -701,7 +701,10 @@ effectIt.effect(
           return yield* waitForVersion(secondRegistry, 3);
         }),
       );
-      expect(terminalOutputText(afterIncremental.output)).toBe("hello\r\nworld\r\nmissed\r\n");
+      // Replaying a query the first view answered would type its reply into the shell.
+      expect(terminalOutputText(afterIncremental.output)).toBe(
+        `hello\r\n${"\u0018".repeat(12)}world\r\nmissed\r\n`,
+      );
       expect(afterIncremental.output.generation).toBe(afterSnapshot.output.generation);
       expect(afterIncremental.attachGeneration).toBe(afterSnapshot.attachGeneration + 1);
 

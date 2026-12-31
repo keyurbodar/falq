@@ -1,15 +1,15 @@
-import { scopeProjectRef } from "@falq/client-runtime/environment";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   getNewProjectRepository,
   type NewProjectPublishTarget,
-} from "@falq/client-runtime/operations/projects";
+} from "@t3tools/client-runtime/operations/projects";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
-import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedProjectRef } from "@falq/contracts/environment";
+} from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import { type M, msg, useMessages } from "gt-react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";

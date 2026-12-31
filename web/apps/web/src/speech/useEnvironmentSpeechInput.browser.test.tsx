@@ -3,23 +3,24 @@ import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import type { PreparedConnection } from "@falq/client-runtime/connection";
-import { EnvironmentId, type ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
-import { scopeThreadRef } from "@falq/client-runtime/environment";
+import type { PreparedConnection } from "@t3tools/client-runtime/connection";
+import { EnvironmentId, type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { composerTargetKey, useComposerDraftStore } from "../composerDraftStore";
-import { encodeSpeechWav } from "@falq/shared/speech";
+import { encodeSpeechWav } from "@t3tools/shared/speech";
 import { discardComposerDraft } from "../lib/discardComposerDraft";
-import { DEFAULT_CLIENT_SETTINGS, DEFAULT_SERVER_SETTINGS } from "@falq/contracts/settings";
+import { DEFAULT_CLIENT_SETTINGS, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type {
   EnvironmentSpeechModel,
   SpeechCustomWords,
   SpeechPostProcessingOptions,
   SpeechTranscriptionOptions,
-} from "@falq/contracts/speech";
+} from "@t3tools/contracts/speech";
 
 import { act, render, stubGlobal } from "../../test/render";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { VoiceInputSetup } from "../components/chat/VoiceInputSetup";
+import { toastManager } from "../components/ui/toast";
 import type { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
 import {
   useEnvironmentSpeechInput,
@@ -37,6 +38,7 @@ const mocks = vi.hoisted(() => ({
   voice: undefined as unknown as ReturnType<typeof useEnvironmentSpeechInput>,
   settings: {} as Record<string, unknown>,
   connected: new Set<string>(),
+  offline: new Set<string>(),
   voiceCapable: new Set<string>(),
   cloudVoiceCapable: new Set<string>(),
   canDictate: new Set<string>(),
@@ -97,6 +99,7 @@ vi.mock("../state/presentation", async () => {
           mocks.connected.has(environmentId)
             ? {
                 entry: { target: { label: environmentId } },
+                connection: { phase: "connected" },
                 serverConfig: {
                   environment: {
                     capabilities: {
@@ -106,7 +109,13 @@ vi.mock("../state/presentation", async () => {
                   },
                 },
               }
-            : null,
+            : mocks.offline.has(environmentId)
+              ? {
+                  entry: { target: { label: environmentId } },
+                  connection: { phase: "offline" },
+                  serverConfig: null,
+                }
+              : null,
         ),
     },
   };
@@ -147,8 +156,8 @@ vi.mock("./runEnvironmentSpeech", () => ({ runEnvironmentSpeech: Effect.runPromi
 vi.mock("../components/ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 vi.mock("../hooks/showThreadUndoNotice", () => ({ showThreadUndoNotice: vi.fn() }));
 vi.mock("../lib/attachmentUploadQueue", () => ({ releaseDraftAttachments: vi.fn() }));
-vi.mock("@falq/client-runtime/voice-input", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@falq/client-runtime/voice-input")>()),
+vi.mock("@t3tools/client-runtime/voice-input", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@t3tools/client-runtime/voice-input")>()),
   getEnvironmentSpeechStatus: (prepared: PreparedConnection) =>
     Effect.sync(() => {
       mocks.statusRequests.push(prepared.environmentId);
@@ -261,6 +270,7 @@ function setup(options: { readonly destination?: string | null } = {}) {
   mocks.primaryEnvironmentId = "primary-env";
   mocks.connected = new Set(["primary-env", THREAD_ENV, "env-a", "env-b"]);
   mocks.voiceCapable = new Set(["primary-env", THREAD_ENV, "env-a", "env-b"]);
+  mocks.offline.clear();
   mocks.cloudVoiceCapable.clear();
   mocks.canDictate = new Set(mocks.voiceCapable);
   mocks.prepared.clear();
@@ -304,6 +314,7 @@ function Probe(props: {
   readonly persistent?: boolean;
   readonly attachStoredAudio?: VoiceInputPersistentDraft["attachStoredAudio"];
   readonly acceptsAudio?: boolean;
+  readonly disabled?: boolean;
 }) {
   const value = useEnvironmentSpeechInput({
     environmentId: THREAD_ENV as EnvironmentId,
@@ -312,6 +323,7 @@ function Probe(props: {
     cleanup: props.cleanup,
     ownerKey: props.ownerKey ?? "draft",
     acceptsAudio: props.acceptsAudio === true,
+    disabled: props.disabled,
     attachAudio: mocks.committed,
     persistentDraft: props.persistent
       ? {
@@ -397,17 +409,28 @@ it.each([true])(
 );
 
 it.each([
-  ["is disconnected", () => mocks.connected.delete("env-a")],
-  ["cannot operate", () => mocks.canDictate.delete("env-a")],
+  [
+    "is disconnected",
+    () => {
+      mocks.connected.delete("env-a");
+      mocks.offline.add("env-a");
+    },
+    ["env-a is not connected."],
+  ],
+  ["cannot operate", () => mocks.canDictate.delete("env-a"), []],
 ])(
   "does not fall back to another environment when the chosen one %s",
-  async (_, breakDestination) => {
+  async (_, breakDestination, notices) => {
     setup({ destination: "env-a" });
+    vi.mocked(toastManager.add).mockClear();
     breakDestination();
-    await using _screen = await render(<Probe />);
+    // A thread on the disconnected machine disables its composer, and the press must still explain.
+    await using _screen = await render(<Probe disabled={notices.length > 0} />);
     await act(() => mocks.voice.start());
     expectNoAudioSent();
-    expect(mocks.voice.available).toBe(false);
+    // A mic that vanished with its machine left no way to learn why.
+    expect(mocks.voice.available).toBe(notices.length > 0);
+    expect(vi.mocked(toastManager.add).mock.calls.map(([toast]) => toast.title)).toEqual(notices);
   },
 );
 

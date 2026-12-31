@@ -8,13 +8,13 @@ import {
   RuntimeRequestId,
   MessageId,
   RunId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { WorktreeSetupSnapshot } from "@falq/contracts/worktreeSetup";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
 import * as DateTime from "effect/DateTime";
 import {
   deriveTimelineEntriesFromVisibleTurnItems,
@@ -2441,6 +2441,23 @@ describe("streaming v2 row projection", () => {
       );
       expect(previous.rows).toEqual(deriveMessagesTimelineRows(previous.input));
     };
+    const history = projection.rows[0];
+    const tool = initial.visibleTurnItems[4]!;
+    const id = TurnItemId.make("next-tool");
+    const appended = {
+      ...tool,
+      position: 6,
+      sourceItemId: id,
+      item: { ...tool.item, id, ordinal: 8 },
+    };
+    timelineInput = { ...timelineInput, visibleTurnItems: [...initial.visibleTurnItems, appended] };
+    check();
+    expect(projection.rows[0]).toBe(history);
+    const late = { ...appended, item: { ...appended.item, runId: initial.historyRunId } };
+    timelineInput = { ...timelineInput, visibleTurnItems: [...initial.visibleTurnItems, late] };
+    check();
+    timelineInput = initial.timelineInput;
+    check();
     timelineInput = {
       ...timelineInput,
       visibleTurnItems: timelineInput.visibleTurnItems.map((row) =>
@@ -3134,8 +3151,9 @@ it.each([false, true])(
         streaming: false,
       },
     });
-    const present = (intervening: TimelineEntry[] = [], _foldBackgroundUpdates = false) =>
+    const present = (intervening: TimelineEntry[] = [], foldBackgroundUpdates = false) =>
       deriveMessagesTimelineRows({
+        foldBackgroundUpdates,
         timelineEntries: [
           work("launch-tools", "initial", 1),
           ...["wake-a", "wake-b"].map((subagentId) => ({

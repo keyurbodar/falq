@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { resolveEventKeys } from "@falq/shared/keybindingMatching";
+import { resolveEventKeys } from "@t3tools/shared/keybindingMatching";
 import { observeResize } from "~/lib/observeResize";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import { observePixelRatio, readPixelRatio } from "~/lib/pixelRatio";

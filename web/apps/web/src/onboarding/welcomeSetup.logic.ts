@@ -2,11 +2,11 @@ import type {
   ProviderAuthInteraction,
   ProviderAuthState,
   ProviderInstallState,
-} from "@falq/contracts/providerSetup";
-import { isProviderAvailable, type ServerProvider } from "@falq/contracts/server";
-import type { ServerSettings } from "@falq/contracts/settings";
+} from "@t3tools/contracts/providerSetup";
+import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts/server";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 
-import { readCodexSetupMode } from "@falq/client-runtime/provider-instance-settings";
+import { readCodexSetupMode } from "@t3tools/client-runtime/provider-instance-settings";
 import { isBrokenVersion, welcomeAgentState } from "./welcomePage.logic";
 
 type ComputerSettings = Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">;

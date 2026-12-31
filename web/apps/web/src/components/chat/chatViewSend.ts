@@ -1,23 +1,25 @@
-import { CommandId, type EnvironmentId, type ThreadId } from "@falq/contracts/baseSchemas";
-import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@falq/contracts/chatAttachment";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+import { CommandId, type EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts/chatAttachment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   wasBootstrapThreadDeleted,
   wasBootstrapThreadNotCreated,
-} from "@falq/client-runtime/errors";
+} from "@t3tools/client-runtime/errors";
 import * as Atom from "effect/reactivity/Atom";
 import { type M, getMessages, msg, plural, part } from "gt-react";
 import {
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import { readLocalApi } from "../../localApi";
 import {
   getUploadedAttachments,
+  readAttachmentUpload,
   refreshExpiredAttachmentUploads,
 } from "../../lib/attachmentUploadQueue";
-import { findRevertCheckpoint } from "@falq/client-runtime/state/thread-checkpoints";
+import { attachmentUploadFailureText } from "../../lib/attachmentUploadState";
+import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { type ChatMessage } from "../../types";
 import { randomUUID } from "~/lib/utils";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -30,8 +32,8 @@ import {
   useComposerDraftStore,
   DraftId,
 } from "../../composerDraftStore";
-import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@falq/shared/composerContextReferences";
-import { createModelSelection } from "@falq/shared/model";
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
+import { createModelSelection } from "@t3tools/shared/model";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
 import {
@@ -62,7 +64,7 @@ import {
 } from "../../lib/composerContextRecords";
 import type { TerminalContextDraft } from "../../lib/terminalContext";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
-import { formatInlineContextReference } from "@falq/client-runtime/composer-editor/inline-context-references";
+import { formatInlineContextReference } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 
 // Kept per route so a send in flight, and the multiple-model selections, survive
 // ChatView remounting while the user navigates.
@@ -549,7 +551,13 @@ export function prepareTurnAttachments(input: {
         });
         const uploaded = getUploadedAttachments({ environmentId, images: [attachment] })?.[0];
         if (!uploaded) {
-          throw new Error(m(msg`Attachment '${{ name: attachment.name }}' failed to upload.`));
+          const failure = m(msg`Attachment '${{ name: attachment.name }}' failed to upload.`);
+          const upload = readAttachmentUpload(attachment.id);
+          throw new Error(
+            upload?.status === "failed"
+              ? `${failure} ${attachmentUploadFailureText(upload, m)}`
+              : failure,
+          );
         }
         return uploaded;
       }

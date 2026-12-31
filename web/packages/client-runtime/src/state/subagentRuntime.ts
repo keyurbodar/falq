@@ -1,7 +1,7 @@
 import * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
-import type { NodeId, RunId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   type OrchestrationV2AppThread,
   type OrchestrationV2Subagent,
@@ -9,8 +9,8 @@ import {
   type OrchestrationV2TurnItem,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
-} from "@falq/contracts/orchestrationV2";
-import { graphemeCutIndex } from "@falq/shared/String";
+} from "@t3tools/contracts/orchestrationV2";
+import { graphemeCutIndex } from "@t3tools/shared/String";
 import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
 

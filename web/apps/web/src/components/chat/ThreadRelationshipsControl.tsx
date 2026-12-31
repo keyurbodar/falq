@@ -1,18 +1,18 @@
 import { useAtomValue } from "@effect/atom-react";
-import { threadKey } from "@falq/client-runtime/state/entities";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { SectionHeaderStatus } from "../ui/collapsible-section-header";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { scopedThreadKey, scopeThreadRef } from "@falq/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
-} from "@falq/client-runtime/state/subagentRuntime";
-import { formatSubagentDisplayTitle } from "@falq/client-runtime/state/subagent-display";
-import { deriveProviderSubagentStatus } from "@falq/client-runtime/state/thread-execution";
+} from "@t3tools/client-runtime/state/subagentRuntime";
+import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
+import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
 import {
   deriveThreadRelationshipGraph,
   immediateThreadRelationships,
@@ -23,14 +23,14 @@ import {
   selectLatestSubagentsByChildThread,
   type ThreadRelationshipEdge,
   type ThreadRelationshipWalkRow,
-} from "@falq/client-runtime/state/thread-relationships";
-import { isPreferredRemoteSubagent } from "@falq/client-runtime/state/thread-subagents";
+} from "@t3tools/client-runtime/state/thread-relationships";
+import { isPreferredRemoteSubagent } from "@t3tools/client-runtime/state/thread-subagents";
 import {
   canDetachThreadProviderSession,
   resolveLatestMergeBackRun,
-} from "@falq/client-runtime/state/thread-workflows";
-import { NodeId, type EnvironmentId, type ThreadId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+} from "@t3tools/client-runtime/state/thread-workflows";
+import { NodeId, type EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   canStopNativeSubagent,
   isProviderNativeSubagentThread,
@@ -38,9 +38,9 @@ import {
   type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadShell,
-} from "@falq/contracts/orchestrationV2";
-import type { ServerProvider } from "@falq/contracts/server";
-import { deriveSubagentElapsedMs } from "@falq/shared/orchestrationTiming";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
 import { useNavigate, useRouter } from "@tanstack/react-router";
@@ -63,7 +63,7 @@ import type { MessageResolver } from "~/i18n/messages";
 
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import type { SideThreadOpenIntent } from "@falq/client-runtime/side-thread";
+import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import { readLinkedThreadOpen, useLinkedThreadOpener } from "../../state/linkedThreadView";
 import {
   useProjects,
@@ -74,7 +74,7 @@ import {
   useReopenedRemoteTasks,
   useHiddenThreadKeys,
   useAnyEnvironmentHiding,
-  useSubagentChildShellsComplete,
+  useExcludedSubagentIds,
   useThreadHasSubagents,
 } from "../../state/entities";
 import {
@@ -561,7 +561,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(props.environmentId));
   const relationshipShells = useThreadRelationshipShells(ref);
   const threadHasSubagents = useThreadHasSubagents(ref);
-  const childShellsComplete = useSubagentChildShellsComplete(ref);
+  const excludedChildIds = useExcludedSubagentIds(ref);
   const hiddenKeys = useHiddenThreadKeys();
   const hidingAnywhere = useAnyEnvironmentHiding();
   const allProjects = useProjects();
@@ -704,7 +704,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
   // The parent keeps a record of an agent whose thread is gone; the title lookup below tells a
   // deleted thread from one archived since the archived snapshot was read.
   const isAgentWithoutThread = ({ threadId, edge }: ThreadRelationshipWalkRow) =>
-    childShellsComplete &&
+    excludedChildIds?.has(threadId) === true &&
     edge.kind === "subagent" &&
     !isParentThreadRelationship(edge, props.threadId) &&
     isFinishedAgentStatus(edge.status) &&

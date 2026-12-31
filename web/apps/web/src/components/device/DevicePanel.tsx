@@ -1,7 +1,7 @@
 import { DeviceHostUpdates } from "./DeviceHostUpdates";
-import type { DevicePlatform, DeviceSummary } from "@falq/contracts/device";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import { groupDevices } from "@falq/client-runtime/state/device";
+import type { DevicePlatform, DeviceSummary } from "@t3tools/contracts/device";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { groupDevices } from "@t3tools/client-runtime/state/device";
 import { ArrowUpRight, CircleAlert, Play, Smartphone, Square, X } from "lucide-react";
 import { useAtomMount } from "@effect/atom-react";
 import { T, useGT, useMessages, Var } from "gt-react";

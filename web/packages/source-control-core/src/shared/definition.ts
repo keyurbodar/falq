@@ -1,22 +1,23 @@
-import { TrimmedNonEmptyString, TrimmedString } from "@falq/contracts/baseSchemas";
-import type { RepositoryIdentity } from "@falq/contracts/environment";
+import { TrimmedNonEmptyString, TrimmedString } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type {
   PullRequestAction,
   PullRequestActor,
+  PullRequestReferenceSigil,
   PullRequestReviewVerdict,
-} from "@falq/contracts/pullRequest";
-import { secretSetting } from "@falq/contracts/settings";
-import { SettingsSecretValue } from "@falq/contracts/settingsSecretValue";
+} from "@t3tools/contracts/pullRequest";
+import { secretSetting } from "@t3tools/contracts/settings";
+import { SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
 import {
   SourceControlProviderKind,
   type SourceControlProviderInfo,
-} from "@falq/contracts/sourceControl";
+} from "@t3tools/contracts/sourceControl";
 import {
   canonicalRepositoryPath,
   normalizeGitRemoteUrl,
   parseGitRemoteRepository,
-} from "@falq/shared/git";
-import { userlessScpRemoteHost } from "@falq/shared/sourceControl";
+} from "@t3tools/shared/git";
+import { userlessScpRemoteHost } from "@t3tools/shared/sourceControl";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
@@ -364,6 +365,8 @@ export interface SourceControlDefinition {
     author: Pick<PullRequestActor, "login" | "isBot">,
     repositoryUrl: string,
   ) => string | null;
+  /** The sigil that references a change request by number in text. Absent means `#`. */
+  readonly changeRequestSigil?: PullRequestReferenceSigil;
   /**
    * The references this host's own renderer links in plain text, such as `#12` or a commit SHA,
    * resolved against `repositoryUrl`, in the order they appear. Absent for a host whose grammar

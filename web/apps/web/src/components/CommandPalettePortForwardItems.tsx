@@ -1,6 +1,6 @@
-import { AuthTerminalOperateScope } from "@falq/contracts/auth";
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { DesktopPortForward } from "@falq/contracts/ipc";
+import { AuthTerminalOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { DesktopPortForward } from "@t3tools/contracts/ipc";
 import { useAtomValue } from "@effect/atom-react";
 import { useMessages, useGT } from "gt-react";
 import { CableIcon, ClipboardCopyIcon, ExternalLinkIcon, SquareIcon } from "lucide-react";

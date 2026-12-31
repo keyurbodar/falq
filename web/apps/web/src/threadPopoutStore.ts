@@ -1,7 +1,7 @@
-import { scopedThreadKey } from "@falq/client-runtime/environment";
-import type { AssistantCitation } from "@falq/contracts/assistantCitations";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import { isMacPlatform } from "@falq/shared/keybindings";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { create } from "zustand";
 
 import { isElectron } from "./env";
@@ -71,6 +71,12 @@ export function useWorkingThreadPopout(): ThreadPopout | undefined {
   return useThreadPopoutStore((state) =>
     state.popouts.find((popout) => popout.key === state.workingKey),
   );
+}
+
+/** `useWorkingThreadPopout` for code outside render. */
+export function workingThreadPopout(): ThreadPopout | undefined {
+  const { popouts, workingKey } = useThreadPopoutStore.getState();
+  return popouts.find((popout) => popout.key === workingKey);
 }
 
 let watchingMainWindowFocus = false;
@@ -261,6 +267,11 @@ function makeNodesWithThisDocument(child: Document): void {
   });
 }
 
+// Preload only guards the main window; Blink pastes PRIMARY on an uncancelled middle mouseup.
+function suppressPrimaryPaste(event: MouseEvent): void {
+  if (event.button === 1) event.preventDefault();
+}
+
 function createPopoutContainer(child: Document): HTMLElement {
   const container = document.createElement("div");
   child.body.appendChild(container);
@@ -325,6 +336,9 @@ export async function openThreadPopout(
     makeNodesWithThisDocument(child.document);
     trackPenPresses(child.document);
     trackInputWindow(child);
+    if (window.desktopBridge?.getPrimaryPasteEnabled?.() === false) {
+      child.addEventListener("mouseup", suppressPrimaryPaste, true);
+    }
     const stopMirroringDocument = mirrorDocumentStyles(child.document);
     const stopTrackingWindowButtons = trackWindowButtons(child.document, name);
     const stopMirroringStyles = () => {

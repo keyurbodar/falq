@@ -4,11 +4,11 @@ import type {
   CheckpointScopeId,
   MessageId,
   RunId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2CheckpointFileTotals,
   OrchestrationV2ThreadProjection,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
 import { needsWorkspaceBasenameLookup } from "../workspaceBasenameLookup.ts";

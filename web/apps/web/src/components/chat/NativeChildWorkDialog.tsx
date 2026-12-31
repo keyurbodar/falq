@@ -1,9 +1,9 @@
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2GetNativeChildWorkResult,
   OrchestrationV2NativeChildStep,
   OrchestrationV2NativeChildWork,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import { T, useGT } from "gt-react";
 import { ListTreeIcon } from "lucide-react";
 import { useState } from "react";

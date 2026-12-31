@@ -6,10 +6,10 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
-} from "@falq/contracts/baseSchemas";
-import { IssueTrackerKind } from "@falq/contracts/issue";
-import type { OrchestrationV2ThreadShell } from "@falq/contracts/orchestrationV2";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/baseSchemas";
+import { IssueTrackerKind } from "@t3tools/contracts/issue";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import { mSource, msg, type M } from "gt-i18n";
 

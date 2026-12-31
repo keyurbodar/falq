@@ -1,5 +1,5 @@
-import { resolvePullRequestDetailChecks } from "@falq/client-runtime/pull-request-checks";
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
+import { resolvePullRequestDetailChecks } from "@t3tools/client-runtime/pull-request-checks";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../pullRequest/changeRequestTerm";
 import { T, useGT, useMessages, Var, select, plural, part as gtPart } from "gt-react";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
@@ -7,10 +7,10 @@ import { PullRequestChangeBreakdownRows } from "../pullRequest/PullRequestChange
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { preloadPullRequestDetailPanel } from "./rightPanelSurfacePreload";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { selectEnvironmentQueryData } from "@falq/client-runtime/state/runtime";
-import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { PullRequestRef } from "@falq/contracts/pullRequest";
+import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
 import {
   ArrowUpRightIcon,
   EyeIcon,
@@ -44,7 +44,7 @@ import {
   resolvePullRequestMergeMethod,
   resolveThreadPanelPullRequestAction,
 } from "../pullRequest/pullRequestDetail.logic";
-import { allowedPullRequestMergeMethods } from "@falq/client-runtime/pull-request-actions";
+import { allowedPullRequestMergeMethods } from "@t3tools/client-runtime/pull-request-actions";
 import { PullRequestChecksPopover } from "../pullRequest/PullRequestChecksPopover";
 import {
   pullRequestChecksState,
@@ -171,12 +171,15 @@ export function ThreadDetailsPrRow({
     checks: detail?.checks ?? [],
   });
 
-  const [armedMergeHead, setArmedMergeHead] = useState<string>();
-  const { actionPending, pendingAction, perform } = usePullRequestActionRunner({
+  const [confirmation, setConfirmation] = useState<{
+    key: string;
+    headSha: string | undefined;
+  } | null>(null);
+  const { actionKey, actionPending, pendingAction, perform } = usePullRequestActionRunner({
     environmentId,
     reference,
     // The row shows no diff, so a merge lands the head it had when the confirmation opened.
-    headSha: armedMergeHead ?? detail?.headSha,
+    headSha: confirmation?.headSha ?? detail?.headSha,
     terminology,
     onSuccess: () => {
       checksQuery.refresh();
@@ -191,7 +194,6 @@ export function ThreadDetailsPrRow({
     environmentId,
     (project?.id as ProjectId | undefined) ?? null,
   );
-  const [confirmingMerge, setConfirmingMerge] = useState(false);
 
   const rowAction =
     pendingAction === "ready" || pendingAction === "merge"
@@ -201,8 +203,11 @@ export function ThreadDetailsPrRow({
     rowAction === "merge" && detail?.unresolvedThreadsBlockMerge
       ? gt`Resolve all threads before merging`
       : null;
-  if (confirmingMerge && (rowAction !== "merge" || mergeBlockedReason !== null)) {
-    setConfirmingMerge(false);
+  if (
+    confirmation &&
+    (confirmation.key !== actionKey || rowAction !== "merge" || mergeBlockedReason !== null)
+  ) {
+    setConfirmation(null);
   }
   const conflicting = isPullRequestConflicting(detail);
   const checksState = detail === null ? "none" : classifyPullRequestChecks(detail.checks);
@@ -512,8 +517,8 @@ export function ThreadDetailsPrRow({
                   },
                 )})`,
                 onClick: () => {
-                  setArmedMergeHead(detail?.headSha);
-                  setConfirmingMerge(true);
+                  if (actionKey !== null)
+                    setConfirmation({ key: actionKey, headSha: detail?.headSha });
                 },
               }
             : null;
@@ -646,7 +651,13 @@ export function ThreadDetailsPrRow({
         openRow(label, "row")
       )}
       {rowAction === "merge" ? (
-        <AlertDialog open={confirmingMerge} onOpenChange={(open) => setConfirmingMerge(open)}>
+        <AlertDialog
+          key={actionKey}
+          open={confirmation !== null}
+          onOpenChange={(open) => {
+            if (!open) setConfirmation(null);
+          }}
+        >
           <AlertDialogPopup>
             <AlertDialogHeader>
               <AlertDialogTitle>
@@ -680,7 +691,7 @@ export function ThreadDetailsPrRow({
                 size="sm"
                 disabled={actionPending}
                 onClick={() => {
-                  setConfirmingMerge(false);
+                  setConfirmation(null);
                   void perform("merge", selectedMergeMethod);
                 }}
               >

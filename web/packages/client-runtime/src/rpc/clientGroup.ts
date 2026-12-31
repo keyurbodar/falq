@@ -3,12 +3,12 @@ import {
   OrchestrationV2ThreadShell,
   ORCHESTRATION_V2_WS_METHODS,
   withCompactShellStreamItemWire,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import {
   RpcScopeAuthorization,
   WsOrchestrationV2SubscribeShellRpc,
   WsRpcGroup,
-} from "@falq/contracts/rpc";
+} from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as RpcSchema from "effect/rpc/RpcSchema";

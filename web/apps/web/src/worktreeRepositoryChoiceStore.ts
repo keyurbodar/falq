@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 

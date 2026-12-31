@@ -1,10 +1,10 @@
-import type { ServerTelemetryStatus } from "@falq/contracts/server";
+import type { ServerTelemetryStatus } from "@t3tools/contracts/server";
 import {
   isTelemetryTierBelow,
   CLIENT_LABS_SETTING_KEYS,
   isTelemetryTier,
   type TelemetryTier,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 

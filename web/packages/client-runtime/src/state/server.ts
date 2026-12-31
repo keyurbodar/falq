@@ -6,9 +6,9 @@ import {
   thrownErrorMessage,
   withI18nMessage,
 } from "../errors/translatable.ts";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { DesktopUpdateChannel } from "@falq/contracts/ipc";
-import { WS_METHODS } from "@falq/contracts/rpc";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { DesktopUpdateChannel } from "@t3tools/contracts/ipc";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import {
   type ServerConfig,
   type ServerFeatureFlags,
@@ -16,28 +16,28 @@ import {
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateResult,
   ServerSelfUpdateError,
-} from "@falq/contracts/server";
+} from "@t3tools/contracts/server";
 import {
   SERVER_SETTINGS_DEFAULTS_DIGEST,
   resolveProviderInstanceEnabled,
   canReclaimDatabase,
   shouldRecommendDatabaseCompaction,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import {
   USAGE_CONTRACT_VERSION,
   UsageSummary,
   type UsageSummaryInput,
-} from "@falq/contracts/usage";
+} from "@t3tools/contracts/usage";
 import {
   applyWorkflowRunsUpdate,
   type WorkflowRunsAboutInput,
   type WorkflowRunsSnapshot,
-} from "@falq/contracts/workflow";
-import { WrappedHistory, WrappedReadError } from "@falq/contracts/wrapped";
+} from "@t3tools/contracts/workflow";
+import { WrappedHistory, WrappedReadError } from "@t3tools/contracts/wrapped";
 import {
   KEYBINDINGS_DEFAULTS_DIGEST,
   mergeWithDefaultKeybindings,
-} from "@falq/shared/keybindings";
+} from "@t3tools/shared/keybindings";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -1233,11 +1233,21 @@ export function createServerEnvironmentAtoms<R, E>(
   const hiddenThreadTagsAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
       const settings = get(settingsValueAtom(environmentId));
-      if (settings?.hideTaggedThreads !== true) return null;
+      // Only an unknown filter (undefined) may use a replacement cache. Null means hiding is off.
+      const previous = Option.getOrUndefined(get.self<ReadonlyArray<string> | null | undefined>());
+      if (settings === null) return previous;
+      if (previous !== undefined && get(options.initialConfigValueAtom(environmentId)) === null) {
+        const projection = get(configProjectionFamily(environmentId));
+        if (!AsyncResult.isSuccess(projection) || projection.value.source === "cache")
+          return previous;
+      }
+      if (!settings.hideTaggedThreads) return null;
       // Tags are trimmed on write; trim hand-edited entries so " private" still matches.
       const tags = settings.hiddenThreadTags.map((tag) => tag.trim()).filter((tag) => tag !== "");
       return tags.length > 0 ? tags : null;
     }).pipe(
+      Atom.setIdleTTL(0),
+      Atom.map((tags) => tags ?? null),
       // Trimming makes a new array on every settings push; keep equal lists stable.
       Atom.withEquality(
         (a: ReadonlyArray<string> | null, b: ReadonlyArray<string> | null) =>

@@ -1,6 +1,6 @@
-import { scopedThreadKey, scopeThreadRef } from "@falq/client-runtime/environment";
-import { type EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { PreviewEvent, PreviewSessionSnapshot } from "@falq/contracts/preview";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { type EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { PreviewEvent, PreviewSessionSnapshot } from "@t3tools/contracts/preview";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {

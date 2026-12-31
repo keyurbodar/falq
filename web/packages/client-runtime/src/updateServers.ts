@@ -1,8 +1,8 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ExecutionEnvironmentCapabilities } from "@falq/contracts/environment";
-import type { ServerConfig } from "@falq/contracts/server";
-import { cliReleaseChannelOf, shortReleaseVersion } from "@falq/shared/cliRelease";
-import { compareSemverVersions } from "@falq/shared/semver";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import { cliReleaseChannelOf, shortReleaseVersion } from "@t3tools/shared/cliRelease";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import { mSource, msg, part, plural, type M } from "gt-i18n";
 
 import { managedNightlyDeniedMessage, managedUpdatesDenial } from "./contractLabels.ts";

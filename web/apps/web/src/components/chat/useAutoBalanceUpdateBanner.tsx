@@ -1,6 +1,6 @@
 import { T, useGT, useMessages, plural, part } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
-import { refusedUpdateReason, type ServerUpdateState } from "@falq/client-runtime/state/server";
+import { refusedUpdateReason, type ServerUpdateState } from "@t3tools/client-runtime/state/server";
 import { useState } from "react";
 
 import { environmentIdsKey } from "~/state/environmentAtomList";
@@ -18,6 +18,7 @@ import {
 } from "~/versionSkew";
 import {
   ServerUpdateAction,
+  ServerUpdateErrorText,
   ServerUpdateProgress,
   ServerUpdatesAction,
 } from "../ServerUpdateAction";
@@ -142,7 +143,7 @@ export function useAutoBalanceUpdateBanner(
                   </>
                 ) : machine.refusal !== null ? (
                   <div className="text-muted-foreground">
-                    <span>{machine.refusal}</span>
+                    <ServerUpdateErrorText message={machine.refusal} />
                   </div>
                 ) : (
                   <div className="text-muted-foreground">

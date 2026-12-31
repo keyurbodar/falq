@@ -1,5 +1,5 @@
-import { ClientSettingsSchema, type ClientSettings } from "@falq/contracts/settings";
-import { SavedClientSettings } from "@falq/shared/clientSettingsFile";
+import { ClientSettingsSchema, type ClientSettings } from "@t3tools/contracts/settings";
+import { SavedClientSettings } from "@t3tools/shared/clientSettingsFile";
 
 import { getLocalStorageItem, setLocalStorageItem } from "./hooks/useLocalStorage";
 

@@ -1,9 +1,9 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 const query = vi.hoisted(() => vi.fn());
 vi.mock(
-  import("@falq/client-runtime/state/runtime"),
+  import("@t3tools/client-runtime/state/runtime"),
   () =>
     ({
       executeAtomQuery: query,

@@ -2,8 +2,8 @@ import {
   pinThreadRepository,
   unpinThreadRepository,
   type PinnedThreadRepository,
-} from "@falq/client-runtime/state/thread-repositories";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+} from "@t3tools/client-runtime/state/thread-repositories";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { create } from "zustand";
 
 const NO_PINS: ReadonlyArray<PinnedThreadRepository> = Object.freeze([]);

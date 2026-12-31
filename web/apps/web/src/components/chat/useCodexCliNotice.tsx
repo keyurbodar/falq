@@ -2,11 +2,11 @@ import {
   CodexCliNoticeDismissals,
   hideCodexCliNotice,
   showsCodexCliNotice,
-} from "@falq/client-runtime/codex-cli-switch";
-import { AuthProvidersManageScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/client-runtime/codex-cli-switch";
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { useMessages } from "gt-react";
 import { AlertTriangleIcon } from "lucide-react";
 import { useState } from "react";

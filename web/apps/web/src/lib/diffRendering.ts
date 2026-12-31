@@ -1,5 +1,5 @@
 import { parsePatchFiles } from "@pierre/diffs/utils/parsePatchFiles";
-import { hideWhitespaceChanges, type MatchLines } from "@falq/client-runtime/whitespace-changes";
+import { hideWhitespaceChanges, type MatchLines } from "@t3tools/client-runtime/whitespace-changes";
 import {
   getResolvedOrResolveTheme,
   hasResolvedThemes,
@@ -8,7 +8,7 @@ import {
   resolveTheme,
 } from "@pierre/diffs";
 import type { FileDiffMetadata } from "@pierre/diffs/types";
-import type { ThemeSyntax } from "@falq/shared/themePalettes";
+import type { ThemeSyntax } from "@t3tools/shared/themePalettes";
 import { type M, mSource, msg } from "gt-react";
 import { useSyncExternalStore } from "react";
 

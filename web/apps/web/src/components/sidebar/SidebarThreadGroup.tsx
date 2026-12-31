@@ -1,22 +1,22 @@
-import { scopedThreadKey, scopeThreadRef } from "@falq/client-runtime/environment";
-import type { EnvironmentThreadShell } from "@falq/client-runtime/state/models";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
   threadGroupPinnable,
   threadGroupPullRequestCount,
   threadGroups,
   type ThreadGroupDestination,
-} from "@falq/client-runtime/state/thread-groups";
+} from "@t3tools/client-runtime/state/thread-groups";
 import {
   canSnooze,
   hasQueuedTurnStart,
   QUEUED_TURN_START_GRACE_MS,
-} from "@falq/client-runtime/state/thread-settled";
+} from "@t3tools/client-runtime/state/thread-settled";
 import {
   hasUnseenCompletion,
   resolveThreadListRowStatus,
   type ThreadListStatus,
-} from "@falq/client-runtime/state/thread-status";
-import type { TimestampFormat } from "@falq/contracts/settings";
+} from "@t3tools/client-runtime/state/thread-status";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import * as Schema from "effect/Schema";
@@ -27,8 +27,8 @@ import { observeResize } from "~/lib/observeResize";
 import { useUiStateStore } from "../../uiStateStore";
 import { pickSnoozePreset, resolveSnoozePresets, type SnoozePreset } from "../Sidebar.snooze";
 import { requestCustomSnooze } from "../customSnoozeDialogStore";
-import type { ScopedProjectRef } from "@falq/contracts/environment";
-import type { ThreadGroup } from "@falq/contracts/orchestrationV2";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import { T, useGT, useMessages } from "gt-react";
 import {
   AlarmClockOffIcon,

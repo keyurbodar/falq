@@ -1,13 +1,13 @@
-import type { EnvironmentId, ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   DesktopAppActivationFailure,
   DesktopAppActivationRequest,
   DesktopAppActivationResponse,
-} from "@falq/contracts/desktopAppActivation";
+} from "@t3tools/contracts/desktopAppActivation";
 import type {
   ExecutionEnvironmentPlatformOs,
   ScopedProjectRef,
-} from "@falq/contracts/environment";
+} from "@t3tools/contracts/environment";
 
 export interface DesktopAppActivationProject {
   readonly id: ProjectId;
@@ -85,7 +85,7 @@ export async function handleDesktopAppActivationRequest(
       return failure(
         request.requestId,
         "project-create-failed",
-        errorMessage(error, "Falq could not add the project."),
+        errorMessage(error, "T3 Code could not add the project."),
       );
     }
   }
@@ -99,7 +99,7 @@ export async function handleDesktopAppActivationRequest(
       return failure(
         request.requestId,
         "thread-open-failed",
-        "Falq could not open a new thread for the project.",
+        "T3 Code could not open a new thread for the project.",
       );
     }
     return {
@@ -113,7 +113,7 @@ export async function handleDesktopAppActivationRequest(
     return failure(
       request.requestId,
       "thread-open-failed",
-      errorMessage(error, "Falq could not open a new thread for the project."),
+      errorMessage(error, "T3 Code could not open a new thread for the project."),
     );
   }
 }

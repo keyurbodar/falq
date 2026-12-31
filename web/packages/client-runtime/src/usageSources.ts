@@ -1,8 +1,8 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ServerSettings, UsageLimitSourceConfig } from "@falq/contracts/settings";
-import { UsageLimitSourceId } from "@falq/contracts/usageLimitSourceId";
-import { isMachineLocalUrlHost } from "@falq/shared/hostClassification";
-import { parseUrl } from "@falq/shared/url";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSettings, UsageLimitSourceConfig } from "@t3tools/contracts/settings";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
+import { isMachineLocalUrlHost } from "@t3tools/shared/hostClassification";
+import { parseUrl } from "@t3tools/shared/url";
 import { type M, mSource, msg } from "gt-i18n";
 
 import {

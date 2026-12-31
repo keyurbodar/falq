@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -14,7 +14,7 @@ export class EnvironmentQueryStore extends Context.Reference<{
     key: string,
     payload: string,
   ) => Effect.Effect<void>;
-} | null>("@falq/client-runtime/EnvironmentQueryStore", {
+} | null>("@t3tools/client-runtime/EnvironmentQueryStore", {
   defaultValue: () => null,
 }) {}
 

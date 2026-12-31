@@ -1,33 +1,33 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
-import { scopeProjectRef, scopeThreadRef } from "@falq/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   canCreateProjectInEnvironment,
   getAddProjectInitialQuery,
   getCloneDestinationPath,
   getCloneDirectoryName,
   getCloneDirectoryPath,
-} from "@falq/client-runtime/operations/projects";
+} from "@t3tools/client-runtime/operations/projects";
 import {
   findPromptLinkProjects,
   findPromptLinkPullRequestThread,
   pickPromptLinkPullRequestThread,
   resolvePromptLinkModelSelection,
-} from "@falq/client-runtime/prompt-links";
+} from "@t3tools/client-runtime/prompt-links";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@falq/client-runtime/state/shell";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   type NewThreadLink,
   type PromptLinkRepository,
   promptLinkRepositoryName,
-} from "@falq/shared/promptLinks";
+} from "@t3tools/shared/promptLinks";
 import { useAtomValue } from "@effect/atom-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import * as Atom from "effect/reactivity/Atom";
@@ -49,6 +49,7 @@ import { sourceControlEnvironment } from "~/state/sourceControl";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useAtomCommand } from "~/state/use-atom-command";
 
+import { usePullRequestHandoffs } from "../pullRequest/usePullRequestActions";
 import { sortScopedProjectsForSidebar } from "../Sidebar.logic";
 import { Button } from "../ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
@@ -57,7 +58,6 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { suggestAppAccessForRemote } from "../sourceControlAppAccessToast";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { placeLinkedPrompt, warnAboutHiddenCharacters } from "./linkedPrompt";
-import { usePullRequestLinkCheckout } from "./usePullRequestLinkCheckout";
 
 type LinkState =
   | { readonly status: "opening" }
@@ -151,7 +151,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
     }).catch(() => null);
     if (opened === null) {
       openedLinkKeys.delete(locationKey);
-      setState({ status: "failed", message: gt`Falq could not open a new thread.` });
+      setState({ status: "failed", message: gt`T3 Code could not open a new thread.` });
       return;
     }
     setState({ status: "opened" });
@@ -228,7 +228,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
     if (environmentId === null || serverConfig === null || newProjectsRoot === null) {
       setState({
         status: "failed",
-        message: gt`This machine cannot clone from a link. Update Falq on it, or clone the repository from the command palette.`,
+        message: gt`This machine cannot clone from a link. Update T3 Code on it, or clone the repository from the command palette.`,
       });
       return;
     }
@@ -418,7 +418,7 @@ function PullRequestLinkCheckout({
 }) {
   const m = useMessages();
   const locationKey = useLocation({ select: (location) => location.state.__TSR_key ?? "" });
-  const { checkingOut, startCheckout } = usePullRequestLinkCheckout({
+  const { handoff, startHandoff } = usePullRequestHandoffs({
     environmentId: project.environmentId,
     detail: {
       projectId: project.id,
@@ -442,14 +442,17 @@ function PullRequestLinkCheckout({
     >
       <Button
         size="sm"
-        disabled={checkingOut}
+        disabled={handoff !== null}
         onClick={async () => {
           openedLinkKeys.add(locationKey);
-          const result = await startCheckout(link.prompt?.text ?? null);
+          const result = await startHandoff(
+            "prompt-link",
+            link.prompt === null ? null : { prompt: link.prompt.text },
+          );
           if (result === "failed") openedLinkKeys.delete(locationKey);
         }}
       >
-        {checkingOut ? gt`Checking out...` : gt`Check out`}
+        {handoff !== null ? gt`Checking out...` : gt`Check out`}
       </Button>
     </LinkPage>
   );

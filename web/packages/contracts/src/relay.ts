@@ -47,6 +47,7 @@ export type RelayAgentAwarenessPhase = typeof RelayAgentAwarenessPhase.Type;
 
 export const RelayAgentAwarenessPreferences = Schema.Struct({
   liveActivitiesEnabled: Schema.Boolean,
+  liveActivityEnvironmentId: Schema.optionalKey(EnvironmentId),
   notificationsEnabled: Schema.Boolean,
   notifyOnApproval: Schema.Boolean,
   notifyOnInput: Schema.Boolean,
@@ -353,6 +354,12 @@ export const RelayEnvironmentLinkRequest = Schema.Struct({
   notificationsEnabled: Schema.Boolean,
   liveActivitiesEnabled: Schema.Boolean,
   managedTunnelsEnabled: Schema.Boolean,
+  renewOnly: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Set by a host that links itself again on restart. The relay refuses when the account no longer has the link, so a restart cannot undo a removal.",
+    }),
+  ),
 }).annotate({ description: "Links an authenticated cloud user to a T3 environment." });
 export type RelayEnvironmentLinkRequest = typeof RelayEnvironmentLinkRequest.Type;
 
@@ -376,6 +383,7 @@ export const RelayEnvironmentLinkProofInvalidReason = Schema.Literals([
   "origin_not_allowed",
   "endpoint_not_secure",
   "environment_key_mismatch",
+  "link_removed",
 ]);
 export type RelayEnvironmentLinkProofInvalidReason =
   typeof RelayEnvironmentLinkProofInvalidReason.Type;
@@ -405,7 +413,7 @@ export type RelayEnvironmentEndpointUnavailableReason =
 /**
  * Which part of the path from the relay to the environment failed. `tunnel_down`
  * means Cloudflare has no live connector for the tunnel; `origin_unreachable`
- * means the tunnel answered but Falq behind it did not. Optional on the wire
+ * means the tunnel answered but T3 Code behind it did not. Optional on the wire
  * so old relays and old clients keep working.
  */
 export const RelayEnvironmentEndpointFailure = Schema.Literals([
@@ -723,7 +731,7 @@ export class RelayClientPrincipal extends Context.Service<
     readonly proofKeyThumbprint?: string;
     readonly dpopScopes?: ReadonlyArray<RelayDpopAccessTokenScope>;
   }
->()("@falq/contracts/relay/RelayClientPrincipal") {}
+>()("@t3tools/contracts/relay/RelayClientPrincipal") {}
 
 export class RelayEnvironmentPrincipal extends Context.Service<
   RelayEnvironmentPrincipal,
@@ -731,7 +739,7 @@ export class RelayEnvironmentPrincipal extends Context.Service<
     readonly environmentId: string;
     readonly environmentPublicKey: string;
   }
->()("@falq/contracts/relay/RelayEnvironmentPrincipal") {}
+>()("@t3tools/contracts/relay/RelayEnvironmentPrincipal") {}
 
 const RelayClientBearerAuthorization = HttpApiSecurity.http({ scheme: "bearer" }).pipe(
   HttpApiSecurity.annotate(
@@ -900,7 +908,6 @@ export const RelayEnvironmentUnlinkQuery = Schema.Struct({
     }),
   ),
 });
-export type RelayEnvironmentUnlinkQuery = typeof RelayEnvironmentUnlinkQuery.Type;
 
 export const RelayEnvironmentConnectResponse = Schema.Struct({
   environmentId: EnvironmentId,
@@ -1165,7 +1172,13 @@ export const RelayRegisterLiveActivityEndpoint = HttpApiEndpoint.post(
   },
 ).annotate(OpenApi.Summary, "Register a Live Activity push token");
 
+export const RelayAgentActivitySnapshotQuery = Schema.Struct({
+  liveActivityEnvironmentId: Schema.optionalKey(EnvironmentId),
+});
+export type RelayAgentActivitySnapshotQuery = typeof RelayAgentActivitySnapshotQuery.Type;
+
 export const RelayAgentActivitySnapshotResponse = Schema.Struct({
+  liveActivityAggregate: Schema.optionalKey(Schema.NullOr(RelayAgentActivityAggregateState)),
   aggregate: Schema.NullOr(RelayAgentActivityAggregateState),
 });
 export type RelayAgentActivitySnapshotResponse = typeof RelayAgentActivitySnapshotResponse.Type;
@@ -1175,6 +1188,7 @@ export const RelayAgentActivitySnapshotEndpoint = HttpApiEndpoint.get(
   "/v1/mobile/agent-activity",
   {
     headers: RelayDpopRequestHeaders,
+    query: RelayAgentActivitySnapshotQuery,
     success: RelayAgentActivitySnapshotResponse,
     error: RelayAuthAndInternalErrors,
   },
@@ -1524,7 +1538,7 @@ export const RelayApi = HttpApi.make("RelayApi")
     RelayMobileTelemetryGroup,
     RelayAccountWebhooksGroup,
   )
-  .annotate(OpenApi.Title, "Falq Relay API")
+  .annotate(OpenApi.Title, "T3 Code Relay API")
   .annotate(OpenApi.Version, "1.0.0")
   .annotate(
     OpenApi.Description,

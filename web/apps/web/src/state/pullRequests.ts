@@ -1,12 +1,12 @@
-import { findProjectOnChangeRequestHost } from "@falq/client-runtime/change-request-links";
+import { findProjectOnChangeRequestHost } from "@t3tools/client-runtime/change-request-links";
 import {
   mergePullRequestLists,
   type MergedPullRequestList,
-} from "@falq/client-runtime/pull-request-list-merge";
-import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
-import { scopeProjectRef } from "@falq/client-runtime/environment";
+} from "@t3tools/client-runtime/pull-request-list-merge";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
   applyPullRequestSummaryEdits,
   acceptsObservedMergeability,
@@ -18,12 +18,12 @@ import {
   pullRequestPendingEditsFor,
   pullRequestHostAnswer,
   type PullRequestPendingEdit,
-} from "@falq/client-runtime/state/pull-requests";
-import { isAwaitingAnswer } from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/pull-requests";
+import { isAwaitingAnswer } from "@t3tools/client-runtime/state/runtime";
 
 export { newestPullRequestSummary };
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { RepositoryIdentity } from "@falq/contracts/environment";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import {
   PullRequestListResult,
   PullRequestOperationError,
@@ -38,13 +38,13 @@ import {
   type PullRequestListEntry,
   type PullRequestRef,
   type PullRequestSummary,
-} from "@falq/contracts/pullRequest";
-import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
+} from "@t3tools/contracts/pullRequest";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import {
   resolveThreadPullRequestBadge,
   threadPullRequestKeyOf,
   visibleThreadPullRequests,
-} from "@falq/client-runtime/thread-pull-requests";
+} from "@t3tools/client-runtime/thread-pull-requests";
 import { useMessages } from "gt-react";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -303,7 +303,9 @@ export function observePullRequestChecks(
 
 // The host's rollup passes while a required check has yet to report.
 function observedChecksState({ checks, checkRows }: PullRequestObservations) {
-  return checks?.checksState === "passing" && checkRows?.checksState !== "passing"
+  return checks?.checksState === "passing" &&
+    checkRows?.checksState !== "passing" &&
+    checkRows?.rows?.some((check) => check.unreported)
     ? "pending"
     : checks?.checksState;
 }

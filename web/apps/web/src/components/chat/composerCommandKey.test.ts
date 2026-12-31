@@ -1,4 +1,4 @@
-import { DEFAULT_RESOLVED_KEYBINDINGS } from "@falq/shared/keybindings";
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { DraftId } from "../../composerDraftStore";
@@ -37,6 +37,7 @@ function setup(prompt: string, composerRichTextEnabled: boolean) {
         focus: vi.fn(),
         focusAt: vi.fn(),
         focusAtEnd: vi.fn(),
+        focusWhereLeft: vi.fn(),
         pasteAtCodeBlockEnd: () => false,
         readSelectionRange: () => ({ start: prompt.length, end: prompt.length }),
         captureAttachmentInsertion: () => undefined,
@@ -53,13 +54,13 @@ function setup(prompt: string, composerRichTextEnabled: boolean) {
       },
     },
     composerMenuItemsRef: { current: [] },
-    activeComposerMenuItemRef: { current: null },
+    readActiveComposerMenuItemId: () => null,
     setComposerDraftPrompt: vi.fn(),
     setComposerDraftThreadContexts: vi.fn(),
     setComposerDraftEnvironmentContexts: vi.fn(),
     setComposerCursor: vi.fn(),
     setComposerTrigger: vi.fn(),
-    setComposerHighlightedItemId: vi.fn(),
+    clearComposerHighlight: vi.fn(),
     dismissComposerTrigger: vi.fn(),
     nudgeComposerMenuHighlight: vi.fn(),
     onSelectComposerItem: vi.fn(),

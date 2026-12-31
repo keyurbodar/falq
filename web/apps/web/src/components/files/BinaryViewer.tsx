@@ -1,22 +1,23 @@
-import type { FalqWorkspacePreviewBinaryInfo } from "@falq/client-runtime/falq";
 import { FilePasswordPrompt } from "./FilePasswordPrompt";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { decodeFilePreviewText, filePreviewKind } from "@falq/shared/filePreview";
-import { formatAttachmentSize } from "@falq/client-runtime/state/attachments";
-import {
-  fetchFalqWorkspaceArchiveEntryPreview,
-  fetchFalqWorkspaceArchivePreview,
-  fetchFalqWorkspacePreviewBinaryInfo,
-  resolveFalqEnvironmentTarget,
-} from "~/state/falqClient";
-import { base64Bytes } from "../../lib/base64";
-import { ChevronLeftIcon, FileIcon, FolderIcon } from "lucide-react";
+/* oxlint-disable react/no-array-index-key -- Read-only cells retain their database row and column positions. */
+import { decodeFilePreviewText, filePreviewKind } from "@t3tools/shared/filePreview";
+import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+import { ChevronLeftIcon, ChevronRightIcon, FileIcon, FolderIcon } from "lucide-react";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
-import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
+import { lazyPanel } from "~/lib/lazyPanel";
 import { textDirection } from "~/textDirection";
+
+import {
+  Select,
+  SelectTrigger,
+  SelectValue,
+  SelectPopup,
+  SelectItem,
+} from "~/components/ui/select";
 
 import {
   FileSurfaceAction,
@@ -29,6 +30,7 @@ import {
   BINARY_PREVIEW_MAX_BYTES,
   createArchiveModifiedDateFormatter,
   listArchiveFolderRows,
+  SQLITE_PAGE_SIZE,
   type BinaryWorkerRequest,
   type BinaryWorkerResult,
 } from "./binaryPreviewProtocol";
@@ -38,27 +40,29 @@ import { readBoundedDocument } from "./readBoundedDocument";
 import { previewDownloadFailure, type PreviewFailure } from "./previewFailure";
 import { previewErrorText, previewFailureText } from "./previewFailureMessages";
 
-const SourcePreview = lazy(() => import("./ReadOnlySourcePreview"));
+const SourcePreview = lazyPanel(() => import("./ReadOnlySourcePreview"), <FileSurfaceLoading />);
 type Archive = Extract<BinaryWorkerResult, { type: "archive" }>;
+type Database = Extract<BinaryWorkerResult, { type: "sqlite" }>;
+type Rows = Extract<BinaryWorkerResult, { type: "rows" }>;
 
-/** Extracts `{ projectId, path, cwd? }` from a Falq `/api/v1/workspace/raw` URL, if applicable. */
-export function parseFalqWorkspaceRawSrc(
-  src: string,
-): { readonly projectId: string; readonly path: string; readonly cwd?: string } | null {
-  try {
-    const base = typeof window !== "undefined" ? window.location.origin : "http://localhost";
-    const url = new URL(src, base);
-    if (!url.pathname.endsWith("/api/v1/workspace/raw")) return null;
-    const projectId = url.searchParams.get("project_id") ?? "";
-    const path = url.searchParams.get("path") ?? "";
-    const cwd = url.searchParams.get("cwd") ?? "";
-    if (projectId === "" || path === "") return null;
-    return cwd !== "" ? { projectId, path, cwd } : { projectId, path };
-  } catch {
-    return null;
-  }
-}
-
+const rowsLabel = (count: number, gt: ReturnType<typeof useGT>, format: Intl.NumberFormat) =>
+  gt`${plural(
+    { count },
+    {
+      one: part`${{ formatted: format.format(count) }} row`,
+      other: part`${{ formatted: format.format(count) }} rows`,
+    },
+  )}`;
+const columnsLabel = (count: number, gt: ReturnType<typeof useGT>, format: Intl.NumberFormat) =>
+  gt`${plural(
+    { count },
+    {
+      one: part`${{ formatted: format.format(count) }} column`,
+      other: part`${{ formatted: format.format(count) }} columns`,
+    },
+  )}`;
+const blobLabel = (count: number, gt: ReturnType<typeof useGT>) =>
+  gt`${plural({ count }, { one: part`[blob: ${{ count }} byte]`, other: part`[blob: ${{ count }} bytes]` })}`;
 const entriesLabel = (count: number, gt: ReturnType<typeof useGT>, format: Intl.NumberFormat) =>
   gt`${plural(
     { count },
@@ -104,141 +108,17 @@ function ArchiveFile(props: { readonly path: string; readonly bytes: Uint8Array<
           <T>Preview limited to the first 1 MB.</T>
         </FileSurfaceNotice>
       ) : null}
-      <Suspense fallback={<FileSurfaceLoading />}>
-        <SourcePreview name={props.path} text={text.text} />
-      </Suspense>
+      <SourcePreview name={props.path} text={text.text} />
     </>
   );
 }
 
-const INSPECTABLE_BINARY_RE = /\.(?:so(?:\.\d+)*|dylib|dll|exe|o|a|obj|lib|elf|node|wasm)$/i;
-
-/** Returns true for executable / object / library binaries inspected by Blood's `/preview/binary-info`. */
-export function isInspectableBinaryPath(name: string): boolean {
-  return INSPECTABLE_BINARY_RE.test(name);
-}
-
-export function BinaryInfoView(props: {
-  readonly info: FalqWorkspacePreviewBinaryInfo;
-  readonly name: string;
-}) {
-  const messages = useMessages();
-  const locale = useFormattingLocale();
-  const { info } = props;
-  const libraries = info.libraries.length > 0 ? info.libraries : info.imports;
-  return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="blood-binary-info">
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/60 px-4 py-2 text-xs">
-        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-foreground">
-          {info.format || "Binary"}
-        </span>
-        {info.arch ? (
-          <span className="font-mono text-foreground">
-            {info.arch}
-            {info.bits > 0 ? ` (${info.bits}-bit)` : ""}
-          </span>
-        ) : null}
-        {info.endian ? (
-          <span className="text-muted-foreground">{info.endian}-endian</span>
-        ) : null}
-        {info.file_type ? (
-          <span className="text-muted-foreground">· {info.file_type}</span>
-        ) : null}
-        {info.entry_point ? (
-          <span className="font-mono text-muted-foreground">entry {info.entry_point}</span>
-        ) : null}
-        {info.size_bytes > 0 ? (
-          <span className="ml-auto text-muted-foreground">
-            {formatAttachmentSize(info.size_bytes, messages, locale)}
-          </span>
-        ) : null}
-      </div>
-      <div className="min-h-0 flex-1 space-y-5 overflow-auto p-4">
-        {info.sections.length > 0 ? (
-          <section>
-            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Sections ({info.sections.length})
-            </h3>
-            <div className="overflow-x-auto rounded-md border border-border/60">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead className="bg-muted/70">
-                  <tr>
-                    <th className="border-b border-border/60 px-2.5 py-1.5 font-medium">Section</th>
-                    <th className="border-b border-border/60 px-2.5 py-1.5 font-medium">Size</th>
-                    <th className="border-b border-border/60 px-2.5 py-1.5 font-medium">Offset</th>
-                    <th className="border-b border-border/60 px-2.5 py-1.5 font-medium">Address</th>
-                    <th className="border-b border-border/60 px-2.5 py-1.5 font-medium">Flags</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {info.sections.map((section, idx) => (
-                    <tr
-                      key={`${section.name}:${idx}`}
-                      className="border-b border-border/40 last:border-b-0"
-                    >
-                      <td className="px-2.5 py-1.5 font-mono font-medium text-foreground">
-                        {section.name}
-                      </td>
-                      <td className="px-2.5 py-1.5 font-mono text-muted-foreground">
-                        {formatAttachmentSize(section.size, messages, locale)}
-                      </td>
-                      <td className="px-2.5 py-1.5 font-mono text-muted-foreground">
-                        0x{section.offset.toString(16)}
-                      </td>
-                      <td className="px-2.5 py-1.5 font-mono text-muted-foreground">
-                        {section.address || "—"}
-                      </td>
-                      <td className="px-2.5 py-1.5 font-mono text-muted-foreground">
-                        {section.flags || "—"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        ) : null}
-        {libraries.length > 0 ? (
-          <section>
-            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Dynamic Libraries &amp; Imports ({libraries.length})
-            </h3>
-            <ul className="space-y-1 rounded-md border border-border/60 p-2.5 font-mono text-xs text-foreground/90">
-              {libraries.map((lib, idx) => (
-                <li key={`${lib}:${idx}`} className="truncate">
-                  {lib}
-                </li>
-              ))}
-            </ul>
-          </section>
-        ) : null}
-        {info.exports.length > 0 ? (
-          <section>
-            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              Exports ({info.exports.length})
-            </h3>
-            <ul className="max-h-60 space-y-1 overflow-auto rounded-md border border-border/60 p-2.5 font-mono text-xs text-foreground/90">
-              {info.exports.map((sym, idx) => (
-                <li key={`${sym}:${idx}`} className="truncate">
-                  {sym}
-                </li>
-              ))}
-            </ul>
-          </section>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
 export default function BinaryViewer(props: {
-  readonly environmentId?: EnvironmentId | null;
   readonly src: string;
   readonly name: string;
-  readonly kind: "archive" | "binary";
+  readonly kind: "archive" | "sqlite";
   readonly onRetry?: () => void;
   readonly onLoad?: () => void;
-  readonly onUnsupported?: () => void;
   readonly allowLargeFile?: boolean;
   readonly onLoadAnyway?: () => void;
 }) {
@@ -248,25 +128,19 @@ export default function BinaryViewer(props: {
   const handleLoad = useEffectEvent(() => props.onLoad?.());
   const locale = useFormattingLocale();
   const [sizeBytes, setSizeBytes] = useState<number | null>(null);
-  const [binaryInfo, setBinaryInfo] = useState<FalqWorkspacePreviewBinaryInfo | null>(null);
   const [archive, setArchive] = useState<Archive | null>(null);
+  const [database, setDatabase] = useState<Database | null>(null);
+  const [rows, setRows] = useState<Rows | null>(null);
   const [entry, setEntry] = useState<Extract<BinaryWorkerResult, { type: "entry" }> | null>(null);
   const [folder, setFolder] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [selectedTable, setSelectedTable] = useState("");
+  const [page, setPage] = useState(0);
   const [busy, setBusy] = useState(true);
   const [incorrectPassword, setIncorrectPassword] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [downloadTooLarge, setDownloadTooLarge] = useState<PreviewFailure | null>(null);
   const workerRef = useRef<Worker | null>(null);
-  const falqArchiveRef = useRef<{
-    readonly httpBaseUrl: string;
-    readonly token: string | null;
-    readonly projectId: string;
-    readonly path: string;
-    readonly cwd?: string | undefined;
-  } | null>(null);
-  const startWorkerFallbackRef = useRef<((pendingEntry?: BinaryWorkerRequest) => void) | null>(null);
-  const pendingWorkerEntryRef = useRef<BinaryWorkerRequest | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nextEntryIdRef = useRef(0);
   const activeEntryIdRef = useRef<number | null>(null);
@@ -276,42 +150,6 @@ export default function BinaryViewer(props: {
   const send = (request: BinaryWorkerRequest) => {
     setBusy(true);
     setError(null);
-    if (workerRef.current === null && request.type === "entry" && falqArchiveRef.current !== null) {
-      const target = falqArchiveRef.current;
-      void fetchFalqWorkspaceArchiveEntryPreview({
-        httpBaseUrl: target.httpBaseUrl,
-        token: target.token,
-        projectId: target.projectId,
-        path: target.path,
-        entry: request.path,
-        cwd: target.cwd,
-      })
-        .then((reply) => {
-          if (activeEntryIdRef.current !== request.id) return;
-          if (reply !== null && reply.ok && (reply.text !== null || reply.base64 !== null)) {
-            const raw =
-              reply.text !== null
-                ? new TextEncoder().encode(reply.text)
-                : base64Bytes(reply.base64!);
-            const bytes = new Uint8Array(new ArrayBuffer(raw.byteLength));
-            bytes.set(raw);
-            activeEntryIdRef.current = null;
-            setBusy(false);
-            setEntry({ type: "entry", id: request.id, path: request.path, bytes });
-            return;
-          }
-          startWorkerFallbackRef.current?.(request);
-        })
-        .catch(() => {
-          if (activeEntryIdRef.current !== request.id) return;
-          startWorkerFallbackRef.current?.(request);
-        });
-      return;
-    }
-    if (workerRef.current === null && startWorkerFallbackRef.current !== null) {
-      startWorkerFallbackRef.current(request);
-      return;
-    }
     if (timerRef.current) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => {
       activeEntryIdRef.current = null;
@@ -322,16 +160,20 @@ export default function BinaryViewer(props: {
     }, 15_000);
     workerRef.current?.postMessage(request);
   };
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own the binary fetch, archive worker, message subscription, and request timeout for this file.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own the binary fetch, archive or database worker, message subscription, and request timeout for this file.
   useEffect(() => {
     const controller = new AbortController();
+    const worker = new Worker(new URL("./binaryPreview.worker.ts", import.meta.url), {
+      type: "module",
+    });
+    workerRef.current = worker;
     const fail = (message: string) => {
       if (controller.signal.aborted) return;
       activeEntryIdRef.current = null;
       setError(message);
       setBusy(false);
       controller.abort();
-      workerRef.current?.terminate();
+      worker.terminate();
       workerRef.current = null;
       if (timerRef.current) clearTimeout(timerRef.current);
     };
@@ -341,166 +183,69 @@ export default function BinaryViewer(props: {
         30_000,
       );
     const diskImage = props.kind === "archive" && /\.dmg$/i.test(props.name);
-
-    const startWorkerFallback = (pendingEntry?: BinaryWorkerRequest) => {
-      if (controller.signal.aborted || workerRef.current !== null) return;
-      if (pendingEntry !== undefined) pendingWorkerEntryRef.current = pendingEntry;
-      const worker = new Worker(new URL("./previewArchive.worker.ts", import.meta.url), {
-        type: "module",
-        name: "binary",
-      });
-      workerRef.current = worker;
-      if (!props.allowLargeFile || diskImage) timerRef.current = startTimeout();
-      worker.addEventListener("error", () =>
-        fail(resolve(msg("Could not load the file viewer. Close it and try again."))),
-      );
-      worker.addEventListener("message", (event: MessageEvent<BinaryWorkerResult>) => {
-        if (controller.signal.aborted) return;
-        const result = event.data;
-        if (result.type === "entry" || (result.type === "error" && result.id !== undefined)) {
-          if (result.id !== activeEntryIdRef.current) return;
-          activeEntryIdRef.current = null;
-        }
-        if (timerRef.current) clearTimeout(timerRef.current);
-        setBusy(false);
-        if (result.type !== "error") handleLoad();
-        if (result.type === "password") setIncorrectPassword(result.incorrect);
-        else if (result.type === "error") {
-          setDownloadTooLarge(result.code === "document-too-large" ? result : null);
-          setError(previewFailureText(result, resolve));
-        } else if (result.type === "archive") {
-          setArchive(result);
-          if (result.sizeBytes !== undefined) setSizeBytes(result.sizeBytes);
-          const queued = pendingWorkerEntryRef.current;
-          if (queued !== null) {
-            pendingWorkerEntryRef.current = null;
-            worker.postMessage(queued);
-          }
-        } else if (result.type === "entry") {
-          setEntry(result);
-        }
-      });
-      const limit = props.allowLargeFile ? Infinity : BINARY_PREVIEW_MAX_BYTES;
-      if (diskImage) {
-        worker.postMessage(
-          {
-            type: "open",
-            name: props.name,
-            kind: "archive",
-            src: props.src,
-            fullDownloadLimit: limit,
-          },
-          [],
-        );
-      } else {
-        void readBoundedDocument(props.src, controller.signal, limit)
-          .then((bytes) => {
-            if (!controller.signal.aborted) {
-              if (props.allowLargeFile) timerRef.current = startTimeout();
-              setSizeBytes(bytes.byteLength);
-              worker.postMessage({ type: "open", name: props.name, kind: "archive", bytes }, [
-                bytes,
-              ]);
-            }
-          })
-          .catch((cause: unknown) => {
-            if (controller.signal.aborted) return;
-            setDownloadTooLarge(previewDownloadFailure(cause));
-            fail(previewErrorText(cause, resolve(msg("Could not read this file.")), resolve));
-          });
+    if (!props.allowLargeFile || diskImage) timerRef.current = startTimeout();
+    worker.addEventListener("error", () =>
+      fail(resolve(msg("Could not load the file viewer. Close it and try again."))),
+    );
+    worker.addEventListener("message", (event: MessageEvent<BinaryWorkerResult>) => {
+      if (controller.signal.aborted) return;
+      const result = event.data;
+      if (result.type === "entry" || (result.type === "error" && result.id !== undefined)) {
+        if (result.id !== activeEntryIdRef.current) return;
+        activeEntryIdRef.current = null;
       }
-    };
-    startWorkerFallbackRef.current = startWorkerFallback;
-
-    const workspaceRef = !diskImage ? parseFalqWorkspaceRawSrc(props.src) : null;
-    const inspectBinary = props.kind === "binary" || isInspectableBinaryPath(props.name);
-    if (workspaceRef !== null && inspectBinary) {
-      void (async () => {
-        try {
-          const target = await resolveFalqEnvironmentTarget(props.environmentId);
-          if (controller.signal.aborted) return;
-          if (target !== null) {
-            const info = await fetchFalqWorkspacePreviewBinaryInfo({
-              httpBaseUrl: target.httpBaseUrl,
-              token: target.token,
-              projectId: workspaceRef.projectId,
-              path: workspaceRef.path,
-              cwd: workspaceRef.cwd,
-            });
-            if (controller.signal.aborted) return;
-            if (info !== null && info.ok && (info.format !== "" || info.sections.length > 0)) {
-              setBinaryInfo(info);
-              setBusy(false);
-              handleLoad();
-              return;
-            }
-          }
-        } catch {
-          // Blood binary-info unavailable -> fall back below.
-        }
-        if (controller.signal.aborted) return;
-        if (props.kind === "binary") {
-          setBusy(false);
-          props.onUnsupported?.();
-          return;
-        }
-        startWorkerFallback();
-      })();
-    } else if (workspaceRef !== null) {
-      void (async () => {
-        try {
-          const target = await resolveFalqEnvironmentTarget(props.environmentId);
-          if (controller.signal.aborted) return;
-          if (target !== null) {
-            const reply = await fetchFalqWorkspaceArchivePreview({
-              httpBaseUrl: target.httpBaseUrl,
-              token: target.token,
-              projectId: workspaceRef.projectId,
-              path: workspaceRef.path,
-              maxEntries: 1_000,
-              cwd: workspaceRef.cwd,
-            });
-            if (controller.signal.aborted) return;
-            if (reply !== null && reply.ok && (reply.entries.length > 0 || reply.total_entries === 0)) {
-              falqArchiveRef.current = {
-                httpBaseUrl: target.httpBaseUrl,
-                token: target.token,
-                projectId: workspaceRef.projectId,
-                path: workspaceRef.path,
-                cwd: workspaceRef.cwd,
-              };
-              setArchive({
-                type: "archive",
-                entries: reply.entries.map((e) => ({
-                  path: e.name || e.path,
-                  directory: e.is_dir,
-                  size: e.size,
-                  modified: e.mtime_ms > 0 ? new Date(e.mtime_ms).toISOString() : null,
-                })),
-              });
-              setBusy(false);
-              handleLoad();
-              return;
-            }
-          }
-        } catch {
-          // Blood server archive preview unavailable -> gracefully fall back to client worker.
-        }
-        startWorkerFallback();
-      })();
-    } else if (props.kind === "binary") {
+      if (timerRef.current) clearTimeout(timerRef.current);
       setBusy(false);
-      props.onUnsupported?.();
-    } else {
-      startWorkerFallback();
-    }
-
+      if (result.type !== "error") handleLoad();
+      if (result.type === "password") setIncorrectPassword(result.incorrect);
+      else if (result.type === "error") {
+        setDownloadTooLarge(result.code === "document-too-large" ? result : null);
+        setError(previewFailureText(result, resolve));
+      } else if (result.type === "archive") {
+        setArchive(result);
+        if (result.sizeBytes !== undefined) setSizeBytes(result.sizeBytes);
+      } else if (result.type === "entry") setEntry(result);
+      else if (result.type === "rows") setRows(result);
+      else {
+        setDatabase(result);
+        const table = result.tables[0];
+        if (table) {
+          setSelectedTable(table.name);
+          send({ type: "rows", table: table.name, page: 0 });
+        }
+      }
+    });
+    const limit = props.allowLargeFile ? Infinity : BINARY_PREVIEW_MAX_BYTES;
+    if (diskImage) {
+      worker.postMessage(
+        {
+          type: "open",
+          name: props.name,
+          kind: "archive",
+          src: props.src,
+          fullDownloadLimit: limit,
+        },
+        [],
+      );
+    } else
+      void readBoundedDocument(props.src, controller.signal, limit)
+        .then((bytes) => {
+          if (!controller.signal.aborted) {
+            if (props.allowLargeFile) timerRef.current = startTimeout();
+            setSizeBytes(bytes.byteLength);
+            worker.postMessage({ type: "open", name: props.name, kind: props.kind, bytes }, [
+              bytes,
+            ]);
+          }
+        })
+        .catch((cause: unknown) => {
+          if (controller.signal.aborted) return;
+          setDownloadTooLarge(previewDownloadFailure(cause));
+          fail(previewErrorText(cause, resolve(msg("Could not read this file.")), resolve));
+        });
     return () => {
       controller.abort();
-      falqArchiveRef.current = null;
-      startWorkerFallbackRef.current = null;
-      pendingWorkerEntryRef.current = null;
-      workerRef.current?.terminate();
+      worker.terminate();
       workerRef.current = null;
       activeEntryIdRef.current = null;
       if (timerRef.current) clearTimeout(timerRef.current);
@@ -508,6 +253,13 @@ export default function BinaryViewer(props: {
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- One worker owns this keyed file and its message stream.
   }, [props.src, props.kind, props.name, props.allowLargeFile]);
   const numberFormat = new Intl.NumberFormat(locale);
+  const table = database?.tables.find((item) => item.name === selectedTable);
+  const selectPage = (next: number, name = selectedTable) => {
+    setSelectedTable(name);
+    setPage(next);
+    setRows(null);
+    send({ type: "rows", table: name, page: next });
+  };
   const formatArchiveModifiedDate = createArchiveModifiedDateFormatter(locale);
   const archiveRows = archive ? listArchiveFolderRows(archive.entries, folder) : [];
   const heading = selectedPath ?? (folder || archive?.volume || gt`Archive contents`);
@@ -555,6 +307,72 @@ export default function BinaryViewer(props: {
           </span>
         </div>
       ) : null}
+      {database && table ? (
+        <>
+          <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-border/60 px-3 py-1 text-xs">
+            <div className="min-w-32 flex-1">
+              <Select
+                value={selectedTable}
+                onValueChange={(value) => {
+                  if (!busy && value !== null) selectPage(0, value);
+                }}
+              >
+                <SelectTrigger
+                  aria-label={gt({ context: "noun, database table picker" })`Table`}
+                  aria-disabled={busy}
+                  aria-busy={busy}
+                  size="xs"
+                >
+                  <SelectValue>
+                    {table.name} ({rowsLabel(table.count, gt, numberFormat)})
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {database.tables.map((item) => (
+                    <SelectItem key={item.name} value={item.name}>
+                      {item.name} ({rowsLabel(item.count, gt, numberFormat)})
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+            <FileSurfaceAction
+              label={gt`Previous rows`}
+              disabled={busy || page === 0}
+              focusableWhenDisabled
+              onPress={() => selectPage(page - 1)}
+            >
+              <ChevronLeftIcon className="size-3.5" />
+            </FileSurfaceAction>
+            <span className="shrink-0 tabular-nums" aria-live="polite">
+              {table.count === 0
+                ? gt`0 rows`
+                : gt`${{ start: numberFormat.format(page * SQLITE_PAGE_SIZE + 1) }}–${{ end: numberFormat.format(Math.min(table.count, (page + 1) * SQLITE_PAGE_SIZE)) }} of ${{ total: numberFormat.format(table.count) }}`}
+            </span>
+            <FileSurfaceAction
+              label={gt`Next rows`}
+              disabled={busy || (page + 1) * SQLITE_PAGE_SIZE >= table.count}
+              focusableWhenDisabled
+              onPress={() => selectPage(page + 1)}
+            >
+              <ChevronRightIcon className="size-3.5" />
+            </FileSurfaceAction>
+          </div>
+          <div
+            className="border-b border-border/60 px-3 py-2 text-xs text-muted-foreground tabular-nums"
+            role="status"
+          >
+            {rowsLabel(table.count, gt, numberFormat)} ·{" "}
+            {rows ? columnsLabel(rows.columns.length, gt, numberFormat) : gt`… columns`}
+            {sizeBytes !== null ? ` · ${formatAttachmentSize(sizeBytes, messages, locale)}` : ""}
+          </div>
+          <FileSurfaceNotice>
+            <T>
+              Read-only. Up to 50 columns and 1,024 characters per cell. Blob contents are omitted.
+            </T>
+          </FileSurfaceNotice>
+        </>
+      ) : null}
       {incorrectPassword !== null ? (
         <FilePasswordPrompt
           incorrect={incorrectPassword}
@@ -572,8 +390,6 @@ export default function BinaryViewer(props: {
         />
       ) : busy ? (
         <FileSurfaceLoading />
-      ) : binaryInfo ? (
-        <BinaryInfoView info={binaryInfo} name={props.name} />
       ) : selectedPath ? (
         entry ? (
           <ArchiveFile key={entry.path} path={entry.path} bytes={entry.bytes} />
@@ -671,7 +487,56 @@ export default function BinaryViewer(props: {
             </p>
           ) : null}
         </div>
-      ) : null}
+      ) : rows ? (
+        <div
+          tabIndex={0}
+          aria-keyshortcuts="Space Shift+Space"
+          onKeyDown={selectRenderedContentOnSelectAll}
+          className="scrollbar-gutter-both min-h-0 flex-1 overflow-auto"
+        >
+          <table
+            aria-label={`${props.name}: ${rows.table}`}
+            className="min-w-full border-separate border-spacing-0 text-xs"
+          >
+            <thead className="sticky top-0 bg-background">
+              <tr>
+                {rows.columns.map((name) => (
+                  <th
+                    key={name}
+                    scope="col"
+                    className="border-r border-b border-border/60 px-3 py-2 text-left font-medium whitespace-nowrap"
+                  >
+                    {name}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.rows.map((row, index) => (
+                <tr key={index} className="even:bg-muted/30">
+                  {row.map((cell, column) => (
+                    <td
+                      key={column}
+                      className="max-w-80 min-w-32 border-r border-b border-border/60 px-3 py-1.5 align-top whitespace-pre-wrap break-words tabular-nums"
+                    >
+                      {typeof cell === "string" ? cell : blobLabel(cell.blob, gt)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {rows.rows.length === 0 ? (
+            <p className="p-6 text-xs text-muted-foreground">
+              <T>This table is empty.</T>
+            </p>
+          ) : null}
+        </div>
+      ) : (
+        <p className="p-6 text-xs text-muted-foreground">
+          <T>This database has no readable tables.</T>
+        </p>
+      )}
     </div>
   );
 }

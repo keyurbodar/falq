@@ -1,12 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
-import { AuthProvidersManageScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   ServerProviderUsageWindow,
   UsageLimitSourceSnapshots,
-} from "@falq/contracts/providerUsageLimits";
-import type { ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   type LimitPace,
   type LimitPoolMember,
@@ -15,8 +15,8 @@ import {
   paceRemainingPercent,
   remainingPercent,
   usageLimitDisplayPercent,
-} from "@falq/shared/usageLimits";
-import { formatDuration, limitsNotice } from "@falq/shared/usageLimitsCopy";
+} from "@t3tools/shared/usageLimits";
+import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
 import * as Arr from "effect/Array";
 import * as Schema from "effect/Schema";
@@ -29,8 +29,8 @@ import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
-import type { ContextWindowSnapshot } from "@falq/client-runtime/state/context-window";
-import { resolveProvidersForCwd } from "@falq/client-runtime/providerSkills";
+import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+import { resolveProvidersForCwd } from "@t3tools/client-runtime/providerSkills";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";

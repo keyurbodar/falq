@@ -1,20 +1,20 @@
 import { RegistryContext } from "@effect/atom-react";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DEFAULT_SERVER_SETTINGS,
   type ServerSettings,
   type ServerSettingsPatch,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import {
   AVAILABLE_CONNECTION_STATE,
   type SupervisorConnectionState,
-} from "@falq/client-runtime/connection";
+} from "@t3tools/client-runtime/connection";
 import * as Cause from "effect/Cause";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import { applyServerSettingsPatch } from "@falq/shared/serverSettings";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 

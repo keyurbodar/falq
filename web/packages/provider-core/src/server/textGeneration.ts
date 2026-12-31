@@ -1,9 +1,9 @@
-import type { ProjectId } from "@falq/contracts/baseSchemas";
-import type { ChatAttachment } from "@falq/contracts/chatAttachment";
-import type { TextGenerationError } from "@falq/contracts/git";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import type { PullRequestReviewGuide } from "@falq/contracts/pullRequestReviewGuide";
-import type { BranchNamingOptions } from "@falq/contracts/settings";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { TextGenerationError } from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { PullRequestReviewGuide } from "@t3tools/contracts/pullRequestReviewGuide";
+import type { BranchNamingOptions } from "@t3tools/contracts/settings";
 import type * as Duration from "effect/Duration";
 import type * as Effect from "effect/Effect";
 

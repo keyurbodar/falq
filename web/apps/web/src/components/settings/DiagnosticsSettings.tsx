@@ -1,18 +1,18 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import { isStaleProcessSignalMessage } from "@falq/client-runtime/process-signal";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { isStaleProcessSignalMessage } from "@t3tools/client-runtime/process-signal";
 
 import { ProcessSignalActions } from "./ProcessSignalActions";
-import { resolveUsageAccess } from "@falq/client-runtime/state/usage-access";
+import { resolveUsageAccess } from "@t3tools/client-runtime/state/usage-access";
 import { environmentSession } from "../../state/session";
 import {
   AuthOrchestrationOperateScope,
   AuthEnvironmentMaintainScope,
-} from "@falq/contracts/auth";
+} from "@t3tools/contracts/auth";
 import type {
   ServerProcessDiagnosticsEntry,
   ServerProcessResourceHistorySummary,
   ServerProcessSignal,
-} from "@falq/contracts/server";
+} from "@t3tools/contracts/server";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
@@ -26,7 +26,7 @@ import {
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import { useRef, useState, type ReactNode } from "react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { useFormattingLocale } from "../../i18n/I18nProvider";

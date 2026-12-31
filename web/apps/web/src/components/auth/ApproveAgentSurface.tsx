@@ -1,14 +1,14 @@
-import { useAuth, useClerk } from "~/cloud/clerkStub";
+import { useAuth, useClerk } from "@clerk/react";
 import { useAtomValue } from "@effect/atom-react";
-import { ConnectionTransientError } from "@falq/client-runtime/connection";
-import { errorDisplayMessage } from "@falq/client-runtime/errors";
-import { managedRelaySessionAtom } from "@falq/client-runtime/relay";
+import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
 import {
   type ConnectMcpApprovalCall,
   ConnectMcpApprovalUnavailableError,
-} from "@falq/client-runtime/state/connectMcpApproval";
-import type { AuthMcpApprovalDetails } from "@falq/contracts/auth";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/client-runtime/state/connectMcpApproval";
+import type { AuthMcpApprovalDetails } from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { getMessages, msg, T, useGT } from "gt-react";

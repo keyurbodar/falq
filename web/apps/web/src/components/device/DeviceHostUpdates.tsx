@@ -1,5 +1,5 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { DeviceHostId, DeviceServiceState } from "@falq/contracts/device";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DeviceHostId, DeviceServiceState } from "@t3tools/contracts/device";
 import { T, useGT } from "gt-react";
 import { useState } from "react";
 import { Button } from "~/components/ui/button";

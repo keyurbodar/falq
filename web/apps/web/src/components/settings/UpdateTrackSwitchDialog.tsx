@@ -1,10 +1,10 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import { useAtomValue } from "@effect/atom-react";
-import { settlePromise, squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
-import type { DesktopUpdateChannel } from "@falq/contracts/ipc";
-import { acceptsTrackSwitchRelease, desktopUpdateChannelOf } from "@falq/shared/cliRelease";
-import { isMacPlatform } from "@falq/shared/keybindings";
+import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { DesktopUpdateChannel } from "@t3tools/contracts/ipc";
+import { acceptsTrackSwitchRelease, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
+import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { useState } from "react";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -17,6 +17,7 @@ import { downloadLocalUpdate, installLocalUpdate } from "../sidebar/SidebarUpdat
 import { UpdateEverythingDialog } from "../sidebar/UpdateEverythingDialog";
 import {
   channelSwitchLabel,
+  localSwitchBlockReason,
   type ChannelSwitchRelease,
 } from "../sidebar/updateEverything.logic";
 import { isHostedByThisApp, useUpdateEverything } from "../sidebar/useUpdateEverything";
@@ -112,7 +113,17 @@ function SwitchPlan({
     m,
   );
   // This app's reinstall restarts every server it hosts, so each of their databases must allow it.
-  const localBlocked: string | null = null;
+  const localBlocked = localSwitchBlockReason(
+    appVersion,
+    release,
+    environments.filter(isHostedByThisApp).map((environment) => ({
+      connected: environment.connection.phase === "connected",
+      databaseMigration: environment.serverConfig?.environment.databaseMigration,
+    })),
+    window.desktopBridge?.getLocalEnvironmentBootstraps().length ?? 0,
+    !isLocalEnvironmentDisabled(),
+    m,
+  );
 
   const run = async () => {
     const bridge = window.desktopBridge;

@@ -1,4 +1,4 @@
-import { graphemePrefix } from "@falq/shared/graphemes";
+import { graphemePrefix } from "@t3tools/shared/graphemes";
 
 import type {
   EventId,
@@ -6,10 +6,11 @@ import type {
   NodeId,
   ProviderThreadId,
   ProviderTurnId,
+  RunId,
   ThreadId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   type OrchestrationV2AppThread,
   type OrchestrationV2Actor,
@@ -22,18 +23,19 @@ import {
   type OrchestrationV2TurnItem,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
-} from "@falq/contracts/orchestrationV2";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import { backgroundWorkHoldsCompletion } from "@falq/shared/orchestrationV2PendingBackgroundWork";
-import { runRanAfter } from "@falq/shared/orchestrationV2ThreadError";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Struct from "effect/Struct";
 import { derive } from "./IdAllocator.ts";
 
-function trimmed(value: string | null | undefined): string | undefined {
-  const result = value?.trim();
-  return result && result.length > 0 ? result : undefined;
+// App-owned delegations always have a nonempty task. Only provider events need an ordinal.
+export function subagentTitleDetail(prompt: string, title?: string | null): string {
+  const detail = title?.trim() || prompt.trim();
+  return detail.length <= 72 ? detail : `${graphemePrefix(detail, 69)}...`;
 }
 
 export function subagentThreadTitle(input: {
@@ -42,11 +44,10 @@ export function subagentThreadTitle(input: {
   readonly prompt: string;
   readonly ordinal: number;
 }): string {
-  const detail = trimmed(input.title) ?? trimmed(input.prompt);
-  if (detail === undefined) {
-    return `${input.parentTitle} subagent ${input.ordinal}`;
-  }
-  return detail.length <= 72 ? detail : `${graphemePrefix(detail, 69)}...`;
+  return (
+    subagentTitleDetail(input.prompt, input.title) ||
+    `${input.parentTitle} subagent ${input.ordinal}`
+  );
 }
 
 export function makeSubagentChildThread(input: {
@@ -451,7 +452,11 @@ export function delegatedTaskProgress(
       Pick<OrchestrationV2ThreadProjection["providerThreads"][number], "pendingBackgroundTasks">
     >;
   },
-  options?: { readonly unsettled?: boolean },
+  options?: {
+    readonly unsettled?: boolean;
+    /** Queued runs a usage limit blocks that nobody waits on. They stay unheld to start after the reset. */
+    readonly limitedRunIds?: ReadonlySet<RunId>;
+  },
 ) {
   const terminal = (status: string) =>
     ["completed", "failed", "cancelled", "interrupted", "rolled_back"].includes(status);
@@ -465,7 +470,9 @@ export function delegatedTaskProgress(
     (run) => !monitorRuns.has(run.id) && run.status !== "rolled_back",
   );
   const held = (run: OrchestrationV2Run) => run.status === "queued" && run.queueHeld === true;
-  const active = workRuns.some((run) => !terminal(run.status) && !held(run));
+  const active = workRuns.some(
+    (run) => !terminal(run.status) && !held(run) && options?.limitedRunIds?.has(run.id) !== true,
+  );
   // Held wakes wait on nobody, but a held message the user wrote is the child's next work.
   const userRunIds = new Set(
     projection.messages.flatMap((message) =>

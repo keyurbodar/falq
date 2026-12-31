@@ -8,8 +8,8 @@ import type {
   AuthMcpApprovalDecisionRequest,
   AuthMcpApprovalDetails,
   AuthMcpAuthorizationRequest,
-} from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type * as HttpClient from "effect/http/HttpClient";

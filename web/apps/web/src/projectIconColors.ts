@@ -1,4 +1,4 @@
-import type { ProjectIconColor } from "@falq/contracts/project";
+import type { ProjectIconColor } from "@t3tools/contracts/project";
 import { msg, type Msg } from "gt-react";
 
 export const PROJECT_ICON_COLORS: ReadonlyArray<{
@@ -123,14 +123,4 @@ const PROJECT_ICON_COLOR_CLASSES = Object.fromEntries(
 
 export function projectIconColorClassName(color: ProjectIconColor): string {
   return PROJECT_ICON_COLOR_CLASSES[color];
-}
-
-export function groupIconColor(
-  icon: { readonly kind: string; readonly color?: ProjectIconColor } | null | undefined,
-): ProjectIconColor | undefined {
-  return icon && "color" in icon ? icon.color : undefined;
-}
-
-export function projectIconTintClassName(color: ProjectIconColor | undefined): string {
-  return color ? PROJECT_ICON_COLOR_CLASSES[color] : "";
 }

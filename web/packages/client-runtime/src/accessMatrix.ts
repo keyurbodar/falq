@@ -9,10 +9,10 @@ import {
   type AuthSessionState,
   AuthTerminalOperateScope,
   sessionGrantsScope,
-} from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
-import { AUTH_SCOPE_OPTIONS } from "@falq/shared/authScopeOptions";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+import { AUTH_SCOPE_OPTIONS } from "@t3tools/shared/authScopeOptions";
 import * as Cause from "effect/Cause";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -50,7 +50,7 @@ import type { AtomCommandResult } from "./state/runtime.ts";
 
 // The server's `MCP_CLIENT_SUBJECT` and `LINK_CLIENT_NAME_PREFIX`.
 const MCP_CLIENT_SUBJECT = "mcp-client";
-const LINKED_MACHINE_PREFIX = "Falq · ";
+const LINKED_MACHINE_PREFIX = "T3 Code · ";
 
 export interface AccessEnvironment extends MatrixEnvironment {
   /** "denied": this client may not see who has access. "pending" also while offline. */

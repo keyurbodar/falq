@@ -17,7 +17,7 @@ import {
   AuthTerminalOperateScope,
   AuthTerminalReadScope,
   type AuthGrantScope,
-} from "@falq/contracts/auth";
+} from "@t3tools/contracts/auth";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 

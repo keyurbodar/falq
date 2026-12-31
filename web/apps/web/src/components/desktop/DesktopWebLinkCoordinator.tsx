@@ -1,15 +1,15 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
-import { scopeProjectRef, scopeThreadRef } from "@falq/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
-import { promptLinkAppPath } from "@falq/shared/promptLinks";
-import { readPairingAppLink, resolveRemotePairingTarget } from "@falq/shared/remote";
+} from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
+import { readPairingAppLink, resolveRemotePairingTarget } from "@t3tools/shared/remote";
 import { useRouter } from "@tanstack/react-router";
 import * as Effect from "effect/Effect";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";

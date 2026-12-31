@@ -1,23 +1,34 @@
 import { useAtomValue } from "@effect/atom-react";
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { AVAILABLE_CONNECTION_STATE } from "@t3tools/client-runtime/connection";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   ServerUpdateTerminalError,
+  nudgeReconnectDuringUpdateRestart,
   serverUpdateStateAtom,
-} from "@falq/client-runtime/state/server";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ServerConfig } from "@falq/contracts/server";
+  splitMoreInfoLink,
+} from "@t3tools/client-runtime/state/server";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { type M, mSource, msg } from "gt-react";
 
 import { APP_VERSION } from "~/branding";
+import { environmentCatalog } from "~/connection/catalog";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
-import { desktopUpdateStateAtom } from "~/state/desktopUpdate";
+import { desktopUpdateStateAtom, readRunningAppVersion } from "~/state/desktopUpdate";
 import { serverEnvironment } from "~/state/server";
 import { resolveVersionMismatch } from "~/versionSkew";
-import type { ServerUpdateOutcome, ServerUpdateTarget } from "../ServerUpdateAction";
+import {
+  ServerUpdateErrorText,
+  type ServerUpdateOutcome,
+  type ServerUpdateTarget,
+} from "../ServerUpdateAction";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   closeFinishedUpdateRun,
@@ -286,15 +297,43 @@ function takeSavedUpdateEverythingResult(): typeof SavedResult.Type | null {
   }
 }
 
-export function showUpdateEverythingResult(result: UpdateEverythingResult, m: M): void {
-  const view = getUpdateEverythingToastView(result, APP_VERSION, m);
+function formatUpdateEverythingToastDescription(text: string) {
+  const lines = text.split("\n");
+  if (!lines.some((line) => splitMoreInfoLink(line).moreInfoUrl !== null)) {
+    return <span className="whitespace-pre-line">{text}</span>;
+  }
+  const seen = new Map<string, number>();
+  return (
+    <span className="flex max-h-48 flex-col gap-1.5 overflow-y-auto overscroll-contain pr-0.5">
+      {lines.map((line) => {
+        const count = (seen.get(line) ?? 0) + 1;
+        seen.set(line, count);
+        return (
+          <span key={count === 1 ? line : `${line}#${count}`} className="break-words">
+            <ServerUpdateErrorText message={line} />
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+export function showUpdateEverythingResult(
+  result: UpdateEverythingResult,
+  m: M,
+  appVersion: string = APP_VERSION,
+): void {
+  const view = getUpdateEverythingToastView(result, appVersion, m);
   if (!view) return;
   toastManager.add(
     stackedThreadToast({
       type: view.type,
       title: view.title,
       ...(view.description
-        ? { description: <span className="whitespace-pre-line">{view.description}</span> }
+        ? {
+            description: formatUpdateEverythingToastDescription(view.description),
+            data: { copyText: view.description },
+          }
         : {}),
     }),
   );
@@ -373,7 +412,19 @@ function followHandedOffServers(
       () => settle(m(msg`Not back after ${{ minutes: HANDOFF_TIMEOUT_MS / 60_000 }} minutes`)),
       server.startedAt + HANDOFF_TIMEOUT_MS - Date.now(),
     );
-    const stopReconnectNudge = () => undefined;
+    const stopReconnectNudge = Effect.runCallback(
+      nudgeReconnectDuringUpdateRestart({
+        stateChanges: AtomRegistry.toStream(
+          appAtomRegistry,
+          environmentCatalog.stateAtom(server.environmentId),
+        ).pipe(
+          Stream.map((state) => AsyncResult.getOrElse(state, () => AVAILABLE_CONNECTION_STATE)),
+        ),
+        retryNow: environmentCatalog.retryNow
+          .run(appAtomRegistry, server.environmentId)
+          .pipe(Effect.ignoreCause),
+      }),
+    );
     const unsubscribe = appAtomRegistry.subscribe(
       serverEnvironment.configValueAtom(server.environmentId),
       (config) => {
@@ -413,9 +464,12 @@ export function startDesktopUpdateLaunchNotice(m: M = mSource): () => void {
   const saved = takeSavedUpdateEverythingResult();
   if (saved) {
     const handedOff = saved.handedOff ?? [];
-    showUpdateEverythingResult(
-      { ...saved, restarting: handedOff.map((server) => server.label) },
-      m,
+    void readRunningAppVersion(window.desktopBridge).then((appVersion) =>
+      showUpdateEverythingResult(
+        { ...saved, restarting: handedOff.map((server) => server.label) },
+        m,
+        appVersion,
+      ),
     );
     followHandedOffServers(handedOff, saved.trackSwitch === true, m);
   }
@@ -424,16 +478,21 @@ export function startDesktopUpdateLaunchNotice(m: M = mSource): () => void {
   return appAtomRegistry.subscribe(
     desktopUpdateStateAtom,
     (result) => {
-      const notAppliedVersion =
-        AsyncResult.getOrElse(result, () => null)?.notAppliedVersion ?? null;
-      if (notAppliedVersion === null || notifiedNotAppliedVersion === notAppliedVersion) return;
+      const state = AsyncResult.getOrElse(result, () => null);
+      const notAppliedVersion = state?.notAppliedVersion ?? null;
+      if (
+        state === null ||
+        notAppliedVersion === null ||
+        notifiedNotAppliedVersion === notAppliedVersion
+      )
+        return;
       notifiedNotAppliedVersion = notAppliedVersion;
       toastManager.add(
         stackedThreadToast({
           type: "error",
           title: m(msg("Update did not apply")),
           description: m(
-            msg`Falq is still on ${{ current: APP_VERSION }}. Install ${{ version: notAppliedVersion }} again from the update button.`,
+            msg`T3 Code is still on ${{ current: state.currentVersion }}. Install ${{ version: notAppliedVersion }} again from the update button.`,
           ),
         }),
       );

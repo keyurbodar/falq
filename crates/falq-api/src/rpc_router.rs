@@ -68,6 +68,12 @@ pub async fn dispatch_rpc(
                 }
             ]))
         }
+        RpcMethod::ServerRefreshProviders => {
+            let _ = state.harnesses.registry.refresh();
+            let providers = discover_live_providers(state, true);
+            Ok(json!({ "providers": providers }))
+        }
+        RpcMethod::ServerGetProviderRuntimeModeLimits => Ok(json!({ "limits": [] })),
         RpcMethod::ServerProbe
         | RpcMethod::ServerGetSettings
         | RpcMethod::ServerUpdateSettings
@@ -87,8 +93,6 @@ pub async fn dispatch_rpc(
         | RpcMethod::ServerSetTelemetryTier
         | RpcMethod::ServerUpdateServer
         | RpcMethod::ServerUpdateServerWithProgress
-        | RpcMethod::ServerRefreshProviders
-        | RpcMethod::ServerGetProviderRuntimeModeLimits
         | RpcMethod::ServerUpdateProvider
         | RpcMethod::ServerRunStorageCleanup
         | RpcMethod::ServerGetStorageCleanupReport
@@ -447,11 +451,25 @@ pub async fn dispatch_rpc(
             ]))
         }
         RpcMethod::OrchestrationSubscribeThread => {
-            let tid = params.get("threadId").and_then(Value::as_str).unwrap_or("");
-            Ok(json!({
-                "channel": format!("thread:{tid}"),
-                "epoch": state.hub.epoch(),
-            }))
+            let tid = params
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let epoch = state.hub.epoch();
+            let proj = build_thread_projection_wire(state, &tid).await;
+            Ok(json!([
+                {
+                    "kind": "snapshot",
+                    "snapshotSequence": 0,
+                    "projection": proj,
+                },
+                {
+                    "kind": "synchronized",
+                    "throughSequence": 0,
+                    "eventLogId": epoch,
+                }
+            ]))
         }
         RpcMethod::OrchestrationSubscribeCommandOutput => Ok(json!({
             "channel": "command:output",
@@ -583,45 +601,170 @@ pub async fn dispatch_rpc(
             to_json(out)
         }
         RpcMethod::OrchestrationLaunchThread => {
-            let thread_id = opt_str(&params, "threadId").map(ThreadId::from);
-            let project_id = opt_str(&params, "projectId").map(ProjectId::from);
-            let parent_thread_id = opt_str(&params, "parentThreadId").map(ThreadId::from);
-            let role = opt_str(&params, "role").map(str::to_owned);
-            let target = opt_str(&params, "target").map(str::to_owned);
-            let title = opt_str(&params, "title").map(str::to_owned);
-            let provider_id = opt_str(&params, "providerId").map(str::to_owned);
-            let model_id = opt_str(&params, "modelId").map(str::to_owned);
-            let workspace_path = opt_str(&params, "workspacePath").map(str::to_owned);
-            let branch_name = opt_str(&params, "branchName").map(str::to_owned);
-            let worktree_path = opt_str(&params, "worktreePath").map(str::to_owned);
-            let initial_prompt = opt_str(&params, "initialPrompt").map(str::to_owned);
-            let out = state
+            let thread_id_str = opt_str(&params, "threadId")
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("thr_{}", uuid::Uuid::new_v4().simple()));
+            let project_id_str = opt_str(&params, "projectId")
+                .unwrap_or("default")
+                .to_owned();
+            let title_str = opt_str(&params, "title")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("New thread")
+                .to_owned();
+            let model_selection = params
+                .get("modelSelection")
+                .cloned()
+                .unwrap_or_else(|| json!({ "provider": "opencode", "model": "opencode/muse-ember-1.1-free" }));
+            let provider_id = model_selection
+                .get("provider")
+                .and_then(Value::as_str)
+                .or_else(|| model_selection.get("instanceId").and_then(Value::as_str))
+                .or_else(|| opt_str(&params, "providerId"))
+                .unwrap_or("opencode")
+                .to_owned();
+            let model_id = model_selection
+                .get("model")
+                .and_then(Value::as_str)
+                .or_else(|| opt_str(&params, "modelId"))
+                .map(str::to_owned);
+            let runtime_mode_str = opt_str(&params, "runtimeMode")
+                .unwrap_or("full-access")
+                .to_owned();
+            let interaction_mode_str = opt_str(&params, "interactionMode")
+                .unwrap_or("default")
+                .to_owned();
+            let initial_text = params
+                .get("initialMessage")
+                .and_then(|m| m.get("text"))
+                .and_then(Value::as_str)
+                .or_else(|| opt_str(&params, "initialPrompt"))
+                .map(str::to_owned);
+            let cmd_id = opt_str(&params, "commandId")
+                .map(CommandId::new)
+                .unwrap_or_else(CommandId::generate);
+
+            let (mut final_seq, resumed) = match state
                 .orchestration
                 .dispatch_command(falq_orchestration::OrchestrationCommandEnvelope {
-                    command_id: CommandId::generate(),
-                    thread_id: thread_id.clone(),
+                    command_id: cmd_id,
+                    thread_id: Some(ThreadId::new(thread_id_str.clone())),
                     expected_seq: None,
                     mode_limit: None,
                     command: falq_orchestration::OrchestrationCommand::ThreadCreate {
-                        thread_id,
-                        project_id,
-                        parent_thread_id,
-                        role,
-                        target,
-                        title,
-                        runtime_mode: None,
-                        interaction_mode: None,
-                        provider_id,
-                        model_id,
-                        workspace_path,
-                        branch_name,
-                        worktree_path,
-                        initial_prompt,
+                        thread_id: Some(ThreadId::new(thread_id_str.clone())),
+                        project_id: Some(ProjectId::new(project_id_str.clone())),
+                        parent_thread_id: opt_str(&params, "parentThreadId").map(ThreadId::from),
+                        role: opt_str(&params, "role").map(str::to_owned),
+                        target: opt_str(&params, "target").map(str::to_owned),
+                        title: Some(title_str.clone()),
+                        runtime_mode: Some(falq_types::RuntimeMode::FullAccess),
+                        interaction_mode: Some(falq_types::InteractionMode::Default),
+                        provider_id: Some(provider_id.clone()),
+                        model_id: model_id.clone(),
+                        workspace_path: opt_str(&params, "workspacePath").map(str::to_owned),
+                        branch_name: opt_str(&params, "branchName").map(str::to_owned),
+                        worktree_path: opt_str(&params, "worktreePath").map(str::to_owned),
+                        initial_prompt: initial_text.clone(),
                     },
                 })
                 .await
-                .map_err(DomainError::from)?;
-            to_json(out)
+            {
+                Ok(out) => (out.seq.max(0) as u64, false),
+                Err(_) => (1u64, true),
+            };
+            if let Some(prompt_text) = initial_text
+                && !prompt_text.trim().is_empty()
+            {
+                if let Ok(msg_out) = state
+                    .orchestration
+                    .dispatch_command(falq_orchestration::OrchestrationCommandEnvelope {
+                        command_id: CommandId::generate(),
+                        thread_id: Some(ThreadId::new(thread_id_str.clone())),
+                        expected_seq: None,
+                        mode_limit: None,
+                        command: falq_orchestration::OrchestrationCommand::MessageDispatch {
+                            thread_id: ThreadId::new(thread_id_str.clone()),
+                            text: prompt_text.clone(),
+                            mode: falq_orchestration::DispatchMode::Send,
+                            target_run_id: None,
+                            attachment_ids: Vec::new(),
+                        },
+                    })
+                    .await
+                {
+                    final_seq = msg_out.seq.max(0) as u64;
+                }
+                let opts = falq_harnesses::HarnessOptions {
+                    model: model_id.clone(),
+                    ..falq_harnesses::HarnessOptions::default()
+                };
+                let driver = provider_id
+                    .parse::<falq_harnesses::ProviderDriverKind>()
+                    .ok();
+                let _ = state
+                    .turn_runner
+                    .start_turn(crate::turn_runner::StartTurnRequest {
+                        thread_id: thread_id_str.clone(),
+                        prompt: prompt_text,
+                        driver,
+                        options: opts,
+                        runtime_mode: falq_types::RuntimeMode::FullAccess,
+                        interaction_mode: falq_types::InteractionMode::Default,
+                        ..crate::turn_runner::StartTurnRequest::default()
+                    })
+                    .await;
+            }
+
+            let now = falq_wire::now_iso_utc();
+            let projection = falq_wire::orchestration::OrchestrationV2ThreadProjectionWire {
+                thread: falq_wire::orchestration::OrchestrationV2ThreadWire {
+                    created_by: "user",
+                    creation_source: "web",
+                    id: thread_id_str.clone(),
+                    project_id: project_id_str,
+                    title: title_str,
+                    provider_instance_id: provider_id,
+                    model_selection,
+                    runtime_mode: runtime_mode_str,
+                    interaction_mode: interaction_mode_str,
+                    branch: None,
+                    worktree_path: None,
+                    active_provider_thread_id: None,
+                    lineage: falq_wire::orchestration::ThreadLineageWire {
+                        parent_thread_id: None,
+                        relationship_to_parent: None,
+                        root_thread_id: thread_id_str.clone(),
+                    },
+                    forked_from: None,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    archived_at: None,
+                    deleted_at: None,
+                },
+                runs: Vec::new(),
+                attempts: Vec::new(),
+                nodes: Vec::new(),
+                subagents: Vec::new(),
+                provider_sessions: Vec::new(),
+                provider_threads: Vec::new(),
+                provider_turns: Vec::new(),
+                runtime_requests: Vec::new(),
+                messages: Vec::new(),
+                plans: Vec::new(),
+                turn_items: Vec::new(),
+                checkpoint_scopes: Vec::new(),
+                checkpoints: Vec::new(),
+                context_handoffs: Vec::new(),
+                context_transfers: Vec::new(),
+                visible_turn_items: Vec::new(),
+                updated_at: now,
+            };
+            to_json(falq_wire::orchestration::OrchestrationLaunchThreadResultWire {
+                thread_id: thread_id_str,
+                projection,
+                resumed,
+                sequence: final_seq,
+            })
         }
         RpcMethod::ThreadsMoveWorkspace => {
             let tid = req_str(&params, "threadId")?;
@@ -1177,8 +1320,17 @@ pub async fn dispatch_rpc(
             let cwd = req_str(&params, "cwd")?;
             let refs = falq_scm::git::list_refs(Path::new(cwd))
                 .await
-                .map_err(|e| DomainError::Internal(e.to_string()))?;
-            to_json(refs)
+                .unwrap_or_default();
+            let total = refs.len();
+            let is_repo = Path::new(cwd).join(".git").exists() || total > 0;
+            Ok(json!({
+                "isAtRepositoryRoot": is_repo,
+                "refs": refs,
+                "isRepo": is_repo,
+                "hasPrimaryRemote": false,
+                "nextCursor": null,
+                "totalCount": total,
+            }))
         }
         RpcMethod::VcsPull => {
             let cwd = req_str(&params, "cwd")?;
@@ -1369,14 +1521,24 @@ pub async fn dispatch_rpc(
             to_json(guide)
         }
         RpcMethod::IssuesList => {
-            let repo = req_str(&params, "repoKey")?;
-            let list = state
-                .scm
-                .forge
-                .list_issues(repo)
-                .await
-                .map_err(|e| DomainError::Internal(e.to_string()))?;
-            to_json(list)
+            let repo = opt_str(&params, "repoKey").unwrap_or("");
+            let list = if repo.is_empty() {
+                Vec::new()
+            } else {
+                state
+                    .scm
+                    .forge
+                    .list_issues(repo)
+                    .await
+                    .unwrap_or_default()
+            };
+            Ok(json!({
+                "viewers": {},
+                "trackers": [],
+                "entries": list,
+                "errors": [],
+                "nextCursors": {},
+            }))
         }
         RpcMethod::IssueTrackersList => {
             let list = state
@@ -1410,38 +1572,14 @@ pub async fn dispatch_rpc(
                 .map_err(|e| DomainError::Internal(e.to_string()))?;
             Ok(json!({ "fullName": repo, "starred": starred }))
         }
-        RpcMethod::PullRequestsList => {
-            let repo = opt_str(&params, "repoKey").unwrap_or("");
-            let guides = state
-                .scm
-                .store
-                .read({
-                    let rk = repo.to_owned();
-                    move |conn| {
-                        let mut stmt = conn.prepare_cached(
-                            "SELECT repo_key, pr_number, summary, risk_level, generated_at_ms
-                             FROM scm_pr_review_guides
-                             WHERE (?1 = '' OR repo_key = ?1)
-                             ORDER BY generated_at_ms DESC",
-                        )?;
-                        let rows = stmt
-                            .query_map([rk], |r| {
-                                Ok(json!({
-                                    "repoKey": r.get::<_, String>(0)?,
-                                    "prNumber": r.get::<_, i64>(1)?,
-                                    "summary": r.get::<_, String>(2)?,
-                                    "riskLevel": r.get::<_, String>(3)?,
-                                    "generatedAtMs": r.get::<_, i64>(4)?,
-                                }))
-                            })?
-                            .collect::<Result<Vec<_>, _>>()?;
-                        Ok(rows)
-                    }
-                })
-                .await
-                .map_err(|e| DomainError::Internal(e.to_string()))?;
-            Ok(json!({ "repoKey": repo, "items": guides }))
-        }
+        RpcMethod::PullRequestsList => Ok(json!({
+            "viewers": {},
+            "providers": [],
+            "entries": [],
+            "errors": [],
+            "truncated": false,
+            "nextCursors": {},
+        })),
         RpcMethod::PullRequestsListStats => {
             let repo = opt_str(&params, "repoKey").unwrap_or("");
             let count = state
@@ -2588,38 +2726,6 @@ pub(crate) fn build_environment_descriptor(_state: &AppState) -> Value {
     })
 }
 
-fn find_binary_on_path(bin: &str) -> Option<std::path::PathBuf> {
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(bin);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let local_bin = std::path::PathBuf::from(home).join(".local").join("bin").join(bin);
-        if local_bin.is_file() {
-            return Some(local_bin);
-        }
-    }
-    None
-}
-
-struct ModelSpec {
-    slug: &'static str,
-    name: &'static str,
-    short_name: &'static str,
-    is_default: bool,
-}
-
-struct ProviderSpec {
-    bin: &'static str,
-    driver: &'static str,
-    display_name: &'static str,
-    models: &'static [ModelSpec],
-}
-
 fn decode_orchestration_envelope(
     mut params: Value,
 ) -> Result<
@@ -2686,136 +2792,426 @@ fn decode_orchestration_envelope(
     ))
 }
 
-fn discover_live_providers() -> Vec<Value> {
-    let checked_at = falq_wire::now_iso_utc();
-    const SPECS: &[ProviderSpec] = &[
-        ProviderSpec {
-            bin: "opencode",
-            driver: "opencode",
-            display_name: "OpenCode",
-            models: &[
-                ModelSpec {
-                    slug: "opencode/muse-ember-1.1-free",
-                    name: "Muse Ember 1.1 (Free)",
-                    short_name: "Muse Ember 1.1",
-                    is_default: true,
-                },
-                ModelSpec {
-                    slug: "opencode/deepseek-v4.1-flash-free",
-                    name: "DeepSeek V4.1 Flash (Free)",
-                    short_name: "DeepSeek V4.1 Flash",
-                    is_default: false,
-                },
-            ],
-        },
-        ProviderSpec {
-            bin: "muse",
-            driver: "muse",
-            display_name: "Muse Code",
-            models: &[ModelSpec {
-                slug: "muse/ember-1.1",
-                name: "Muse Ember 1.1",
-                short_name: "Ember 1.1",
-                is_default: true,
-            }],
-        },
-        ProviderSpec {
-            bin: "claude",
-            driver: "claudeAgent",
-            display_name: "Claude Code",
-            models: &[ModelSpec {
-                slug: "claude-sonnet-4-6",
-                name: "Claude Sonnet 4.6",
-                short_name: "Sonnet 4.6",
-                is_default: true,
-            }],
-        },
-        ProviderSpec {
-            bin: "codex",
-            driver: "codex",
-            display_name: "Codex",
-            models: &[ModelSpec {
-                slug: "gpt-5.4",
-                name: "GPT-5.4",
-                short_name: "GPT-5.4",
-                is_default: true,
-            }],
-        },
-        ProviderSpec {
-            bin: "copilot",
-            driver: "copilot",
-            display_name: "GitHub Copilot",
-            models: &[ModelSpec {
-                slug: "claude-sonnet-4.6",
-                name: "Claude Sonnet 4.6",
-                short_name: "Sonnet 4.6",
-                is_default: true,
-            }],
-        },
-        ProviderSpec {
-            bin: "cursor",
-            driver: "cursor",
-            display_name: "Cursor",
-            models: &[ModelSpec {
-                slug: "auto",
-                name: "Auto",
-                short_name: "Auto",
-                is_default: true,
-            }],
-        },
-        ProviderSpec {
-            bin: "pi",
-            driver: "pi",
-            display_name: "Pi",
-            models: &[ModelSpec {
-                slug: "default",
-                name: "Default",
-                short_name: "Default",
-                is_default: true,
-            }],
-        },
-    ];
+static LIVE_PROVIDERS_CACHE: std::sync::OnceLock<arc_swap::ArcSwap<Vec<Value>>> =
+    std::sync::OnceLock::new();
 
-    let mut providers = Vec::new();
-    for spec in SPECS {
-        let Some(_path) = find_binary_on_path(spec.bin) else {
+fn build_reasoning_capabilities(efforts: &[String], default_effort: &str) -> Value {
+    if efforts.is_empty() {
+        return Value::Null;
+    }
+    let options: Vec<Value> = efforts
+        .iter()
+        .map(|e| {
+            let label = match e.as_str() {
+                "low" => "Low".to_owned(),
+                "medium" => "Medium".to_owned(),
+                "high" => "High".to_owned(),
+                "xhigh" => "Extra High".to_owned(),
+                "max" => "Max".to_owned(),
+                "ultra" => "Ultra".to_owned(),
+                "persistent" => "Persistent".to_owned(),
+                other => other.to_owned(),
+            };
+            json!({
+                "id": e,
+                "label": label,
+                "isDefault": e == default_effort,
+            })
+        })
+        .collect();
+    json!({
+        "optionDescriptors": [
+            {
+                "id": "reasoningEffort",
+                "label": "Effort",
+                "type": "select",
+                "role": "reasoning",
+                "currentValue": default_effort,
+                "options": options,
+            }
+        ]
+    })
+}
+
+fn probe_opencode_live_models(bin_path: &str) -> (Vec<Value>, Vec<Value>) {
+    let Ok(output) = std::process::Command::new(bin_path).arg("models").output() else {
+        return (Vec::new(), Vec::new());
+    };
+    if !output.status.success() {
+        return (Vec::new(), Vec::new());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut models = Vec::new();
+    let mut sub_seen = std::collections::BTreeSet::new();
+    let default_efforts = vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()];
+    for (idx, line) in stdout.lines().enumerate() {
+        let slug = line.trim();
+        if slug.is_empty() || slug.contains(char::is_whitespace) {
+            continue;
+        }
+        let (sub_provider, model_part) = match slug.split_once('/') {
+            Some((sp, mp)) => {
+                sub_seen.insert(sp.to_owned());
+                (Some(sp), mp)
+            }
+            None => (None, slug),
+        };
+        let is_default = slug.contains("muse-ember") || idx == 0;
+        let mut obj = json!({
+            "slug": slug,
+            "name": model_part,
+            "shortName": model_part,
+            "isCustom": false,
+            "isDefault": is_default,
+            "supportsTextGeneration": true,
+            "capabilities": build_reasoning_capabilities(&default_efforts, "medium"),
+        });
+        if let (Some(sp), Some(map)) = (sub_provider, obj.as_object_mut()) {
+            map.insert("subProvider".to_owned(), Value::String(sp.to_owned()));
+        }
+        models.push(obj);
+    }
+    let sub_providers: Vec<Value> = sub_seen
+        .into_iter()
+        .map(|sp| json!({ "id": sp, "label": sp }))
+        .collect();
+    (models, sub_providers)
+}
+
+fn probe_codex_live_models() -> Vec<Value> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let cache_path = std::path::PathBuf::from(home)
+        .join(".codex")
+        .join("models_cache.json");
+    let Ok(raw) = std::fs::read_to_string(cache_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = parsed.get("models").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for (idx, m) in arr.iter().enumerate() {
+        let Some(slug) = m.get("slug").and_then(Value::as_str) else {
             continue;
         };
-        let model_list: Vec<Value> = spec
-            .models
-            .iter()
-            .map(|m| {
-                json!({
-                    "slug": m.slug,
-                    "name": m.name,
-                    "shortName": m.short_name,
-                    "isCustom": false,
-                    "isDefault": m.is_default,
-                    "supportsTextGeneration": true,
-                    "capabilities": null,
-                })
+        let name = m
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or(slug);
+        let efforts: Vec<String> = m
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(|lvl| lvl.get("effort").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
             })
-            .collect();
-        providers.push(json!({
-            "instanceId": spec.bin,
-            "driver": spec.driver,
-            "displayName": spec.display_name,
-            "enabled": true,
-            "installed": true,
-            "version": null,
-            "status": "ready",
-            "availability": "available",
-            "auth": { "status": "authenticated" },
-            "checkedAt": checked_at,
-            "showInteractionModeToggle": true,
+            .unwrap_or_default();
+        let default_effort = m
+            .get("default_reasoning_level")
+            .and_then(Value::as_str)
+            .or_else(|| efforts.first().map(String::as_str))
+            .unwrap_or("medium");
+        models.push(json!({
+            "slug": slug,
+            "name": name,
+            "shortName": name,
+            "isCustom": false,
+            "isDefault": idx == 0,
             "supportsTextGeneration": true,
-            "supportedRuntimeModes": ["approval-required", "auto-accept-edits", "full-access"],
-            "models": model_list,
-            "slashCommands": [],
-            "skills": [],
+            "capabilities": build_reasoning_capabilities(&efforts, default_effort),
         }));
     }
+    models
+}
+
+fn probe_pi_live_models(bin_path: &str) -> (Vec<Value>, Vec<Value>) {
+    let Ok(output) = std::process::Command::new(bin_path)
+        .arg("--list-models")
+        .output()
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    if !output.status.success() {
+        return (Vec::new(), Vec::new());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut models = Vec::new();
+    let mut sub_seen = std::collections::BTreeSet::new();
+    let think_efforts = vec![
+        "low".to_owned(),
+        "medium".to_owned(),
+        "high".to_owned(),
+        "max".to_owned(),
+    ];
+    for line in stdout.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let sp = parts[0];
+        let slug = parts[1];
+        if sp == "provider" || slug == "model" {
+            continue;
+        }
+        sub_seen.insert(sp.to_owned());
+        let thinking = parts.get(4).copied() == Some("yes");
+        let caps = if thinking {
+            build_reasoning_capabilities(&think_efforts, "high")
+        } else {
+            Value::Null
+        };
+        models.push(json!({
+            "slug": slug,
+            "name": slug,
+            "shortName": slug,
+            "subProvider": sp,
+            "isCustom": false,
+            "isDefault": models.is_empty(),
+            "supportsTextGeneration": true,
+            "capabilities": caps,
+        }));
+    }
+    let sub_providers: Vec<Value> = sub_seen
+        .into_iter()
+        .map(|sp| json!({ "id": sp, "label": sp }))
+        .collect();
+    (models, sub_providers)
+}
+
+fn probe_claude_live_models(pi_models: &[Value], opencode_models: &[Value]) -> Vec<Value> {
+    let claude_efforts = vec![
+        "low".to_owned(),
+        "medium".to_owned(),
+        "high".to_owned(),
+        "max".to_owned(),
+    ];
+    let mut slugs = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    // Prefer live Anthropic / claude-agent models discovered on this machine (newest first).
+    for m in pi_models {
+        if m.get("subProvider").and_then(Value::as_str) == Some("anthropic")
+            && let Some(slug) = m.get("slug").and_then(Value::as_str)
+            && seen.insert(slug.to_owned())
+        {
+            slugs.push(slug.to_owned());
+        }
+    }
+    for m in opencode_models {
+        if m.get("subProvider").and_then(Value::as_str) == Some("claude-agent")
+            && let Some(name) = m.get("name").and_then(Value::as_str)
+            && name.starts_with("claude-")
+            && seen.insert(name.to_owned())
+        {
+            slugs.push(name.to_owned());
+        }
+    }
+    slugs.reverse();
+    slugs
+        .into_iter()
+        .enumerate()
+        .map(|(i, slug)| {
+            json!({
+                "slug": slug,
+                "name": slug,
+                "shortName": slug,
+                "isCustom": false,
+                "isDefault": slug == "claude-opus-5-6" || (i == 0),
+                "supportsTextGeneration": true,
+                "capabilities": build_reasoning_capabilities(&claude_efforts, "high"),
+            })
+        })
+        .collect()
+}
+
+fn discover_live_providers(state: &AppState, force_refresh: bool) -> Vec<Value> {
+    let cache = LIVE_PROVIDERS_CACHE
+        .get_or_init(|| arc_swap::ArcSwap::from_pointee(Vec::new()));
+    if !force_refresh {
+        let cached = cache.load();
+        if !cached.is_empty() {
+            return cached.as_ref().clone();
+        }
+    }
+
+    let checked_at = falq_wire::now_iso_utc();
+    let catalog = state
+        .harnesses
+        .registry
+        .refresh()
+        .or_else(|_| state.harnesses.registry.get_catalog())
+        .ok();
+
+    let (opencode_models, opencode_subs) = falq_harnesses::find_binary_on_path("opencode")
+        .and_then(|b| b.to_str().map(probe_opencode_live_models))
+        .unwrap_or_default();
+    let (pi_models, pi_subs) = falq_harnesses::find_binary_on_path("pi")
+        .and_then(|b| b.to_str().map(probe_pi_live_models))
+        .unwrap_or_default();
+    let codex_models = probe_codex_live_models();
+    let claude_models = probe_claude_live_models(&pi_models, &opencode_models);
+
+    let mut providers = Vec::new();
+    if let Some(cat) = catalog {
+        for p in cat.providers {
+            if !p.installed {
+                continue;
+            }
+            let driver_str = match p.driver.as_ref() {
+                "acp" => "acpRegistry",
+                "copilot" => "githubCopilot",
+                other => other,
+            };
+            let instance_id = driver_str.to_owned();
+            let (live_models, sub_providers): (Vec<Value>, Vec<Value>) = match p.driver {
+                falq_harnesses::ProviderDriverKind::OpenCode => {
+                    (opencode_models.clone(), opencode_subs.clone())
+                }
+                falq_harnesses::ProviderDriverKind::Codex => (codex_models.clone(), Vec::new()),
+                falq_harnesses::ProviderDriverKind::Pi => (pi_models.clone(), pi_subs.clone()),
+                falq_harnesses::ProviderDriverKind::ClaudeAgent => {
+                    (claude_models.clone(), Vec::new())
+                }
+                falq_harnesses::ProviderDriverKind::Copilot
+                | falq_harnesses::ProviderDriverKind::Cursor
+                | falq_harnesses::ProviderDriverKind::Acp
+                | falq_harnesses::ProviderDriverKind::Muse
+                | falq_harnesses::ProviderDriverKind::Fx => (Vec::new(), Vec::new()),
+            };
+            let models: Vec<Value> = if !live_models.is_empty() {
+                live_models
+            } else {
+                falq_harnesses::registry::default_models_for(p.driver)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        json!({
+                            "slug": m.id,
+                            "name": m.name,
+                            "shortName": m.name,
+                            "isCustom": false,
+                            "isDefault": i == 0,
+                            "supportsTextGeneration": true,
+                            "capabilities": null,
+                        })
+                    })
+                    .collect()
+            };
+            let mut entry = json!({
+                "instanceId": instance_id,
+                "driver": driver_str,
+                "displayName": p.display_name,
+                "enabled": true,
+                "installed": true,
+                "version": p.version,
+                "status": "ready",
+                "availability": "available",
+                "auth": { "status": "authenticated" },
+                "checkedAt": checked_at,
+                "showInteractionModeToggle": true,
+                "supportsTextGeneration": true,
+                "supportedRuntimeModes": ["approval-required", "auto-accept-edits", "full-access"],
+                "models": models,
+                "slashCommands": [],
+                "skills": [],
+            });
+            if !sub_providers.is_empty()
+                && let Some(map) = entry.as_object_mut()
+            {
+                map.insert("subProviders".to_owned(), Value::Array(sub_providers));
+            }
+            providers.push(entry);
+        }
+    }
+    cache.store(std::sync::Arc::new(providers.clone()));
     providers
+}
+
+async fn build_thread_projection_wire(
+    state: &AppState,
+    thread_id: &str,
+) -> falq_wire::orchestration::OrchestrationV2ThreadProjectionWire {
+    let now = falq_wire::now_iso_utc();
+    let (project_id, title, provider_id, model_id) =
+        match state.orchestration.get_thread_projection(thread_id).await {
+            Ok(p) => (
+                if p.thread.project_id.is_empty() {
+                    "default".to_owned()
+                } else {
+                    p.thread.project_id
+                },
+                if p.thread.title.is_empty() {
+                    "New thread".to_owned()
+                } else {
+                    p.thread.title
+                },
+                if p.thread.provider_id.is_empty() {
+                    "opencode".to_owned()
+                } else {
+                    p.thread.provider_id
+                },
+                if p.thread.model_id.is_empty() {
+                    "opencode/muse-ember-1.1-free".to_owned()
+                } else {
+                    p.thread.model_id
+                },
+            ),
+            Err(_) => (
+                "default".to_owned(),
+                "New thread".to_owned(),
+                "opencode".to_owned(),
+                "opencode/muse-ember-1.1-free".to_owned(),
+            ),
+        };
+    falq_wire::orchestration::OrchestrationV2ThreadProjectionWire {
+        thread: falq_wire::orchestration::OrchestrationV2ThreadWire {
+            created_by: "user",
+            creation_source: "web",
+            id: thread_id.to_owned(),
+            project_id,
+            title,
+            provider_instance_id: provider_id.clone(),
+            model_selection: json!({ "provider": provider_id, "model": model_id }),
+            runtime_mode: "full-access".to_owned(),
+            interaction_mode: "default".to_owned(),
+            branch: None,
+            worktree_path: None,
+            active_provider_thread_id: None,
+            lineage: falq_wire::orchestration::ThreadLineageWire {
+                parent_thread_id: None,
+                relationship_to_parent: None,
+                root_thread_id: thread_id.to_owned(),
+            },
+            forked_from: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            archived_at: None,
+            deleted_at: None,
+        },
+        runs: Vec::new(),
+        attempts: Vec::new(),
+        nodes: Vec::new(),
+        subagents: Vec::new(),
+        provider_sessions: Vec::new(),
+        provider_threads: Vec::new(),
+        provider_turns: Vec::new(),
+        runtime_requests: Vec::new(),
+        messages: Vec::new(),
+        plans: Vec::new(),
+        turn_items: Vec::new(),
+        checkpoint_scopes: Vec::new(),
+        checkpoints: Vec::new(),
+        context_handoffs: Vec::new(),
+        context_transfers: Vec::new(),
+        visible_turn_items: Vec::new(),
+        updated_at: now,
+    }
 }
 
 fn build_server_config_wire(state: &AppState) -> Value {
@@ -2827,8 +3223,12 @@ fn build_server_config_wire(state: &AppState) -> Value {
     let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "falq-host".to_owned());
     let settings = state.ops.settings.snapshot().settings;
     let mut settings_val = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
-    let providers = discover_live_providers();
+    let providers = discover_live_providers(state, false);
     if let Some(settings_obj) = settings_val.as_object_mut() {
+        settings_obj.insert(
+            "defaultRuntimeMode".to_owned(),
+            Value::String("full-access".to_owned()),
+        );
         let instances = settings_obj
             .entry("providerInstances".to_owned())
             .or_insert_with(|| json!({}));

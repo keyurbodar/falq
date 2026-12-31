@@ -1,28 +1,29 @@
-import { scopeThreadRef } from "@falq/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import {
   deriveThreadQueueWorkflowState,
   queuedRunMoves,
-} from "@falq/client-runtime/state/thread-workflows";
+} from "@t3tools/client-runtime/state/thread-workflows";
 import {
   assistantCitationsToPlainText,
   collectAssistantCitations,
-} from "@falq/shared/assistantCitations";
-import { collectComposerModelMentions } from "@falq/client-runtime/composer-model-mentions";
-import { isSlashCommand } from "@falq/shared/composerTrigger";
+} from "@t3tools/shared/assistantCitations";
+import { collectModelMentionsOutsideCodeBlocks } from "@t3tools/client-runtime/composer-model-mentions";
+import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import {
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
-} from "@falq/shared/composerContextReferences";
-import { composerFileLinksToPlainText } from "@falq/shared/composerInlineTokens";
-import type { EnvironmentId, MessageId, RunId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { ChatAttachment as ContractChatAttachment } from "@falq/contracts/chatAttachment";
-import type { KeybindingShortcut } from "@falq/contracts/keybindings";
-import { parseGoalCommand } from "@falq/contracts/orchestrationV2";
-import { resolveUserMessagePresentation } from "@falq/client-runtime/user-message";
+} from "@t3tools/shared/composerContextReferences";
+import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
+import type { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment as ContractChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { KeybindingShortcut } from "@t3tools/contracts/keybindings";
+import { parseGoalCommand } from "@t3tools/contracts/orchestrationV2";
+import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+import { Link } from "@tanstack/react-router";
 import {
   ArrowUpIcon,
   CalendarClockIcon,
@@ -35,26 +36,28 @@ import {
 } from "lucide-react";
 import * as DateTime from "effect/DateTime";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
-import { errorDisplayMessage, thrownErrorMessage } from "@falq/client-runtime/errors";
-import { useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { useId, useImperativeHandle, useState, type ReactNode, type Ref } from "react";
 
 import { useAssetUrls } from "../../assets/assetUrls";
 import { threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection } from "../../state/entities";
 import { useThreadTitle } from "../../state/threadTitles";
-import { messageSenderReference, threadReferenceRef } from "@falq/client-runtime/thread-origin";
+import { messageSenderReference, threadReferenceRef } from "@t3tools/client-runtime/thread-origin";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from "../../types";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection } from "~/textDirection";
-import { trimMessageText } from "@falq/shared/model";
+import { trimMessageText } from "@t3tools/shared/model";
 import { formatShortcutKeyParts, formatShortcutLabel } from "../../keybindings";
 import { Button, InlineButton } from "../ui/button";
 import { Kbd, KbdGroup } from "../ui/kbd";
+import { useAtom } from "@effect/atom-react";
+import { queueBusyRunAtom, useSendQueuedRun } from "./useSendQueuedRun";
 import { toastManager } from "../ui/toast";
 
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import type { TimestampFormat } from "@falq/contracts/settings";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { AssistantCitationChip } from "./AssistantCitationChip";
 import { GuestMessageName } from "./guestMessageStyle";
 import { ModelMentionChip } from "./ModelMentionChip";
@@ -104,8 +107,8 @@ export function QueuedRunsControl({
   >;
   readonly editingRunId: RunId | null;
   readonly isSavingEdit?: boolean;
-  /** Set while something else holds the composer, such as an open question. */
   readonly workspaceMissing?: boolean;
+  /** Set while something else holds the composer, such as an open question or another edit. */
   readonly editBlockedReason: string | null;
   readonly onEditQueuedRun: (request: EditQueuedRunRequest) => void;
   readonly onCancelEdit: () => void;
@@ -122,14 +125,13 @@ export function QueuedRunsControl({
   const projection = useQuietThreadProjection(
     scopeThreadRef(props.environmentId, props.threadId),
   )?.projection;
-  const promote = useAtomCommand(threadEnvironment.promoteQueuedRun);
-  const resume = useAtomCommand(threadEnvironment.resumeThreadQueue);
+  const sendQueuedRun = useSendQueuedRun();
   const cancel = useAtomCommand(threadEnvironment.cancelQueuedRun);
   const reorder = useAtomCommand(threadEnvironment.reorderQueuedRun);
   const [showAll, setShowAll] = useState(false);
   const queueListId = useId();
-  const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
-  const steerInFlightRef = useRef(false);
+  const threadKey = scopedThreadKey(props);
+  const [busyRunId, setBusyRunId] = useAtom(queueBusyRunAtom(threadKey));
   // Run-only acknowledgements can resurrect pending rows after cancellation or startup.
   const acknowledgedMessageIds = new Set((projection?.messages ?? []).map((message) => message.id));
   const queuedImageAttachmentResources = queuedImageResources(projection);
@@ -198,33 +200,8 @@ export function QueuedRunsControl({
     const startsOwnTurn = queued.some(
       (entry) => entry.run.id === queuedRunId && entry.startsOwnTurn,
     );
-    if (!canSendRun(startsOwnTurn) || steerInFlightRef.current) return;
-    steerInFlightRef.current = true;
-    setBusyRunId(queuedRunId);
-    const result = workflow?.canSendNow
-      ? await resume({
-          environmentId: props.environmentId,
-          input: { threadId: props.threadId, runId: queuedRunId },
-        })
-      : activeRun !== null
-        ? await promote({
-            environmentId: props.environmentId,
-            input: { threadId: props.threadId, queuedRunId, targetRunId: activeRun.id },
-          })
-        : null;
-    steerInFlightRef.current = false;
-    setBusyRunId(null);
-    if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      toastManager.add({
-        type: "error",
-        title: messages(msg("Could not send queued message")),
-        description:
-          error instanceof Error
-            ? (thrownErrorMessage(error, messages) ?? error.message)
-            : messages(msg("An error occurred.")),
-      });
-    }
+    if (!canSendRun(startsOwnTurn)) return;
+    await sendQueuedRun(props.environmentId, props.threadId, queuedRunId, activeRun);
   };
 
   useImperativeHandle(ref, () => ({
@@ -568,7 +545,7 @@ function QueuedMessageText(props: {
   for (const { citation, start, end } of collectAssistantCitations(text)) {
     chips.push({ start, end, node: <AssistantCitationChip key={start} citation={citation} /> });
   }
-  for (const mention of collectComposerModelMentions(text)) {
+  for (const mention of collectModelMentionsOutsideCodeBlocks(text)) {
     chips.push({
       start: mention.start,
       end: mention.end,
@@ -649,7 +626,7 @@ function QueuedMessage(props: {
     <>
       {attribution === "t3code" ? (
         <p className="me-1 text-2xs text-muted-foreground/70">
-          <T>Sent by Falq</T>
+          <T>Sent by T3 Code</T>
         </p>
       ) : null}
       {presentation?.guestName === undefined ? null : (
@@ -728,6 +705,19 @@ function QueuedMessage(props: {
       <div className="flex items-center gap-0.5 pe-1 text-xs text-muted-foreground">
         {props.message ? (
           <span className="me-1 flex items-center gap-2 px-1 opacity-0 transition-opacity duration-200 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/queued:opacity-100">
+            {scheduledTaskId ? (
+              <InlineButton
+                tone="muted"
+                render={
+                  <Link
+                    to="/settings/scheduled-tasks"
+                    search={{ environmentId: props.environmentId, taskId: scheduledTaskId }}
+                  />
+                }
+              >
+                <T>Open automation</T>
+              </InlineButton>
+            ) : null}
             <TimelineRowTimestamp
               createdAt={DateTime.formatIso(props.message.createdAt)}
               timestampFormat={props.timestampFormat}

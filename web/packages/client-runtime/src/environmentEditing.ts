@@ -1,5 +1,5 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { ENVIRONMENT_MACHINE_KINDS } from "@falq/contracts/environment";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ENVIRONMENT_MACHINE_KINDS } from "@t3tools/contracts/environment";
 import * as Atom from "effect/reactivity/Atom";
 
 const draftAtom = Atom.family((key: string) =>

@@ -1,6 +1,6 @@
-import { currentThreadGroup } from "@falq/client-runtime/state/thread-groups";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ThreadGroup } from "@falq/contracts/orchestrationV2";
+import { currentThreadGroup } from "@t3tools/client-runtime/state/thread-groups";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 
 import { readEnvironmentThreadGroupsEnabled, readThreadShells } from "../state/entities";
 

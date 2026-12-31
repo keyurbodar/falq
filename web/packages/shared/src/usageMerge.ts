@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   USAGE_MERGE_COMPATIBLE_SINCE,
   type UsageBucket,
@@ -7,7 +7,7 @@ import {
   type UsageSourceFingerprint,
   type UsageSummary,
   type UsageTokenTotals,
-} from "@falq/contracts/usage";
+} from "@t3tools/contracts/usage";
 
 export interface EnvironmentUsage {
   readonly environmentId: EnvironmentId;
@@ -350,7 +350,7 @@ interface ProviderSpend {
 /** What one computer's own history adds up to. Environments that read the same folder are one. */
 export interface ComputerUsage {
   readonly environmentIds: ReadonlyArray<EnvironmentId>;
-  /** Only providers whose history could be read, even if there was none, and the part Falq ran. */
+  /** Only providers whose history could be read, even if there was none, and the part T3 Code ran. */
   readonly spend: ReadonlyMap<UsageProviderKind, ProviderSpend>;
 }
 

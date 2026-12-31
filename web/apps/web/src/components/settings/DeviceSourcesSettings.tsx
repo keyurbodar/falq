@@ -1,4 +1,4 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import { Fragment, useRef, useState, type ReactNode, type RefObject } from "react";
@@ -7,8 +7,8 @@ import type { MessageResolver } from "../../i18n/messages";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
-import { AuthSettingsWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   DevicePlatform,
   DevicePlatformAvailability,
@@ -16,9 +16,9 @@ import type {
   EasDeviceHostConfig,
   SimlockDeviceHostConfig,
   SshDeviceHostConfig,
-} from "@falq/contracts/device";
-import { isManagedSettingPath } from "@falq/contracts/managedPolicy";
-import type { ServerSettingsPatch } from "@falq/contracts/settings";
+} from "@t3tools/contracts/device";
+import { isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
+import type { ServerSettingsPatch } from "@t3tools/contracts/settings";
 import { ChevronDownIcon, MoreVertical, PlusIcon } from "lucide-react";
 
 import { cn, randomUUID } from "../../lib/utils";

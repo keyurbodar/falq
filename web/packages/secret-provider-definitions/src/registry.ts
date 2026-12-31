@@ -1,19 +1,6 @@
-export interface SecretProviderDefinition {
-  readonly kind: string;
-  readonly configSchema: unknown;
-  readonly isReference: (value: string) => boolean;
-  readonly referencePlaceholder: string;
-  readonly invalidReferenceMessage: string;
-}
+import { makeSecretProviderDefinitionRegistry } from "@t3tools/secret-provider-core/shared/definition";
+import * as OnePassword from "@t3tools/secret-provider-onepassword/shared/definition";
 
-export const builtInSecretProviderDefinitions: {
-  readonly definitions: ReadonlyArray<SecretProviderDefinition>;
-  readonly all: ReadonlyArray<SecretProviderDefinition>;
-  readonly find: (kind: string) => SecretProviderDefinition | undefined;
-  readonly get: (kind: string) => SecretProviderDefinition | undefined;
-} = {
-  definitions: [],
-  all: [],
-  find: () => undefined,
-  get: () => undefined,
-};
+export const builtInSecretProviderDefinitions = makeSecretProviderDefinitionRegistry([
+  OnePassword.definition,
+]);

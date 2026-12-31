@@ -5,9 +5,9 @@ import {
   type AcpRegistrySearchInput,
   type AcpRegistrySearchResult,
   resolveOfficialAcpRegistryIconUrl,
-} from "@falq/contracts/acpRegistry";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderInstanceConfig } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/acpRegistry";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceConfig } from "@t3tools/contracts/providerInstance";
 import * as Cause from "effect/Cause";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -24,7 +24,7 @@ const FIRST_CLASS_AGENT_IDS: ReadonlySet<string> = new Set(
   providerClients.definitions.flatMap((definition) => definition.acpRegistryAgentIds ?? []),
 );
 
-/** Whether Falq runs this registry agent as a provider of its own, so the search leaves it out. */
+/** Whether T3 Code runs this registry agent as a provider of its own, so the search leaves it out. */
 export const isFirstClassAcpAgent = ({ id }: Pick<AcpRegistrySearchAgent, "id">): boolean =>
   FIRST_CLASS_AGENT_IDS.has(id);
 

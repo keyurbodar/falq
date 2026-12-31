@@ -3,7 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type {
   ThreadPullRequestKey,
   ThreadPullRequestLink,
-} from "@falq/contracts/threadPullRequest";
+} from "@t3tools/contracts/threadPullRequest";
 
 import {
   composerPullRequestsFromLinks,

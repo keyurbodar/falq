@@ -1,15 +1,15 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { SecretReference } from "@falq/contracts/secretReference";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
 import {
   isSecretSetting,
   type ProviderSettingsFormAnnotation,
   type ProviderSettingsFormControl,
   type ProviderSettingsFormOption,
   type ProviderSettingsFormSchemaAnnotation,
-} from "@falq/contracts/settings";
-import { acceptsSecretReference } from "@falq/contracts/settingsSecretValue";
-import type { ProviderClientDefinition } from "@falq/provider-core/client";
+} from "@t3tools/contracts/settings";
+import { acceptsSecretReference } from "@t3tools/contracts/settingsSecretValue";
+import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
 import { mSource, msg, type M, type Msg } from "gt-i18n";
 
 import { type ArgumentRow, newArgumentRow } from "./argumentRows.ts";
@@ -134,7 +134,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["From the ACP Registry, such as devin.", msg("From the ACP Registry, such as devin.")],
   ["Runs instead of the registry's program.", msg("Runs instead of the registry's program.")],
   ["ID of a sign-in method the agent offers.", msg("ID of a sign-in method the agent offers.")],
-  ["Leave empty and Falq starts one.", msg("Leave empty and Falq starts one.")],
+  ["Leave empty and T3 Code starts one.", msg("Leave empty and T3 Code starts one.")],
   ["Only if that server asks for one.", msg("Only if that server asks for one.")],
   ["Extra arguments for pi --mode rpc.", msg("Extra arguments for pi --mode rpc.")],
   ["Needs Kiro Pro or higher.", msg("Needs Kiro Pro or higher.")],

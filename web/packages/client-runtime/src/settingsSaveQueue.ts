@@ -1,7 +1,7 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ServerSettings, ServerSettingsPatch } from "@falq/contracts/settings";
-import { resolveServerBackgroundActivitySettings } from "@falq/shared/backgroundActivitySettings";
-import { applyServerSettingsPatch } from "@falq/shared/serverSettings";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSettings, ServerSettingsPatch } from "@t3tools/contracts/settings";
+import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Equal from "effect/Equal";
 import { msg } from "gt-i18n";
 

@@ -1,9 +1,9 @@
-import { managedRuntimeModeDenial } from "@falq/client-runtime/contract-labels";
-import type { WorktreeSubmodules } from "@falq/contracts/environment";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import { DEFAULT_SERVER_SETTINGS } from "@falq/contracts/settings";
-import { createModelSelection, pickModelSelection } from "@falq/shared/model";
-import { resolveProjectSettings } from "@falq/shared/projectSettings";
+import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
+import type { WorktreeSubmodules } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 
@@ -208,7 +208,9 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                   });
               }}
               onInstanceModelChange={(instanceId, model) =>
-                setModel(pickModelSelection(mixedModel ? null : selection, instanceId, model))
+                setModel(
+                  pickModelSelection(mixedModel ? null : selection, instanceId, model, entries),
+                )
               }
             />
             {!mixedModel && !presentation.providerNote && !effortDisabledReason && activeEntry ? (
@@ -332,6 +334,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                     mixedFallback ? null : settings.fallbackModelSelection,
                     instanceId,
                     model,
+                    entries,
                   ),
                 });
               }}

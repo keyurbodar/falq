@@ -1,5 +1,5 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   PreviewAppearancePreference,
   PreviewOpenInput,
@@ -7,8 +7,8 @@ import type {
   PreviewSessionSnapshot,
   PreviewViewportSetting,
   PreviewZoomFactor,
-} from "@falq/contracts/preview";
-import type { AtomCommandResult } from "@falq/client-runtime/state/runtime";
+} from "@t3tools/contracts/preview";
+import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 

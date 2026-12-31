@@ -1,14 +1,14 @@
-import { pastedSecretReference } from "@falq/client-runtime/secret-request";
-import type { AssistantCitation } from "@falq/contracts/assistantCitations";
-import { EnvironmentId, MessageId, ThreadId } from "@falq/contracts/baseSchemas";
-import { serializeAssistantCitation } from "@falq/shared/assistantCitations";
-import { composerMathRanges } from "@falq/shared/composerInlineTokens";
+import { pastedSecretReference } from "@t3tools/client-runtime/secret-request";
+import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
+import { composerMathRanges } from "@t3tools/shared/composerInlineTokens";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   selectionTouchesMentionBoundary,
   splitPromptIntoComposerSegments,
-} from "@falq/client-runtime/composer-editor/mentions";
+} from "@t3tools/client-runtime/composer-editor/mentions";
 import { formatTerminalContextReference } from "./lib/terminalContext";
 import { markdownMathRanges } from "./markdown/wordsHast";
 

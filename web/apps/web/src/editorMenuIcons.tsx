@@ -1,4 +1,4 @@
-import type { EditorId } from "@falq/contracts/editor";
+import type { EditorId } from "@t3tools/contracts/editor";
 import { useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";

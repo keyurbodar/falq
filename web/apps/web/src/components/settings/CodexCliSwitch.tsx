@@ -1,10 +1,10 @@
-import { chatGptSwitchBack, codexCliSwitch } from "@falq/client-runtime/codex-cli-switch";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { chatGptSwitchBack, codexCliSwitch } from "@t3tools/client-runtime/codex-cli-switch";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   ProviderInstanceConfig,
   ProviderInstanceId,
-} from "@falq/contracts/providerInstance";
-import type { ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { useMessages } from "gt-react";
 import { AlertTriangleIcon } from "lucide-react";
 import { type ReactNode, useState } from "react";

@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Atom from "effect/reactivity/Atom";
 import { ChevronRightIcon } from "lucide-react";
 import { msg, T, useGT, useMessages, plural, part, Var } from "gt-react";
@@ -15,6 +15,7 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
 } from "../ui/alert-dialog";
+import { ServerUpdateErrorText } from "../ServerUpdateAction";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { MiddleTruncate } from "../ui/middle-truncate";
@@ -169,7 +170,7 @@ function UpdateEverythingDialogContent({
               </T>
             ) : (
               <>
-                Falq <span className="font-mono text-xs">{version}</span>
+                T3 Code <span className="font-mono text-xs">{version}</span>
               </>
             )}
             {version !== null && providerCount > 0 ? " · " : null}
@@ -192,7 +193,7 @@ function UpdateEverythingDialogContent({
         <ScrollArea scrollFade>
           <div className="flex flex-col gap-3 px-6 pb-4">
             {notes.map((note) => (
-              <p key={note} className="text-muted-foreground text-sm">
+              <p key={note} className="text-muted-foreground text-sm wrap-anywhere">
                 {note}
               </p>
             ))}
@@ -209,7 +210,7 @@ function UpdateEverythingDialogContent({
                   <span role="columnheader">
                     <T>Machine</T>
                   </span>
-                  <span role="columnheader">Falq</span>
+                  <span role="columnheader">T3 Code</span>
                   <span role="columnheader">
                     <T>Providers</T>
                   </span>
@@ -274,7 +275,9 @@ function UpdateEverythingDialogContent({
                         <span className="max-w-32 min-w-0">
                           <MiddleTruncate value={row.label} />
                         </span>
-                        <span className="wrap-anywhere">{row.skipped}</span>
+                        <span className="wrap-anywhere">
+                          <ServerUpdateErrorText message={row.skipped ?? ""} />
+                        </span>
                       </Fragment>
                     ))}
                   </div>

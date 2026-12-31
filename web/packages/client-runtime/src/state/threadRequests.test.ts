@@ -9,9 +9,9 @@ import {
   ProviderSessionId,
   RuntimeRequestId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import type { OrchestrationV2ThreadProjection } from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { describe, expect, it, vi } from "vite-plus/test";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
@@ -67,26 +67,17 @@ describe("declining approvals before sending", () => {
     const respond = vi.fn<ApprovalResponder>(async (id) =>
       id === requestId ? firstResponse : AsyncResult.success(undefined),
     );
-    const send = vi.fn();
-    const submission = (async () => {
-      if (await declinePendingApprovals([approval, second], respond)) send();
-    })();
-    expect(respond).toHaveBeenCalledWith(requestId, "decline");
-    expect(send).not.toHaveBeenCalled();
+    const submission = declinePendingApprovals([approval, second], respond);
+    expect(respond.mock.calls).toEqual([[requestId, "decline"]]);
     resolve(AsyncResult.success(undefined));
-    await submission;
-    expect(respond).toHaveBeenCalledWith(second.requestId, "decline");
-    expect(send).toHaveBeenCalledOnce();
+    await expect(submission).resolves.toBe(true);
+    expect(respond).toHaveBeenNthCalledWith(2, second.requestId, "decline");
   });
 
-  it.each([AsyncResult.failure(Cause.fail("decline failed"))])(
-    "does not send when a decline is unsuccessful: %s",
-    async (response) => {
-      const send = vi.fn();
-      if (await declinePendingApprovals([approval], async () => response)) send();
-      expect(send).not.toHaveBeenCalled();
-    },
-  );
+  it("blocks submission when a decline fails", async () => {
+    const failure = AsyncResult.failure(Cause.fail("decline failed"));
+    expect(await declinePendingApprovals([approval], async () => failure)).toBe(false);
+  });
 
   it("skips approvals the provider can no longer answer", async () => {
     const respond = vi.fn(async () => AsyncResult.success(undefined));

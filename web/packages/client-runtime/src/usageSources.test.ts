@@ -1,6 +1,6 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@falq/contracts/settings";
-import { applyServerSettingsPatch } from "@falq/shared/serverSettings";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -91,4 +91,25 @@ describe("editing a usage limit source", () => {
       { "b-hub": { ...saved, managementKey: keys[1], enabled: true } },
     ]);
   });
+});
+
+it("lists a loopback quota source once per environment", () => {
+  const environment = (id: string, url: string) =>
+    ({
+      environmentId: EnvironmentId.make(id),
+      label: id,
+      online: true,
+      config: {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          usageLimitSources: { quota: { kind: "http", url, managementKey: "", enabled: true } },
+        },
+      },
+    }) as unknown as ProvidersEnvironment;
+  const targets = (url: string) =>
+    buildUsageSourceRows([environment("a", url), environment("b", url)]).map(({ cells }) =>
+      cells.map((cell) => cell.environment.environmentId),
+    );
+  expect(targets("https://quota.test/quota")).toEqual([["a", "b"]]);
+  expect(targets("http://127.0.0.1:9000/quota")).toEqual([["a"], ["b"]]);
 });

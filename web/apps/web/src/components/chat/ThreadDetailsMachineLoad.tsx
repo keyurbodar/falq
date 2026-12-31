@@ -3,12 +3,12 @@ import {
   type HostStorageSummary,
   percentOf,
   summarizeHostStorage,
-} from "@falq/client-runtime/host-storage";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/client-runtime/host-storage";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   HostPressureLevel,
   HostResourcesSnapshot,
-} from "@falq/contracts/resourceTelemetry";
+} from "@t3tools/contracts/resourceTelemetry";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { useGT, plural, part } from "gt-react";

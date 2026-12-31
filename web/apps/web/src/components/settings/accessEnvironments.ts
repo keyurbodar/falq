@@ -1,8 +1,8 @@
 import {
   createAccessEnvironmentsAtom,
   refreshAccessEnvironment,
-} from "@falq/client-runtime/access-matrix";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/client-runtime/access-matrix";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { authEnvironment } from "../../state/auth";

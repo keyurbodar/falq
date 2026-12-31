@@ -4,7 +4,7 @@ import type { Element } from "hast";
 import {
   INLINE_CODE_POSITION_PATTERN,
   inlineCodeFilePathCandidate,
-} from "@falq/shared/markdownLinks";
+} from "@t3tools/shared/markdownLinks";
 
 import type { DiffThemeName } from "../../lib/diffRendering";
 

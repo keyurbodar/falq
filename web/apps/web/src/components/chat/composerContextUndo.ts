@@ -1,10 +1,10 @@
-import type { ChatAttachment } from "@falq/contracts/chatAttachment";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type {
   ComposerContextId,
   EnvironmentContextRecord,
   ThreadContextRecord,
-} from "@falq/contracts/composerContext";
-import type { PreviewAnnotationPayload } from "@falq/contracts/ipc";
+} from "@t3tools/contracts/composerContext";
+import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
 import { useEffect, useState } from "react";
 
 import type { ComposerFileAttachment, ComposerImageAttachment } from "../../composerDraftStore";
@@ -14,7 +14,7 @@ import type { ReviewCommentContext } from "../../reviewCommentContext";
 import {
   getOrCreateComposerDraftPayloads,
   markComposerDraftMounted,
-} from "@falq/client-runtime/composer-editor/draft-history-cache";
+} from "@t3tools/client-runtime/composer-editor/draft-history-cache";
 import { isQueuedFileAttachment, isQueuedImageAttachment } from "./queuedMessageEdit";
 
 interface RetainedPreviewAnnotation {

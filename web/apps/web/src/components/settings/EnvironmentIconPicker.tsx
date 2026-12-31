@@ -1,14 +1,14 @@
 import {
   ENVIRONMENT_MACHINE_KIND_LABELS,
   environmentIconLock,
-} from "@falq/client-runtime/environment-identity";
-import { AuthSettingsWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/client-runtime/environment-identity";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   ENVIRONMENT_MACHINE_KINDS,
   isEnvironmentMachineKind,
-} from "@falq/contracts/environment";
-import { resolveEnvironmentMachineKind, type ServerConfig } from "@falq/contracts/server";
+} from "@t3tools/contracts/environment";
+import { resolveEnvironmentMachineKind, type ServerConfig } from "@t3tools/contracts/server";
 import { T, useGT, useMessages } from "gt-react";
 
 import { useUpdateEnvironmentSettings } from "../../hooks/useSettings";

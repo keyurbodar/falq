@@ -1,5 +1,5 @@
-import type { ThreadId } from "@falq/contracts/baseSchemas";
-import { boundedSnapshotProjection } from "@falq/shared/orchestrationV2BoundedSnapshot";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -8,7 +8,6 @@ import * as HttpClient from "effect/http/HttpClient";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import type { PreparedConnection } from "../connection/model.ts";
-import { readFalqThread } from "../falq/snapshot.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
   executeAuthenticatedEnvironmentHttpRequest,
@@ -63,30 +62,6 @@ export const fetchEnvironmentBoundedThreadSnapshot = Effect.fn(
   );
 });
 
-/** The thread from its Falq session, which then has it ready for the subscription that follows. */
-const loadFalqThread = (prepared: PreparedConnection, threadId: ThreadId) =>
-  readFalqThread(prepared, threadId).pipe(
-    Effect.timeout(DEFAULT_BOUNDED_THREAD_SNAPSHOT_TIMEOUT_MS),
-    Effect.map((snapshot): ThreadSnapshotLoader.ThreadSnapshotLoadResult =>
-      snapshot === null
-        ? { _tag: "missing" }
-        : {
-            _tag: "present",
-            snapshot,
-            history: {
-              hasMoreHistory: snapshot.hasMoreHistory === true,
-              historyCursor: snapshot.hasMoreHistory === true ? (snapshot.historyCursor ?? null) : null,
-            },
-          },
-    ),
-    Effect.catchCause((cause) =>
-      Effect.logDebug("Could not read the Falq thread ahead of its subscription.").pipe(
-        Effect.annotateLogs({ threadId, cause: Cause.pretty(cause) }),
-        Effect.as<ThreadSnapshotLoader.ThreadSnapshotLoadResult>({ _tag: "unavailable" }),
-      ),
-    ),
-  );
-
 /**
  * A structured EnvironmentResourceNotFoundError means the thread is missing. Any other failure
  * leaves the snapshot to the socket.
@@ -109,7 +84,6 @@ export const layer: Layer.Layer<
         threadId: ThreadId,
         options?: ThreadSnapshotLoader.ThreadSnapshotLoadOptions,
       ) {
-        if (prepared.transport === "falq") return loadFalqThread(prepared, threadId);
         return fetchEnvironmentBoundedThreadSnapshot({
           prepared,
           threadId,

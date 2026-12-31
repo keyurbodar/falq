@@ -1,15 +1,15 @@
 import { errorDisplayMessage } from "./errors/translatable.ts";
-import type { AuthMcpClientAccess } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@falq/contracts/environment";
-import type { OrchestrationV2TurnItem } from "@falq/contracts/orchestrationV2";
+import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
 import type {
   PeerLinkRequestAnswerInput,
   PeerLinkName,
   PeerLinkSummary,
-} from "@falq/contracts/peerLink";
-import { resolveEnvironmentMachineKind, type ServerConfig } from "@falq/contracts/server";
-import { isLocalLoopbackHost } from "@falq/shared/hostClassification";
+} from "@t3tools/contracts/peerLink";
+import { resolveEnvironmentMachineKind, type ServerConfig } from "@t3tools/contracts/server";
+import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import * as Option from "effect/Option";
 
 import {
@@ -30,6 +30,27 @@ export const offersLinkedEnvironments = (
 ): boolean =>
   config?.environment.capabilities.peerLinks === true &&
   config.managedPolicy?.limits?.linkedEnvironments !== false;
+
+/** Why an environment's links can't be shown, or null when they can. */
+export function linkedEnvironmentsUnavailable(
+  input: {
+    /** False once the environment was removed from this device. */
+    readonly saved: boolean;
+    readonly connected: boolean;
+    readonly canRead: boolean;
+    readonly config: Parameters<typeof offersLinkedEnvironments>[0];
+  },
+  resolve: M = mSource,
+): string | null {
+  if (!input.saved) return resolve(msg("This environment is no longer saved on this device."));
+  if (!input.connected) return resolve(msg("Connect this environment to manage it."));
+  if (!input.canRead) {
+    return resolve(msg("This connection does not have permission to manage the environment."));
+  }
+  return offersLinkedEnvironments(input.config)
+    ? null
+    : resolve(msg("Linked environments are not available on this environment."));
+}
 
 /**
  * The machines an environment's agents can work on, by name: its unexpired links (the server
@@ -295,7 +316,9 @@ export function linkRequestTarget(
     environmentId: machine?.environmentId ?? (chosen as EnvironmentId),
     label: machine?.label ?? linkRequestTargetName(item, resolve),
     urls: machine?.urls ?? [],
-    linked: machine?.linked ?? false,
+    // A card naming a machine exists because its link is gone or allows less than the agent
+    // asks, so it links again (which replaces the link) even if this app still lists the old one.
+    linked: item.environmentId === undefined && (machine?.linked ?? false),
   };
 }
 
@@ -425,8 +448,8 @@ export function linkPairingNotice(
       };
     case "offline":
       return {
-        title: resolve(msg`${{ target }} is not online in Falq.`),
-        detail: resolve(msg("Start Falq there, then reconnect to link without a pairing code.")),
+        title: resolve(msg`${{ target }} is not online in T3 Code.`),
+        detail: resolve(msg("Start T3 Code there, then reconnect to link without a pairing code.")),
         reconnect: true,
       };
   }

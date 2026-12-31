@@ -5,18 +5,18 @@ import {
   REVIEW_GUIDE_INSTRUCTIONS_PLACEHOLDER,
   SOURCE_CONTROL_WRITING_STYLES,
   uniformWritingStyle,
-} from "@falq/client-runtime/source-control-writing";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import { isProviderCheckoutInvestigationCapable } from "@falq/contracts/server";
+} from "@t3tools/client-runtime/source-control-writing";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { isProviderCheckoutInvestigationCapable } from "@t3tools/contracts/server";
 import {
   type SourceControlWritingStyleMode,
   DEFAULT_UNIFIED_SETTINGS,
-} from "@falq/contracts/settings";
-import { createModelSelection, pickModelSelection } from "@falq/shared/model";
+} from "@t3tools/contracts/settings";
+import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import {
   resolveReviewGuideModelSelection,
   resolveSourceControlWriterModelSelection,
-} from "@falq/shared/serverSettings";
+} from "@t3tools/shared/serverSettings";
 import { T, useGT, useMessages } from "gt-react";
 
 import {
@@ -577,6 +577,7 @@ export function SourceControlWritingSettingsSection() {
                           mixedWriterModel ? null : activeSelection,
                           instanceId,
                           model,
+                          writerEntries,
                         ),
                       });
                     }}

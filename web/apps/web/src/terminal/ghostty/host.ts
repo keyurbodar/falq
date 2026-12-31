@@ -1,4 +1,4 @@
-import type { GhosttyHost } from "@falq/terminal-ghostty/host";
+import type { GhosttyHost } from "@t3tools/terminal-ghostty/host";
 import { getLocale, getMessages, type M, mSource, msg, onLocaleChange } from "gt-react";
 
 import { isMonospaceFamily } from "../../appearanceFonts";
@@ -73,5 +73,6 @@ export const webGhosttyHost: GhosttyHost = {
   subscribeLabels,
   selectionMultiClickIntervalMs: SELECTION_MULTI_CLICK_INTERVAL_MS,
   primaryPasteEnabled: () => window.desktopBridge?.getPrimaryPasteEnabled?.() !== false,
+  windowZoomFactor: () => window.desktopBridge?.getWindowZoomFactor() ?? browserZoomFactor(),
   isPressMove,
 };

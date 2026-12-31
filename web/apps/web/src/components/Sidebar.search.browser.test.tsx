@@ -1,4 +1,4 @@
-import { ProjectId } from "@falq/contracts/baseSchemas";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type * as Context from "effect/Context";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
@@ -99,8 +99,9 @@ it("finds threads by the project group's name their rows show", async () => {
   };
   // A group takes the repository's name only once it holds a second copy.
   const { app, search, results } = await openSearchApp([], {
+    repositoryIdentity,
     extraProjects: [
-      { id: ProjectId.make("project-render-copy"), title: "render-copy" },
+      { id: ProjectId.make("project-render-copy"), title: "render-copy", repositoryIdentity },
     ],
   });
   await using _app = app;

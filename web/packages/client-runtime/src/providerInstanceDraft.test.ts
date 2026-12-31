@@ -1,5 +1,5 @@
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerConfig } from "@falq/contracts/server";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

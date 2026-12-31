@@ -1,22 +1,22 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   BrowserNavigationTarget,
   PreviewUrlResolution,
-} from "@falq/contracts/previewAutomation";
-import { isLoopbackHost, normalizePreviewUrl } from "@falq/shared/preview";
+} from "@t3tools/contracts/previewAutomation";
+import { isLoopbackHost, normalizePreviewUrl } from "@t3tools/shared/preview";
 import {
   isLocalLoopbackHost,
   isPrivateNetworkHost,
   isWildcardHost,
-} from "@falq/shared/hostClassification";
+} from "@t3tools/shared/hostClassification";
 
-import type { ConnectionTarget } from "@falq/client-runtime/connection";
+import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
 
 import { isDesktopLocalConnectionTarget } from "~/connection/desktopLocal";
 import { isElectron } from "~/env";
 import { readPreparedConnection } from "~/state/session";
 
-export { normalizeHostname, isLocalLoopbackHost } from "@falq/shared/hostClassification";
+export { normalizeHostname, isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 
 const readEnvironmentUrl = (environmentId: EnvironmentId): URL => {
   const connection = readPreparedConnection(environmentId);

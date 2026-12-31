@@ -5,7 +5,7 @@ import {
   terminalSequenceEnd,
   terminalSequenceStateAfter,
   type TerminalSessionSnapshot,
-} from "@falq/contracts/terminal";
+} from "@t3tools/contracts/terminal";
 
 export interface TerminalOutputChunk {
   readonly startOffset: number;

@@ -1,6 +1,6 @@
-import { DEFAULT_HOSTED_APP_URL } from "@falq/shared/connectAuth";
+import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
 
-import { getPairingTokenFromUrl } from "@falq/shared/remote";
+import { getPairingTokenFromUrl } from "@t3tools/shared/remote";
 
 export interface HostedPairingRequest {
   readonly host: string;

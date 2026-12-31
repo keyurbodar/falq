@@ -1,11 +1,11 @@
-import { scopeThreadRef } from "@falq/client-runtime/environment";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   beginAttachmentAddition,
   endAttachmentAddition,
-} from "@falq/client-runtime/state/attachments";
-import { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import { collectComposerContextReferences } from "@falq/shared/composerContextReferences";
-import { encodeSpeechWav } from "@falq/shared/speech";
+} from "@t3tools/client-runtime/state/attachments";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import { encodeSpeechWav } from "@t3tools/shared/speech";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import {
@@ -15,7 +15,7 @@ import {
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { fileContextReference, imageContextReference } from "../../lib/composerContextRecords";
-import { ensureInlineContextReferences } from "@falq/client-runtime/composer-editor/inline-context-references";
+import { ensureInlineContextReferences } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import { insertAttachmentReferencesForDraft } from "./composerAttachmentReferences";
 import { attachStoredVoiceRecording } from "./attachStoredVoiceRecording";
 

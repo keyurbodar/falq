@@ -1,8 +1,8 @@
-import { fitImageAttachmentSize } from "@falq/client-runtime/image-attachment-size";
+import { fitImageAttachmentSize } from "@t3tools/client-runtime/image-attachment-size";
 import {
   IMAGE_DIMENSIONS_HEADER_BYTES,
   readImageDimensions,
-} from "@falq/shared/imageDimensions";
+} from "@t3tools/shared/imageDimensions";
 
 // Canvas work shared by the main thread and imageCompression.worker.ts, so it imports no UI code.
 

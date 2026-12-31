@@ -1,5 +1,5 @@
 import type { ComposerFileAttachment } from "../composerDraftStore";
-import { formatInlineContextReference } from "@falq/client-runtime/composer-editor/inline-context-references";
+import { formatInlineContextReference } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import { fileContextReference } from "../lib/composerContextRecords";
 import {
   reconcileAttachmentContextReferences,
@@ -10,19 +10,19 @@ import {
   clearAllComposerDraftHistory,
   forgetComposerDraftEditorState,
   getOrCreateComposerDraftPayloads,
-} from "@falq/client-runtime/composer-editor/draft-history-cache";
+} from "@t3tools/client-runtime/composer-editor/draft-history-cache";
 
-import { EnvironmentId, MessageId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { ServerProviderSkill } from "@falq/contracts/server";
-import { serializeAssistantCitation } from "@falq/shared/assistantCitations";
-import { collectComposerContextReferences } from "@falq/shared/composerContextReferences";
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ServerProviderSkill } from "@t3tools/contracts/server";
+import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
+import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import type { Editor } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
 import { AllSelection, TextSelection } from "@tiptap/pm/state";
 import { createElement, createRef, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { OwnerWindowContext } from "~/lib/ownerWindow";
@@ -35,7 +35,7 @@ import {
   markdownToFlat,
   pmToFlat,
   serializeEditorDoc,
-} from "@falq/client-runtime/composer-editor/rich-text-doc";
+} from "@t3tools/client-runtime/composer-editor/rich-text-doc";
 import { isMacPlatform } from "~/lib/utils";
 import { registerCommands } from "~/shortcuts/dispatcher";
 import { useDictationShortcut } from "~/speech/useDictationShortcut";
@@ -48,7 +48,7 @@ import {
 vi.mock(import("../state/server"), async (original) => {
   const { Atom } = await import("effect/reactivity");
   const { compileResolvedKeybindingsConfig, DEFAULT_KEYBINDINGS } =
-    await import("@falq/shared/keybindings");
+    await import("@t3tools/shared/keybindings");
   return {
     ...(await original()),
     primaryServerKeybindingsAtom: Atom.make(
@@ -61,7 +61,7 @@ vi.mock(import("../state/server"), async (original) => {
   };
 });
 
-vi.mock(import("@falq/shared/composerContextReferences"), async (original) => {
+vi.mock(import("@t3tools/shared/composerContextReferences"), async (original) => {
   const module = await original();
   return {
     ...module,
@@ -1469,4 +1469,41 @@ it("focuses the composer while a voice typing edit is still unread", async () =>
   });
 
   await vi.waitFor(() => expect(editor.state.doc.textContent).toBe("hello"));
+});
+
+it.each([true, false])(
+  "keeps the caret after multiline text a dictation tool inserts (rich text: %s)",
+  async (richTextEnabled) => {
+    await using screen = await mountEditor("", richTextEnabled);
+    const { editor } = screen;
+    await act(async () => editor.view.focus());
+    await vi.waitFor(() => expect(editor.view.hasFocus()).toBe(true));
+
+    await act(() => cdp().send("Input.insertText", { text: "First.\n\nSecond." }));
+    await vi.waitFor(() => expect(serializeEditorDoc(editor.state.doc).value).toContain("Second."));
+    await userEvent.keyboard("X");
+
+    await vi.waitFor(() =>
+      expect(serializeEditorDoc(editor.state.doc).value).toBe("First.\n\nSecond.X"),
+    );
+  },
+);
+
+it.each([
+  ["replaces a selected draft that starts with a rule", "---\n\nOld", true, "First.\n\nSecond.X"],
+  ["ends a list at a blank line", "- one", false, "- oneFirst.\n\nSecond.X"],
+])("%s with multiline dictated text", async (_, value, selectAll, expected) => {
+  await using screen = await mountEditor(value);
+  const { editor } = screen;
+  await act(async () => {
+    editor.commands.focus("end");
+    if (selectAll) editor.commands.selectAll();
+  });
+  await vi.waitFor(() => expect(editor.view.hasFocus()).toBe(true));
+
+  await act(() => cdp().send("Input.insertText", { text: "First.\n\nSecond." }));
+  await vi.waitFor(() => expect(serializeEditorDoc(editor.state.doc).value).toContain("Second."));
+  await userEvent.keyboard("X");
+
+  await vi.waitFor(() => expect(serializeEditorDoc(editor.state.doc).value).toBe(expected));
 });

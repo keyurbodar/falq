@@ -1,4 +1,4 @@
-import type { FileReadExcerpt } from "@falq/client-runtime/work-log/item-detail";
+import type { FileReadExcerpt } from "@t3tools/client-runtime/work-log/item-detail";
 import { useGT } from "gt-react";
 import { memo } from "react";
 

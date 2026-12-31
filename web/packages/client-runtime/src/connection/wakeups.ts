@@ -51,7 +51,7 @@ export class ConnectionWakeups extends Context.Service<
     /** Absent on web and desktop, which count as open for as long as they run. */
     readonly appState?: AppStateSource;
   }
->()("@falq/client-runtime/connection/wakeups/ConnectionWakeups") {}
+>()("@t3tools/client-runtime/connection/wakeups/ConnectionWakeups") {}
 
 const make = (service: ConnectionWakeups["Service"]) => ConnectionWakeups.of(service);
 

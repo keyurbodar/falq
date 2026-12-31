@@ -1,8 +1,8 @@
-import type { ProviderMentionSkill } from "@falq/client-runtime/providerSkills";
+import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import { copySnapshot as copySnapshotToClipboard } from "./copySnapshot";
 import { InlineAudioPreview } from "../files/InlineAudioPreview";
-import { filePreviewKind } from "@falq/shared/filePreview";
-import { voiceMessageDuration } from "@falq/shared/speech";
+import { filePreviewKind } from "@t3tools/shared/filePreview";
+import { voiceMessageDuration } from "@t3tools/shared/speech";
 import type { MarkdownExtensions } from "~/markdown/wordsHast";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { findRevealRef } from "./markdownFindContext";
@@ -11,30 +11,26 @@ import {
   type MessageId,
   type ScheduledTaskId,
   ThreadId,
-} from "@falq/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@falq/contracts/environment";
-import type { OrchestrationV2LinkedSender } from "@falq/contracts/orchestrationV2";
-// Inlined from @falq/contracts/orchestratorMcp to avoid pulling 54 KB of Effect schemas into ChatView.
-const isThreadMoveMessage = (message: {
-  readonly id: string;
-  readonly linkedSender?: unknown;
-}): boolean =>
-  message.linkedSender !== undefined && /^thread:import:[0-9a-f]+:continue$/.test(message.id);
-import { messageSenderReference, threadReferenceRef } from "@falq/client-runtime/thread-origin";
+} from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
+import type { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
+import { isThreadMoveMessage } from "@t3tools/contracts/orchestratorMcp";
+import { messageSenderReference, threadReferenceRef } from "@t3tools/client-runtime/thread-origin";
 import {
   resolveUserMessageDelivery,
   resolveUserMessagePresentation,
   splitUserMessageFileQuotes,
-} from "@falq/client-runtime/user-message";
+} from "@t3tools/client-runtime/user-message";
+import { Link } from "@tanstack/react-router";
 import { SideThreadsOpenContext } from "../../hooks/useSideThreadTrigger";
 import { useThreadTitle } from "../../state/threadTitles";
 import { useEnvironmentLabel, useEnvironmentMachine } from "../../state/environments";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
-import { replaceComposerContextReferences } from "@falq/shared/composerContextReferences";
-import { composerFileLinksToPlainText } from "@falq/shared/composerInlineTokens";
-import { lazy, memo, Suspense, use, useState, type ReactNode } from "react";
+import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
+import { memo, use, useState, type ReactNode } from "react";
 import {
   createMessageAttachmentPreviewProjector,
   selectMessageImageResources,
@@ -65,7 +61,6 @@ import { FreshSessionRow, useModelSwitchNote } from "./V2LifecycleRow";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { AttachmentImage } from "../media/AttachmentImage";
 import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
-import { falqBlobThumbnailUrl } from "~/state/falqClient";
 import {
   buildAttachmentVideoAsset,
   buildAttachmentVideoPreview,
@@ -76,7 +71,6 @@ import {
   SnapShotAttachmentDetails,
 } from "./SnapShotAttachmentDetails";
 import { GuestMessageName, guestBubbleClassName } from "./guestMessageStyle";
-import { ChatMessageFooterOutlet, MessageActionsSlot } from "~/plugins/chatOutlets";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { promptLinkFor } from "../promptLinks/copyPromptLink";
 import { PierreEntryIcon } from "./PierreEntryIcon";
@@ -89,21 +83,19 @@ import {
 import {
   collectComposerContextReferences,
   formatComposerContextReference,
-} from "@falq/shared/composerContextReferences";
+} from "@t3tools/shared/composerContextReferences";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   encodeComposerContextClipboardHtml,
   encodeComposerContextFragment,
-} from "@falq/shared/composerContextClipboard";
-import { chatMarkdownClipboardPayload } from "@falq/shared/markdownClipboard";
+} from "@t3tools/shared/composerContextClipboard";
+import { chatMarkdownClipboardPayload } from "@t3tools/shared/markdownClipboard";
 import type { ChatMarkdownContextReference } from "../ChatMarkdown";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection, textDirection } from "~/textDirection";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
-const LazyWorkflowOpeningBlock = lazy(() =>
-  import("./WorkflowOpeningBlock").then((mod) => ({ default: mod.WorkflowOpeningBlock })),
-);
+import { WorkflowOpeningBlock } from "./WorkflowOpeningBlock";
 import { useTallEnoughToFold } from "./useTallEnoughToFold";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import {
@@ -112,14 +104,18 @@ import {
   OwnerMessageAuthorContext,
   TimelineRowTimestamp,
 } from "./TimelineRowParts";
-import { linkPastedSecretReferences } from "@falq/client-runtime/secret-request";
+import { loneVideoFrame } from "@t3tools/client-runtime/lone-video-frame";
+import { linkPastedSecretReferences } from "@t3tools/client-runtime/secret-request";
 import { SavedSecretChip } from "./SavedSecretChip";
 import { UserMessageContextReferenceChip } from "./UserMessageContextChips";
 import {
   LONE_IMAGE_MIN_SIDE_PX,
+  LONE_VIDEO_LIMITS,
   loneImageFrameSize,
+  readVideoSize,
   resolvePreviewAnnotationImage,
   userMessageFileLabel,
+  writeVideoSize,
 } from "./TimelineUserMessageRow.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -325,13 +321,19 @@ function UserFileCards({
 function UserVideoAttachment({
   file,
   standalone = false,
+  lone = false,
   cornerClassName,
 }: {
   readonly file: ChatFileAttachment;
   readonly standalone?: boolean;
+  readonly lone?: boolean;
   readonly cornerClassName?: string | undefined;
 }) {
   const ctx = use(TimelineRowCtx);
+  const [natural, setNatural] = useState<{
+    readonly width: number;
+    readonly height: number;
+  } | null>(() => (lone ? readVideoSize(file.id) : null));
   // Row updates rebuild attachment objects, so the asset follows only the
   // fields it reads.
   const { downloadable, id, mimeType, name } = file;
@@ -344,12 +346,14 @@ function UserVideoAttachment({
   const assetUrl = useAssetUrlState(ctx.activeThreadEnvironmentId, resource);
   const refreshAssetUrl = useAssetUrlRefresh(ctx.activeThreadEnvironmentId, resource);
   const src = assetUrl._tag === "Success" ? assetUrl.url : (file.previewUrl ?? null);
+  const frame = lone && natural ? loneVideoFrame(natural, LONE_VIDEO_LIMITS) : null;
 
   if (asset === null && src === null) {
     return (
       <div
         className={cn(
           "flex aspect-[4/3] w-full items-center justify-center bg-black px-2 py-3 text-center text-2xs text-white/70",
+          lone && "w-80 max-w-full",
           standalone
             ? cn(MEDIA_EDGE_CLASS_NAME, "rounded-2xl", cornerClassName)
             : "rounded-lg border border-border/80",
@@ -372,9 +376,22 @@ function UserVideoAttachment({
         const preview = buildAttachmentVideoPreview(ctx.activeThreadEnvironmentId, file);
         if (preview) ctx.onImageExpand(preview);
       }}
-      className="block aspect-[4/3] w-full"
+      onNaturalDimensions={
+        lone
+          ? (dimensions) => {
+              setNatural((current) =>
+                current?.width === dimensions.width && current.height === dimensions.height
+                  ? current
+                  : dimensions,
+              );
+              writeVideoSize(file.id, dimensions);
+            }
+          : undefined
+      }
+      className={cn("block", frame ? "size-full" : "aspect-[4/3] w-full")}
       videoClassName={cn(
         "aspect-auto size-full",
+        frame && "bg-transparent object-scale-down",
         !standalone && "rounded-lg border border-border/80",
       )}
       stateClassName={cn(
@@ -386,7 +403,24 @@ function UserVideoAttachment({
     />
   );
   return standalone ? (
-    <div className={cn(MEDIA_EDGE_CLASS_NAME, "overflow-hidden rounded-2xl", cornerClassName)}>
+    <div
+      className={cn(
+        MEDIA_EDGE_CLASS_NAME,
+        "overflow-hidden rounded-2xl",
+        cornerClassName,
+        lone && (frame ? "max-w-full" : "w-80 max-w-full"),
+      )}
+      style={
+        frame
+          ? {
+              width: frame.width,
+              aspectRatio: `${frame.width} / ${frame.height}`,
+              minWidth: LONE_VIDEO_LIMITS.minSide,
+              minHeight: LONE_VIDEO_LIMITS.minSide,
+            }
+          : undefined
+      }
+    >
       {player}
     </div>
   ) : (
@@ -401,15 +435,13 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
   const note = useModelSwitchNote(ctx.activeThreadEnvironmentId, modelSwitch);
   const specialRow =
     ctx.workflowOpening?.messageId === row.message.id ? (
-      <Suspense fallback={null}>
-        <LazyWorkflowOpeningBlock
-          opening={ctx.workflowOpening}
-          environmentId={ctx.activeThreadEnvironmentId}
-          onOpenThread={(threadId, intent) =>
-            ctx.onOpenThread(ThreadId.make(threadId), undefined, intent)
-          }
-        />
-      </Suspense>
+      <WorkflowOpeningBlock
+        opening={ctx.workflowOpening}
+        environmentId={ctx.activeThreadEnvironmentId}
+        onOpenThread={(threadId, intent) =>
+          ctx.onOpenThread(ThreadId.make(threadId), undefined, intent)
+        }
+      />
     ) : isThreadMoveMessage(row.message) ? (
       <ThreadMovedRow
         from={row.message.linkedSender ?? null}
@@ -464,6 +496,7 @@ function ThreadMovedRow(props: {
   return (
     <TimelineSystemDivider
       icon={MonitorUpIcon}
+      centerDetail
       // A read-only view has no environment of its own to name as the destination.
       label={fromLabel !== null && !showDestination ? gt`Thread moved from` : gt`Thread moved`}
       detail={
@@ -515,7 +548,7 @@ function AutomationMessageRow({
       <UserMessageDeliveryMarker row={row} />
       <div
         className={cn(
-          "min-w-0 max-w-[80%] rounded-2xl bg-message text-message-foreground",
+          "min-w-0 max-w-[80%] rounded-2xl bg-message text-message-foreground [--code-block-backdrop:var(--message-surface)]",
           BUBBLE_CHIP_CLASS_NAME,
           expanded && "w-full",
         )}
@@ -548,6 +581,15 @@ function AutomationMessageRow({
       {expanded ? (
         <div className={cn("flex w-full max-w-[80%] justify-end pe-1", ACTIONS_REVEAL_CLASS_NAME)}>
           <div className="flex shrink-0 items-center gap-2">
+            {scheduledTaskId ? (
+              <Link
+                to="/settings/scheduled-tasks"
+                search={{ environmentId: ctx.activeThreadEnvironmentId, taskId: scheduledTaskId }}
+                className="rounded-sm text-xs text-muted-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+              >
+                <T>Open automation</T>
+              </Link>
+            ) : null}
             <TimelineRowTimestamp
               createdAt={row.message.createdAt}
               timestampFormat={ctx.timestampFormat}
@@ -706,7 +748,7 @@ function UserTimelineRow({
   const userMessage = resolveUserMessagePresentation(row.message);
   const ownerAuthor =
     use(OwnerMessageAuthorContext) ?? gt({ context: "author of the user's own message" })`You`;
-  const author = userMessage.attribution === "t3code" ? "Falq" : ownerAuthor;
+  const author = userMessage.attribution === "t3code" ? "T3 Code" : ownerAuthor;
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
   const folded = userMessage.attribution === "agent";
   const [expanded, setExpanded] = useState(false);
@@ -773,8 +815,9 @@ function UserTimelineRow({
     !mediaOnly &&
     regularImages.length + userVideos.length > 0;
   const standaloneMedia = mediaOnly || mediaAboveText;
-  // A lone image keeps its own shape; a 4:3 crop hides most of a wide screenshot.
+  // A lone image or video keeps its own shape; a 4:3 frame letterboxes or crops wide clips.
   const loneImage = standaloneMedia && userVideos.length === 0 && regularImages.length === 1;
+  const loneVideo = standaloneMedia && regularImages.length === 0 && userVideos.length === 1;
   // Several images share one rounded shape, split by hairlines.
   const collage =
     standaloneMedia &&
@@ -967,19 +1010,19 @@ function UserTimelineRow({
             ? "mb-2 max-w-[210px] grid-cols-2 gap-2"
             : loneImage
               ? "max-w-full"
-              : collage
-                ? cn(
-                    MEDIA_EDGE_CLASS_NAME,
-                    "w-80 max-w-full gap-px overflow-hidden rounded-2xl bg-black/9 dark:bg-white/12",
-                    mediaCornerClassName,
-                    regularImages.length === 2
-                      ? "auto-rows-[12rem] grid-cols-2"
-                      : regularImages.length === 3
-                        ? "auto-rows-[calc(6rem-0.5px)] grid-cols-[3fr_2fr]"
-                        : "auto-rows-[6rem] grid-cols-2",
-                  )
-                : regularImages.length + userVideos.length === 1
-                  ? "w-80 max-w-full"
+              : loneVideo
+                ? "block min-w-0 max-w-full"
+                : collage
+                  ? cn(
+                      MEDIA_EDGE_CLASS_NAME,
+                      "w-80 max-w-full gap-px overflow-hidden rounded-2xl bg-black/9 dark:bg-white/12",
+                      mediaCornerClassName,
+                      regularImages.length === 2
+                        ? "auto-rows-[12rem] grid-cols-2"
+                        : regularImages.length === 3
+                          ? "auto-rows-[calc(6rem-0.5px)] grid-cols-[3fr_2fr]"
+                          : "auto-rows-[6rem] grid-cols-2",
+                    )
                   : "w-80 max-w-full grid-cols-2 gap-2",
         )}
       >
@@ -1031,13 +1074,13 @@ function UserTimelineRow({
                   <LoneMessageImage
                     name={image.name}
                     mimeType={image.mimeType}
-                    src={falqBlobThumbnailUrl(image.previewUrl)}
+                    src={image.previewUrl}
                   />
                 ) : (
                   <AttachmentImage
                     name={image.name}
                     mimeType={image.mimeType}
-                    src={falqBlobThumbnailUrl(image.previewUrl)}
+                    src={image.previewUrl}
                     alt={image.name}
                     decoding="async"
                     loading="lazy"
@@ -1071,12 +1114,12 @@ function UserTimelineRow({
         ))}
         {userVideos.map((file) => (
           <UserVideoAttachment
-            key={file.id}
+            // The sent copy gets a new id; a lone video keeps its measured frame through that swap.
+            key={loneVideo ? "lone" : file.id}
             file={file}
             standalone={standaloneMedia}
-            cornerClassName={
-              regularImages.length + userVideos.length === 1 ? mediaCornerClassName : undefined
-            }
+            lone={loneVideo}
+            cornerClassName={loneVideo ? mediaCornerClassName : undefined}
           />
         ))}
       </div>
@@ -1129,7 +1172,6 @@ function UserTimelineRow({
             variant="ghost"
           />
         )}
-        <MessageActionsSlot message={row.message} />
       </div>
     </div>
   );
@@ -1143,7 +1185,7 @@ function UserTimelineRow({
           ACTIONS_REVEAL_CLASS_NAME,
         )}
       >
-        <ChatMessageFooterOutlet message={row.message}>{messageActions}</ChatMessageFooterOutlet>
+        {messageActions}
       </div>
     ) : null;
   return (
@@ -1156,7 +1198,7 @@ function UserTimelineRow({
           className="me-1 text-2xs text-muted-foreground/70"
           data-user-message-attribution="t3code"
         >
-          <T>Sent by Falq</T>
+          <T>Sent by T3 Code</T>
         </p>
       ) : null}
       {/* The row's heading already names the guest for screen readers. */}
@@ -1194,7 +1236,10 @@ function UserTimelineRow({
           BUBBLE_CHIP_CLASS_NAME,
           userMessage.attribution === "guest"
             ? guestBubbleClassName(false)
-            : !mediaOnly && !fileCardsOnly && !audioOnly && "bg-message",
+            : !mediaOnly &&
+                !fileCardsOnly &&
+                !audioOnly &&
+                "bg-message [--code-block-backdrop:var(--message-surface)]",
           !folded && !mediaOnly && !fileCardsOnly && !audioOnly && "p-3",
           folded && expanded && "w-full",
         )}

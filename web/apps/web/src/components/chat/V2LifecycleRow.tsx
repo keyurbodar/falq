@@ -1,12 +1,12 @@
 import { T, Var, msg, useGT, useMessages, type Msg } from "gt-react";
 import { textDirection } from "~/textDirection";
-import { runStopReasonLabel } from "@falq/client-runtime/contract-labels";
+import { runStopReasonLabel } from "@t3tools/client-runtime/contract-labels";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { AgentElapsed } from "./AgentElapsed";
-import { projectedSubagentsToRuntime } from "@falq/client-runtime/state/subagentRuntime";
+import { projectedSubagentsToRuntime } from "@t3tools/client-runtime/state/subagentRuntime";
 import { use, type ReactNode } from "react";
 import { useThreadShell, useProject } from "../../state/entities";
-import type { SideThreadOpenIntent } from "@falq/client-runtime/side-thread";
+import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import { SideThreadsOpenContext, useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { useLinkedThreadOpener } from "../../state/linkedThreadView";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
@@ -14,7 +14,7 @@ import { BACKGROUND_WORK_TOOLTIP } from "./threadDetailsPanelStyles";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { useAtomValue } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
-import { scopeThreadRef, scopeProjectRef } from "@falq/client-runtime/environment";
+import { scopeThreadRef, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { environmentThreadDetails } from "../../state/threads";
 import {
   EMPTY_SERVER_PROVIDERS,
@@ -32,13 +32,13 @@ import {
   type HandoffEndpoints,
   type HandoffTimelineRun,
   resolveModelSwitchLabel,
-} from "@falq/client-runtime/handoff";
+} from "@t3tools/client-runtime/handoff";
 import {
   formatSubagentDisplayTitle,
   subagentCardDetail,
-} from "@falq/client-runtime/state/subagent-display";
-import type { ThreadId, EnvironmentId, NodeId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+} from "@t3tools/client-runtime/state/subagent-display";
+import type { ThreadId, EnvironmentId, NodeId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   OrchestrationV2ModelSwitch,
   OrchestrationV2Notification,
@@ -46,10 +46,10 @@ import type {
   OrchestrationV2TurnItem,
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
-} from "@falq/contracts/orchestrationV2";
-import { ProviderDriverKind, type ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProvider } from "@falq/contracts/server";
-import type { TimestampFormat } from "@falq/contracts/settings";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
 import {
   BotIcon,
   CheckIcon,
@@ -84,7 +84,7 @@ import { Button, InlineButton } from "../ui/button";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { T3Wordmark } from "../T3Wordmark";
 
-export type { HandoffTimelineRun } from "@falq/client-runtime/handoff";
+export type { HandoffTimelineRun } from "@t3tools/client-runtime/handoff";
 
 export function V2LifecycleRow(props: {
   readonly item: OrchestrationV2TurnItem;
@@ -850,7 +850,7 @@ export function PendingMergeBackRow() {
   );
 }
 
-export function HandoffRow(props: {
+function HandoffRow(props: {
   readonly environmentId: EnvironmentId;
   readonly endpoints: HandoffEndpoints;
   readonly providers: ReadonlyArray<ServerProvider>;

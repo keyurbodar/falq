@@ -6,20 +6,20 @@ import {
   textGeneratorDisplayName,
   textGeneratorKeyNote,
   textGeneratorKeyProblem,
-} from "@falq/client-runtime/text-generators";
-import { secretForUrl } from "@falq/client-runtime/secret-request";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { SecretReference } from "@falq/contracts/secretReference";
-import type { ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/client-runtime/text-generators";
+import { secretForUrl } from "@t3tools/client-runtime/secret-request";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   TextGeneratorConfig,
   type TextGeneratorModel,
   type TextGeneratorUpdate,
-} from "@falq/contracts/settings";
-import { isSecretReference } from "@falq/contracts/settingsSecretValue";
-import { pickModelSelection } from "@falq/shared/model";
-import { foldSearchText } from "@falq/shared/path";
+} from "@t3tools/contracts/settings";
+import { isSecretReference } from "@t3tools/contracts/settingsSecretValue";
+import { pickModelSelection } from "@t3tools/shared/model";
+import { foldSearchText } from "@t3tools/shared/path";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { formatEnvironmentQueryError } from "~/state/query";
 import * as Option from "effect/Option";
@@ -629,7 +629,9 @@ function TextGenerationTaskPicker({
           triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
           settingLabel={label}
           onInstanceModelChange={(instanceId, model) =>
-            updateSettings({ [settingKey]: pickModelSelection(selection, instanceId, model) })
+            updateSettings({
+              [settingKey]: pickModelSelection(selection, instanceId, model, targets.entries),
+            })
           }
         />
       </div>

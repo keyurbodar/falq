@@ -1,6 +1,6 @@
-import type { RuntimeSubagent } from "@falq/client-runtime/state/subagentRuntime";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { RuntimeSubagent } from "@t3tools/client-runtime/state/subagentRuntime";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { commands, page, userEvent } from "vite-plus/test/browser";

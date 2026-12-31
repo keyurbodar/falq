@@ -3,16 +3,16 @@
 import {
   RelayConnectionRegistration,
   RelayConnectionTarget,
-} from "@falq/client-runtime/connection";
-import { type EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { RelayClientEnvironmentRecord } from "@falq/contracts/relay";
-import { usageAccessPromptKey } from "@falq/client-runtime/state/usage-access";
+} from "@t3tools/client-runtime/connection";
+import { type EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { RelayClientEnvironmentRecord } from "@t3tools/contracts/relay";
+import { usageAccessPromptKey } from "@t3tools/client-runtime/state/usage-access";
 import {
   connectableWrappedEnvironments,
   deduplicateWrappedEnvironments,
   type EnvironmentWrappedStatus,
-} from "@falq/client-runtime/state/wrapped";
-import { WRAPPED_MIN_PROMPTS, type WrappedReport } from "@falq/shared/wrappedReport";
+} from "@t3tools/client-runtime/state/wrapped";
+import { WRAPPED_MIN_PROMPTS, type WrappedReport } from "@t3tools/shared/wrappedReport";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { type ReactNode, useEffect, useEffectEvent, useState } from "react";

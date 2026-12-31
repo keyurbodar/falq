@@ -13,16 +13,12 @@ export * as ConnectionOnboarding from "./onboarding.ts";
 export * from "./presentation.ts";
 export * as ProfileStore from "./profileStore.ts";
 export * from "./routes.ts";
-export { type RouteCheck, PrimaryConnectionTransport } from "./driver.ts";
+export { type RouteCheck } from "./driver.ts";
 export * as EnvironmentRegistry from "./registry.ts";
 // Flat so consumers' inferred types can name them.
 export { EnvironmentNotRegisteredError, PlatformEnvironmentRemovalError } from "./registry.ts";
 export * as EnvironmentSupervisor from "./supervisor.ts";
-export { falqLayerWithOptions, type FalqConnectionLayerOptions } from "./falqLayer.ts";
 export * as Wakeups from "./wakeups.ts";
-
-export * as ManagedRelay from "../relay/managedRelay.ts";
-export * from "../relay/managedRelaySession.ts";
 
 export { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
 // Flat so consumers' inferred command types can name it.

@@ -1,4 +1,4 @@
-import type { ServerSettings } from "@falq/contracts/settings";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import { mSource, msg, type M, type Msg } from "gt-i18n";
 
 /** Text settings mobile edits on a form of their own, saved to every selected environment. */

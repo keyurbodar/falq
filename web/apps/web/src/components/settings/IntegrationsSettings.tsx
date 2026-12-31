@@ -1,15 +1,15 @@
-import { managedCapabilityDenial } from "@falq/client-runtime/contract-labels";
+import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { DeviceHostUpdates } from "../device/DeviceHostUpdates";
 import { DeviceToolVersions } from "../device/DeviceToolVersions";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { DeviceSourcesSettings } from "./DeviceSourcesSettings";
-import { AuthSettingsWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   BrowserImportFailureReason,
   type BrowserImportSource,
-} from "@falq/contracts/browserImport";
+} from "@t3tools/contracts/browserImport";
 import {
   BROWSER_PROFILE_MAX_COUNT,
   BROWSER_PROFILE_NAME_MAX_LENGTH,
@@ -18,7 +18,7 @@ import {
   isBuiltInBrowserProfileId,
   resolveBrowserProfiles,
   type BrowserProfile,
-} from "@falq/contracts/browserProfile";
+} from "@t3tools/contracts/browserProfile";
 import {
   BROWSER_RECORDING_FRAME_RATES,
   DEFAULT_BROWSER_RECORDING_FRAME_RATE,
@@ -31,7 +31,7 @@ import {
   PREVIEW_ZOOM_LEVELS,
   type PreviewAppearancePreference,
   type PreviewViewportSetting,
-} from "@falq/contracts/preview";
+} from "@t3tools/contracts/preview";
 import {
   type BrowserLinkTarget,
   BrowserSearchEngine,
@@ -41,10 +41,10 @@ import {
   DEFAULT_BROWSER_SEARCH_ENGINE,
   DEFAULT_BROWSER_VIEWPORT,
   DEFAULT_SERVER_SETTINGS,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import { usePrimaryManagedPolicy } from "~/state/managedPolicy";
-import { isValidSearchUrlTemplate } from "@falq/shared/preview";
-import { PREVIEW_VIEWPORT_PRESETS } from "@falq/shared/previewViewport";
+import { isValidSearchUrlTemplate } from "@t3tools/shared/preview";
+import { PREVIEW_VIEWPORT_PRESETS } from "@t3tools/shared/previewViewport";
 import { MoreVertical, Plus as PlusIcon } from "lucide-react";
 import * as Schema from "effect/Schema";
 import { useRef, useState } from "react";
@@ -62,7 +62,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { formatEnvironmentQueryError } from "~/state/query";
 import { previewEnvironment } from "~/state/preview";
 import { useServerConfigs } from "~/state/entities";
-import { squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   AgentDeviceSetupStatus,
   DeviceHubSetupStatus,

@@ -1,22 +1,22 @@
-import type { McpServerName, McpServerProjectOverride } from "@falq/contracts/agentTools";
-import type { ProjectId } from "@falq/contracts/baseSchemas";
+import type { McpServerName, McpServerProjectOverride } from "@t3tools/contracts/agentTools";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
-} from "@falq/contracts/model";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+} from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
   ProviderInstanceId,
-} from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/providerInstance";
 import {
   isProviderAvailable,
   isProviderCheckoutInvestigationCapable,
   isProviderTextGenerationCapable,
   type ServerProvider,
-} from "@falq/contracts/server";
+} from "@t3tools/contracts/server";
 import {
   type ModelPreferences,
   type IdleCompactionMode,
@@ -30,7 +30,7 @@ import {
   ProjectSettingsOverrides,
   ServerSettings,
   withIdleCompaction,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";

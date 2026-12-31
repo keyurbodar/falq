@@ -1,24 +1,24 @@
 import { useMessages, msg } from "gt-react";
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
-import type { ThreadStructure } from "@falq/client-runtime/state/shell";
-import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
-import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   ProviderApprovalDecision,
   UserInputAttachments,
-} from "@falq/contracts/providerPolicy";
+} from "@t3tools/contracts/providerPolicy";
 import {
   type PendingThreadRequests,
   questionAnswerModel,
   seedUserInputDraftAnswers,
   userInputDraftKey,
-} from "@falq/client-runtime/state/thread-requests";
+} from "@t3tools/client-runtime/state/thread-requests";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import { useRef, useState, type RefObject, type SetStateAction } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -38,7 +38,7 @@ import {
   setPendingUserInputCustomAnswer,
   togglePendingUserInputOptionSelection,
   type PendingUserInputDraftAnswer,
-} from "@falq/client-runtime/state/pending-user-input";
+} from "@t3tools/client-runtime/state/pending-user-input";
 import {
   carryDisplacedCustomAnswerIntoPrompt,
   withdrawDisplacedCustomAnswerFromPrompt,

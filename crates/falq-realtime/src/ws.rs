@@ -456,9 +456,7 @@ async fn handle_effect_rpc_frame(
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
 
-            let parsed_method = rpc_tag.parse::<falq_types::RpcMethod>().ok();
-            let is_stream =
-                parsed_method.is_some_and(|m| m.is_stream()) || rpc_tag == "terminal.attach";
+            let is_stream = falq_wire::generated::is_ws_stream(&rpc_tag);
             tracing::info!(rpc_tag = %rpc_tag, is_stream, "ws effect-rpc request");
 
             let Some(dispatch) = rpc_dispatch else {
@@ -569,21 +567,7 @@ async fn handle_effect_rpc_frame(
                             }
                         }
                         Err(err) => {
-                            let tagged_err = match parsed_method {
-                                Some(m) => serde_json::to_value(
-                                    falq_wire::errors::RpcWireError::from_domain(m, &err),
-                                )
-                                .unwrap_or_else(|_| serde_json::json!({
-                                    "_tag": "ServerRpcError",
-                                    "code": err.to_wire_body(None).code,
-                                    "message": err.to_string(),
-                                })),
-                                None => serde_json::json!({
-                                    "_tag": "ServerRpcError",
-                                    "code": err.to_wire_body(None).code,
-                                    "message": err.to_string(),
-                                }),
-                            };
+                            let tagged_err = falq_wire::errors::tagged_error_json(&rpc_tag, &err);
                             let exit = serde_json::json!({
                                 "_tag": "Exit",
                                 "requestId": rid,

@@ -1,4 +1,4 @@
-import { type ThreadId, RunId } from "@falq/contracts/baseSchemas";
+import { type ThreadId, RunId } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ProviderThread,
@@ -6,8 +6,8 @@ import {
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   isOrchestrationV2WorkActive,
-} from "@falq/contracts/orchestrationV2";
-import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as Predicate from "effect/Predicate";
 
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";

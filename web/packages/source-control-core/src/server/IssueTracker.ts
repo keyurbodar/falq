@@ -26,7 +26,7 @@ import {
   type IssueViewerPermissions,
   type StandaloneIssueTrackerDescriptor,
   IssueTrackerKind as IssueTrackerKindSchema,
-} from "@falq/contracts/issue";
+} from "@t3tools/contracts/issue";
 import type { IssueLink } from "../shared/definition.ts";
 
 /**

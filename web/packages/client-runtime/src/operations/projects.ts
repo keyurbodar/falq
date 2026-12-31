@@ -1,28 +1,31 @@
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
-import type { CommandId, EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import { FilesystemBrowseError } from "@falq/contracts/filesystem";
-import type { ProjectMutation, ProjectTrackedFolder } from "@falq/contracts/project";
-import type { ServerConfig } from "@falq/contracts/server";
-import type { ServerSettings } from "@falq/contracts/settings";
+import type { CommandId, EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { FilesystemBrowseError } from "@t3tools/contracts/filesystem";
+import type { ProjectMutation, ProjectTrackedFolder } from "@t3tools/contracts/project";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import {
   type SourceControlDiscoveryResult,
   type SourceControlRepositoryInfo,
   SourceControlProviderKind,
-} from "@falq/contracts/sourceControl";
+} from "@t3tools/contracts/sourceControl";
 import {
   cloneUrlProtocol,
   cloneUrlRepositoryPath,
   isScpLikeCloneUrl,
   withoutScpQuery,
-} from "@falq/shared/cloneUrl";
+} from "@t3tools/shared/cloneUrl";
 import {
   isAbsolutePath,
   isExplicitRelativePath,
   isHostPath,
+  isNetworkPath,
   newProjectFolderName,
-} from "@falq/shared/path";
-import { parseUrl } from "@falq/shared/url";
-import { parseGitRemoteHost } from "@falq/source-control-core/shared/definition";
+  normalizeProjectPathForDispatch,
+  workspaceRelativeFilePath,
+} from "@t3tools/shared/path";
+import { parseUrl } from "@t3tools/shared/url";
+import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
 import * as Arr from "effect/Array";
 import * as Option from "effect/Option";
 import * as Order from "effect/Order";
@@ -226,10 +229,13 @@ function knownProviderKind(
 }
 
 export function normalizePastedCloneUrl(input: string, known?: KnownSourceControlHosts): string {
+  const typed = input.trim();
   // Commands with options, a target folder or a local path stay as typed.
-  const trimmed = input
-    .trim()
-    .replace(/^(?:git|gh\s+repo)\s+clone\s+(?=(?:https?:\/\/|ssh:\/\/|git@)[^\s"'&;|]+$)/, "");
+  const target = /^(?:git|gh\s+repo)\s+clone\s+([^-\s"'&;|][^\s"'&;|]*)$/.exec(typed)?.[1];
+  const trimmed =
+    target && (/^(?:https?|ssh|git):\/\//.test(target) || isScpLikeCloneUrl(target))
+      ? target
+      : typed;
   const shorthand = /^gh\s+repo\s+clone\s+(\S+)$/.exec(trimmed)?.[1] ?? trimmed;
   if (REPOSITORY_SHORTHAND.test(shorthand)) return defaultHostCloneUrl(shorthand) ?? trimmed;
   return (
@@ -331,12 +337,12 @@ export function getAddProjectInitialQuery(baseDirectory: string | null | undefin
  * so this is the `/`-separated folder the project opens at once cloned ("" when none).
  */
 export function projectSubdirectory(repositoryRoot: string | undefined, workspaceRoot: string) {
-  if (!repositoryRoot) return "";
-  const prefix = repositoryRoot.replace(/[\\/]+$/, "");
-  const rest = workspaceRoot.slice(prefix.length);
-  return workspaceRoot.startsWith(prefix) && /^[\\/]/.test(rest)
-    ? rest.slice(1).replaceAll("\\", "/")
-    : "";
+  // `workspaceRelativeFilePath` only folds case on a forward-slash UNC root when the path uses `\\`.
+  const project = normalizeProjectPathForDispatch(
+    isNetworkPath(workspaceRoot) ? `\\\\${workspaceRoot.slice(2)}` : workspaceRoot,
+  );
+  const relative = workspaceRelativeFilePath(project, repositoryRoot);
+  return relative === null || relative === "." ? "" : relative;
 }
 
 export function getCloneDirectoryName(repositoryOrRemoteUrl: string | null | undefined): string {

@@ -1,6 +1,6 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { SecretProviderId } from "@falq/contracts/secretReference";
-import type { SecretProviderConfig } from "@falq/contracts/settings";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SecretProviderId } from "@t3tools/contracts/secretReference";
+import type { SecretProviderConfig } from "@t3tools/contracts/settings";
 import { PlusIcon } from "lucide-react";
 import { useState } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -25,7 +25,7 @@ import { secretProviderUses } from "./SecretsSettings.logic";
 import {
   classifyProviderEnvironmentAccess,
   resolveRemoteOperateAccess,
-} from "@falq/client-runtime/provider-instance-settings";
+} from "@t3tools/client-runtime/provider-instance-settings";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { useSearchableSetting } from "./settingsSearch";

@@ -1,12 +1,12 @@
-import { EnvironmentRegistry } from "@falq/client-runtime/connection";
+import { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
 import {
   EnvironmentRpcSubscriptionObserver,
   request,
   type EnvironmentRpcSubscriptionObservation,
-} from "@falq/client-runtime/rpc";
-import type { BackgroundScope, ClientActivityReportInput } from "@falq/contracts/background";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { WS_METHODS } from "@falq/contracts/rpc";
+} from "@t3tools/client-runtime/rpc";
+import type { BackgroundScope, ClientActivityReportInput } from "@t3tools/contracts/background";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

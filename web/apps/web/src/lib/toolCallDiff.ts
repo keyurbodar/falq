@@ -1,147 +1,9 @@
-import type { OrchestrationV2TurnItem } from "@falq/contracts/orchestrationV2";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
 import { type M, mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";
 import { getRenderablePatch, resolveFileDiffPath } from "./diffRendering";
-import { bloodUnifiedDiff } from "./falqCompute";
-
-const MAX_FALLBACK_EDIT_LENGTH = 1_000;
-
-interface DiffOp {
-  readonly kind: " " | "-" | "+";
-  readonly line: string;
-  readonly noNewline: boolean;
-}
-
-function splitDiffLines(text: string): { lines: string[]; trailingNewline: boolean } {
-  if (text.length === 0) return { lines: [], trailingNewline: true };
-  const trailingNewline = text.endsWith("\n");
-  const lines = text.split("\n");
-  if (trailingNewline) lines.pop();
-  return { lines, trailingNewline };
-}
-
-/**
- * Compact Myers line diff used only while `falq-compute.wasm` is still compiling or unavailable
- * (e.g. Node unit tests). Matches `FILE_HEADERS_ONLY` unified diff output.
- */
-function fallbackUnifiedDiff(
-  oldFileName: string,
-  newFileName: string,
-  oldStr: string,
-  newStr: string,
-  context = 3,
-): string | null {
-  const oldSplit = splitDiffLines(oldStr);
-  const newSplit = splitDiffLines(newStr);
-  const a = oldSplit.lines;
-  const b = newSplit.lines;
-  const n = a.length;
-  const m = b.length;
-  const maxD = Math.min(n + m, MAX_FALLBACK_EDIT_LENGTH);
-  const offset = maxD;
-  const v = new Int32Array(2 * maxD + 1);
-  const trace: Int32Array[] = [];
-
-  let foundD = -1;
-  for (let d = 0; d <= maxD; d++) {
-    trace.push(v.slice());
-    for (let k = -d; k <= d; k += 2) {
-      let x =
-        k === -d || (k !== d && v[offset + k - 1]! < v[offset + k + 1]!)
-          ? v[offset + k + 1]!
-          : v[offset + k - 1]! + 1;
-      let y = x - k;
-      while (x < n && y < m && a[x] === b[y]) {
-        x++;
-        y++;
-      }
-      v[offset + k] = x;
-      if (x >= n && y >= m) {
-        foundD = d;
-        break;
-      }
-    }
-    if (foundD !== -1) break;
-  }
-  if (foundD <= 0) return null;
-
-  const ops: DiffOp[] = [];
-  let x = n;
-  let y = m;
-  for (let d = foundD; d > 0; d--) {
-    const prev = trace[d]!;
-    const k = x - y;
-    const prevK =
-      k === -d || (k !== d && prev[offset + k - 1]! < prev[offset + k + 1]!) ? k + 1 : k - 1;
-    const prevX = prev[offset + prevK]!;
-    const prevY = prevX - prevK;
-    while (x > prevX && y > prevY) {
-      x--;
-      y--;
-      ops.push({
-        kind: " ",
-        line: a[x]!,
-        noNewline: x === n - 1 && !oldSplit.trailingNewline && y === m - 1 && !newSplit.trailingNewline,
-      });
-    }
-    if (x === prevX) {
-      y--;
-      ops.push({ kind: "+", line: b[y]!, noNewline: y === m - 1 && !newSplit.trailingNewline });
-    } else {
-      x--;
-      ops.push({ kind: "-", line: a[x]!, noNewline: x === n - 1 && !oldSplit.trailingNewline });
-    }
-  }
-  while (x > 0 && y > 0) {
-    x--;
-    y--;
-    ops.push({ kind: " ", line: a[x]!, noNewline: false });
-  }
-  ops.reverse();
-
-  // Group changed ranges with surrounding context into unified hunks.
-  const ranges: Array<{ start: number; end: number }> = [];
-  for (let i = 0; i < ops.length; i++) {
-    if (ops[i]!.kind === " ") continue;
-    const start = Math.max(0, i - context);
-    const end = Math.min(ops.length, i + context + 1);
-    const last = ranges.at(-1);
-    if (last && start <= last.end) last.end = end;
-    else ranges.push({ start, end });
-  }
-  if (ranges.length === 0) return null;
-
-  const out = [`--- ${oldFileName}`, `+++ ${newFileName}`];
-  let oldLine = 1;
-  let newLine = 1;
-  let cursor = 0;
-  for (const range of ranges) {
-    while (cursor < range.start) {
-      const op = ops[cursor]!;
-      if (op.kind !== "+") oldLine++;
-      if (op.kind !== "-") newLine++;
-      cursor++;
-    }
-    let oldCount = 0;
-    let newCount = 0;
-    const body: string[] = [];
-    for (let i = range.start; i < range.end; i++) {
-      const op = ops[i]!;
-      if (op.kind !== "+") oldCount++;
-      if (op.kind !== "-") newCount++;
-      body.push(`${op.kind}${op.line}`);
-      if (op.noNewline) body.push("\\ No newline at end of file");
-    }
-    const oldStart = oldCount === 0 ? oldLine - 1 : oldLine;
-    const newStart = newCount === 0 ? newLine - 1 : newLine;
-    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`, ...body);
-    oldLine += oldCount;
-    newLine += newCount;
-    cursor = range.end;
-  }
-  return `${out.join("\n")}\n`;
-}
 
 type FileChange = Extract<OrchestrationV2TurnItem, { type: "file_change" }>;
 
@@ -287,11 +149,37 @@ function recordedText(value: string | undefined) {
   return { text: truncated ? value.slice(0, -suffix.length) : value, truncated };
 }
 
+type ToolCallDiffItem = Pick<FileChange, "diffStr" | "fileName" | "changes" | "oldStr" | "newStr"> &
+  Partial<Pick<FileChange, "status" | "operation">>;
+
+// Comparing a rewritten file can take tens of ms, and the panel asks again on each render.
+const toolCallDiffs = new WeakMap<
+  ToolCallDiffItem,
+  {
+    readonly workspaceRoot: string | undefined;
+    readonly resolve: MessageResolver;
+    readonly diff: ReturnType<typeof buildToolCallDiff>;
+  }
+>();
+
 export function toolCallDiff(
-  item: Pick<FileChange, "diffStr" | "fileName" | "changes" | "oldStr" | "newStr"> &
-    Partial<Pick<FileChange, "status" | "operation">>,
+  item: ToolCallDiffItem,
   workspaceRoot?: string,
   resolve: MessageResolver = mSource,
+) {
+  const known = toolCallDiffs.get(item);
+  if (known && known.workspaceRoot === workspaceRoot && known.resolve === resolve) {
+    return known.diff;
+  }
+  const diff = buildToolCallDiff(item, workspaceRoot, resolve);
+  toolCallDiffs.set(item, { workspaceRoot, resolve, diff });
+  return diff;
+}
+
+function buildToolCallDiff(
+  item: ToolCallDiffItem,
+  workspaceRoot: string | undefined,
+  resolve: MessageResolver,
 ) {
   const diff = recordedText(item.diffStr);
   const operation = item.changes?.[0]?.operation;
@@ -300,33 +188,24 @@ export function toolCallDiff(
   const after = recordedText(item.newStr ?? (operation === "add" ? emptyContent : undefined));
   const truncated = diff.truncated || before.truncated || after.truncated;
   const change = item.changes?.[0];
-  const beforeText = before.text;
-  const afterText = after.text;
-  const canComputeRecordedPatch =
+  const recordedPatch =
     !diff.text?.trim() &&
     !truncated &&
     item.status === "completed" &&
     (item.changes?.length ?? 0) <= 1 &&
-    beforeText !== undefined &&
-    afterText !== undefined &&
-    beforeText !== afterText;
-  const computedPatch =
-    canComputeRecordedPatch && beforeText !== undefined && afterText !== undefined
-      ? (bloodUnifiedDiff(
+    before.text !== undefined &&
+    after.text !== undefined &&
+    before.text !== after.text
+      ? structuredPatch(
           change?.oldPath ?? item.fileName,
           change?.path ?? item.fileName,
-          beforeText,
-          afterText,
-          3,
-        ) ??
-        fallbackUnifiedDiff(
-          change?.oldPath ?? item.fileName,
-          change?.path ?? item.fileName,
-          beforeText,
-          afterText,
-          3,
-        ))
-      : null;
+          before.text,
+          after.text,
+          undefined,
+          undefined,
+          { context: 3, maxEditLength: 1_000 },
+        )
+      : undefined;
   // A cut inside a later file's header leaves a section without a hunk, which parses as a nameless file.
   let diffText = diff.text;
   if (diff.truncated && diffText && (item.changes?.length ?? 0) > 1) {
@@ -338,8 +217,8 @@ export function toolCallDiff(
       diffText = diffText.slice(0, lastHeader + 1);
   }
   const patch =
-    computedPatch && computedPatch.includes("@@")
-      ? computedPatch
+    recordedPatch && recordedPatch.hunks.length > 0
+      ? formatPatch(recordedPatch, FILE_HEADERS_ONLY)
       : toolCallPatch(
           { ...item, ...(diffText === undefined ? {} : { diffStr: diffText }) },
           resolve,

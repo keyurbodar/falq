@@ -77,7 +77,3 @@ export function subscribeI18n(listener: () => void): () => void {
 export function getFormattingLocale(): string | undefined {
   return formattingLocale;
 }
-
-export function isLocaleReady(): boolean {
-  return started;
-}

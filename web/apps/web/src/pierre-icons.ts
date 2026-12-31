@@ -3,9 +3,9 @@ import {
   getBuiltInSpriteSheet,
   type FileTreeIcons,
 } from "@pierre/trees";
-import { T3_FILE_ICON_SPRITE, T3_PIERRE_ICONS } from "@falq/shared/fileTreeIcons";
-import { fileIconPathForMimeType } from "@falq/shared/mediaPreview";
-import { fileBasename } from "@falq/shared/path";
+import { T3_FILE_ICON_SPRITE, T3_PIERRE_ICONS } from "@t3tools/shared/fileTreeIcons";
+import { fileIconPathForMimeType } from "@t3tools/shared/mediaPreview";
+import { fileBasename } from "@t3tools/shared/path";
 
 import type { ContextChipAccentKind } from "~/lib/contextChipAccents";
 

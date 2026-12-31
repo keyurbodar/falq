@@ -1,20 +1,20 @@
-import { runAtomCommand } from "@falq/client-runtime/state/runtime";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { useAtomValue } from "@effect/atom-react";
 import {
   createTextGeneratorModelAtoms,
   textGeneratorBrand,
   textGeneratorDisplayName,
   textGeneratorModelsKey,
-} from "@falq/client-runtime/text-generators";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProvider, ServerProviderModel } from "@falq/contracts/server";
+} from "@t3tools/client-runtime/text-generators";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
 import type {
   ServerSettings,
   TextGeneratorConfig,
   TextGeneratorModel,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import { getMessages, useMessages } from "gt-react";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 

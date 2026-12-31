@@ -1,4 +1,4 @@
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useEffect, useRef } from "react";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -48,10 +48,5 @@ export function useThreadIntentPrefetch(threadRef: ScopedThreadRef) {
       if (release.current !== null) timer.current = setTimeout(stop, RELEASE_DELAY_MS);
     },
     onPointerDown: start,
-    onFocus: start,
-    onBlur: () => {
-      clearTimeout(timer.current);
-      if (release.current !== null) timer.current = setTimeout(stop, RELEASE_DELAY_MS);
-    },
   };
 }

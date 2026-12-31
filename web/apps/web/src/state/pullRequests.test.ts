@@ -1,15 +1,15 @@
-import { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type {
   PullRequestDetail,
   PullRequestListEntry,
   PullRequestListInput,
   PullRequestListResult,
   PullRequestSummary,
-} from "@falq/contracts/pullRequest";
-import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
+} from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { it as effectIt } from "@effect/vitest";
-import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
-import type { PullRequestAnswerHandlers } from "@falq/client-runtime/state/pull-requests";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { PullRequestAnswerHandlers } from "@t3tools/client-runtime/state/pull-requests";
 import * as Cause from "effect/Cause";
 import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
@@ -37,9 +37,9 @@ vi.mock("@effect/atom-react", async (importOriginal) => ({
   },
 }));
 vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: registry }));
-vi.mock("@falq/client-runtime/state/pull-requests", async (importOriginal) => {
+vi.mock("@t3tools/client-runtime/state/pull-requests", async (importOriginal) => {
   const actual =
-    await importOriginal<typeof import("@falq/client-runtime/state/pull-requests")>();
+    await importOriginal<typeof import("@t3tools/client-runtime/state/pull-requests")>();
   return {
     ...actual,
     createPullRequestEnvironmentAtoms: (
@@ -341,6 +341,7 @@ describe("pull request list answers across a reload", () => {
               description: null,
               url: null,
               required: true,
+              unreported: true,
             },
           ],
         },
@@ -424,7 +425,7 @@ describe("pull request list answers across a reload", () => {
           {
             ...openMergeRequest,
             ...row(number, observedAt),
-            checks: [build, lint],
+            checks: [build, { ...lint, unreported: true }],
           },
           registry,
         );

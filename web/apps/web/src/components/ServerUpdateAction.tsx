@@ -1,29 +1,31 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthEnvironmentMaintainScope,
   sessionGrantsScope,
   type AuthSessionState,
-} from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   ServerInstallation,
   ServerSelfUpdateCapability,
-} from "@falq/contracts/environment";
-import type { DesktopUpdateChannel } from "@falq/contracts/ipc";
-import { managedUpdatesDenial } from "@falq/client-runtime/contract-labels";
+} from "@t3tools/contracts/environment";
+import type { DesktopUpdateChannel } from "@t3tools/contracts/ipc";
+import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import { environmentSession } from "~/state/session";
 import {
+  refusedUpdateReason,
   serverUpdateFailureText,
+  splitMoreInfoLink,
   type ServerUpdateStage,
   type ServerUpdateState,
-} from "@falq/client-runtime/state/server";
+} from "@t3tools/client-runtime/state/server";
 import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import { CircleArrowUpIcon } from "lucide-react";
 import { type ComponentProps, useRef, useState } from "react";
 import { type M, mSource, msg, T, useGT, useMessages } from "gt-react";
@@ -31,7 +33,7 @@ import type { MessageResolver } from "../i18n/messages";
 
 import { requestConfirmDialog } from "~/confirmDialog";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
-import { serverEnvironment } from "~/state/server";
+import { serverEnvironment, updateOutdatedServer } from "~/state/server";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useServerConfigs } from "~/state/entities";
@@ -39,7 +41,7 @@ import { useManagedPolicy } from "~/state/managedPolicy";
 import { environmentPresentations } from "~/state/presentation";
 import { ManagedControl } from "./ManagedPolicy";
 import { manualServerUpdateCommand } from "~/versionSkew";
-import { crossesReleaseTrack } from "@falq/shared/cliRelease";
+import { crossesReleaseTrack } from "@t3tools/shared/cliRelease";
 import { Button } from "./ui/button";
 import { toastManager } from "./ui/toast";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
@@ -94,6 +96,39 @@ function CrossTrackNote() {
 
 function updateFailureMessage(error: unknown, m: M): string {
   return thrownErrorMessage(error, m) ?? m(msg("Server update failed."));
+}
+
+/** Renders a server update error, turning a trailing `More info: https://...` into a link. */
+export function ServerUpdateErrorText({ message }: { readonly message: string }) {
+  const { text, moreInfoUrl } = splitMoreInfoLink(message);
+  return (
+    <>
+      {text}
+      {moreInfoUrl ? (
+        <>
+          {" "}
+          <a
+            href={moreInfoUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="underline underline-offset-2 hover:text-foreground"
+          >
+            <T>More info</T>
+          </a>
+        </>
+      ) : null}
+    </>
+  );
+}
+
+function serverUpdateErrorToast(title: string, message: string) {
+  const { moreInfoUrl } = splitMoreInfoLink(message);
+  return {
+    type: "error" as const,
+    title,
+    description: moreInfoUrl ? <ServerUpdateErrorText message={message} /> : message,
+    ...(moreInfoUrl ? { data: { copyText: message } } : {}),
+  };
 }
 
 export interface ServerUpdateTarget {
@@ -161,11 +196,7 @@ export function useServerUpdate() {
       if (isAtomCommandInterrupted(result)) return { status: "skipped" };
       const message = updateFailureMessage(squashAtomCommandFailure(result), m);
       if (!quiet) {
-        toastManager.add({
-          type: "error",
-          title: m(msg`${{ serverLabel }} update failed`),
-          description: message,
-        });
+        toastManager.add(serverUpdateErrorToast(m(msg`${{ serverLabel }} update failed`), message));
       }
       return { status: "failed", message };
     }
@@ -204,6 +235,7 @@ export function ServerUpdatesAction({
       (target.selfUpdate !== "desktop-managed" || target.desktopAppUpdate) &&
       managedUpdatesDenial(serverConfigs.get(target.environmentId)?.managedPolicy, messages) ===
         undefined &&
+      refusedUpdateReason(serverConfigs.get(target.environmentId), target.targetVersion) === null &&
       !refusedCrossing(target, serverConfigs.get(target.environmentId)?.environment.serverVersion),
   );
   const handleUpdate = async () => {
@@ -218,7 +250,7 @@ export function ServerUpdatesAction({
       if (desktopTargets.length > 0) {
         const confirmed =
           (await requestConfirmDialog(
-            gt`Update the Falq desktop apps on ${{ servers: desktopTargets.map((target) => target.serverLabel).join(", ") }}? They will close and relaunch on those machines.`,
+            gt`Update the T3 Code desktop apps on ${{ servers: desktopTargets.map((target) => target.serverLabel).join(", ") }}? They will close and relaunch on those machines.`,
             { initialFocus: "confirm" },
           )) ?? true;
         if (!confirmed) return;
@@ -255,15 +287,24 @@ export function ServerUpdateProgress({
 }) {
   const messages = useMessages();
   if (state.status === "failed") {
+    const { text, moreInfoUrl } = splitMoreInfoLink(serverUpdateFailureText(state, messages));
     return (
       <div className="mt-1 flex min-w-0 items-center gap-2 text-xs text-destructive" role="alert">
         <span className="size-1.5 shrink-0 rounded-full bg-destructive" aria-hidden="true" />
         <SharedTooltipTrigger
-          render={
-            <span className="min-w-0 truncate">{serverUpdateFailureText(state, messages)}</span>
-          }
-          label={serverUpdateFailureText(state, messages)}
+          render={<span className="min-w-0 truncate">{text}</span>}
+          label={text}
         />
+        {moreInfoUrl ? (
+          <a
+            href={moreInfoUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="shrink-0 underline underline-offset-2"
+          >
+            <T>More info</T>
+          </a>
+        ) : null}
       </div>
     );
   }
@@ -293,7 +334,9 @@ export function ServerUpdateAction({
   const gt = useGT();
   const messages = useMessages();
   const isDesktopAppUpdate = selfUpdate === "desktop-managed";
-  const serverVersion = useServerConfigs().get(environmentId)?.environment.serverVersion;
+  const serverConfig = useServerConfigs().get(environmentId);
+  const serverVersion = serverConfig?.environment.serverVersion;
+  const refusal = refusedUpdateReason(serverConfig, targetVersion);
   const sessionStateAtom = environmentSession.sessionStateAtom(environmentId);
   const canUpdate = useAtomValue(sessionStateAtom, canUpdateServer);
   const updatesDenial = managedUpdatesDenial(useManagedPolicy(environmentId), messages);
@@ -340,7 +383,7 @@ export function ServerUpdateAction({
     if (isDesktopAppUpdate) {
       const confirmed =
         (await requestConfirmDialog(
-          gt`Update the Falq desktop app that runs the ${{ serverLabel }}? It will close and relaunch on that machine.`,
+          gt`Update the T3 Code desktop app that runs the ${{ serverLabel }}? It will close and relaunch on that machine.`,
           { initialFocus: "confirm" },
         )) ?? true;
       if (!confirmed) {
@@ -366,6 +409,21 @@ export function ServerUpdateAction({
       </ManagedControl>
     ) : (
       <span className="text-muted-foreground text-xs">{updatesDenial}</span>
+    );
+  }
+
+  if (refusal !== null) {
+    const { text } = splitMoreInfoLink(refusal);
+    return appearance === "icon" ? (
+      <ManagedControl reason={text}>
+        <Button size="icon-xs" variant="ghost-muted" aria-label={text} disabled>
+          <CircleArrowUpIcon className="size-3.5" />
+        </Button>
+      </ManagedControl>
+    ) : (
+      <span className="text-muted-foreground text-xs">
+        <ServerUpdateErrorText message={refusal} />
+      </span>
     );
   }
 
@@ -423,6 +481,62 @@ export function ServerUpdateAction({
       onClick={onClick}
     >
       {actionLabel}
+    </Button>
+  );
+}
+
+/** Read the host descriptor's version because the host never delivers server config. */
+export function OutdatedServerUpdateAction({
+  environmentId,
+  serverLabel,
+  fromVersion,
+  targetVersion,
+  switchedOn,
+  label,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly serverLabel: string;
+  readonly fromVersion: string | undefined;
+  readonly targetVersion: string;
+  readonly switchedOn: boolean;
+  readonly label?: string;
+}) {
+  const m = useMessages();
+  const gt = useGT();
+  const update = useAtomCommand(updateOutdatedServer, { reportFailure: false });
+  const handleUpdate = async () => {
+    if (pendingUpdateEnvironmentIds.has(environmentId)) return;
+    pendingUpdateEnvironmentIds.add(environmentId);
+    const result = await update({
+      environmentId,
+      input: { targetVersion },
+      ...(fromVersion === undefined ? {} : { fromVersion }),
+    });
+    pendingUpdateEnvironmentIds.delete(environmentId);
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) return;
+      toastManager.add(
+        serverUpdateErrorToast(
+          m(msg`${{ serverLabel }} update failed`),
+          updateFailureMessage(squashAtomCommandFailure(result), m),
+        ),
+      );
+      return;
+    }
+    toastManager.add({
+      type: "success",
+      title: m(msg`${{ serverLabel }} updated`),
+      ...(switchedOn
+        ? { description: m(msg`Reconnected on t3@${{ version: result.value.targetVersion }}.`) }
+        : {}),
+    });
+  };
+  if (fromVersion !== undefined && crossesReleaseTrack(fromVersion, targetVersion)) {
+    return <CrossTrackNote />;
+  }
+  return (
+    <Button size="xs" variant="outline" onClick={() => void handleUpdate()}>
+      {label ?? gt({ context: "verb, updates the server" })`Update`}
     </Button>
   );
 }

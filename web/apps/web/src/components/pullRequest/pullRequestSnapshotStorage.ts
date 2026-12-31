@@ -1,5 +1,5 @@
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
-import { PullRequestDetail } from "@falq/contracts/pullRequest";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { PullRequestDetail } from "@t3tools/contracts/pullRequest";
 import * as Schema from "effect/Schema";
 
 export const UNDATED_PULL_REQUEST_UPDATED_AT = "1970-01-01T00:00:00.000Z";

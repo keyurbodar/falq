@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { SecretProviderId } from "@falq/contracts/secretReference";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
 
 import {
   editProviderEnvironmentVariable,

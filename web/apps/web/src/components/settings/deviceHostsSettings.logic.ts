@@ -1,8 +1,8 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { SshDeviceHostConfig } from "@falq/contracts/device";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SshDeviceHostConfig } from "@t3tools/contracts/device";
 import { msg } from "gt-react";
 
-import { translatableError } from "@falq/client-runtime/errors";
+import { translatableError } from "@t3tools/client-runtime/errors";
 
 export interface DeviceHostEnvironment {
   readonly environmentId: EnvironmentId;

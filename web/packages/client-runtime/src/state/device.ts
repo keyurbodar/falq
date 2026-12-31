@@ -1,5 +1,5 @@
-import type { DeviceSummary, DeviceToolVersions } from "@falq/contracts/device";
-import { WS_METHODS } from "@falq/contracts/rpc";
+import type { DeviceSummary, DeviceToolVersions } from "@t3tools/contracts/device";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Atom from "effect/reactivity/Atom";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";

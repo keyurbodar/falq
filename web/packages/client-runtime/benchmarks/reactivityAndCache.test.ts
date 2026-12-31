@@ -4,7 +4,7 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2ShellStreamItem,
@@ -14,8 +14,8 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import type { ServerConfigStreamEvent } from "@falq/contracts/server";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ServerConfigStreamEvent } from "@t3tools/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";

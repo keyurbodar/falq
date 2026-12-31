@@ -1,5 +1,5 @@
-import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@falq/contracts/chatAttachment";
-import { expandAssistantCitationsForProvider } from "@falq/shared/assistantCitations";
+import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
+import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { mSource, getLocale, msg, plural, part } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";

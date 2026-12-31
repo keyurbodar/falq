@@ -1,10 +1,10 @@
-import type { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
   OrchestrationV2ThreadShellPatch,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import { sameData } from "./sameData.ts";
 
 export function sameThreadPullRequests(

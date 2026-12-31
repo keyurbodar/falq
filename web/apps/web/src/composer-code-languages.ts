@@ -1,4 +1,4 @@
-import { foldSearchText } from "@falq/shared/path";
+import { foldSearchText } from "@t3tools/shared/path";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "./i18n/messages";

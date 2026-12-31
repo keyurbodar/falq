@@ -1,8 +1,8 @@
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationGetFullThreadDiffResult,
   OrchestrationGetTurnDiffResult,
-} from "@falq/contracts/checkpointDiff";
+} from "@t3tools/contracts/checkpointDiff";
 
 export type CheckpointDiffResult =
   | OrchestrationGetTurnDiffResult

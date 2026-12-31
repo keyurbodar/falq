@@ -1,8 +1,9 @@
 import { T, useGT } from "gt-react";
-import { useState } from "react";
-import { AuthSourceControlWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { AuthSourceControlWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 import { cn } from "~/lib/utils";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
@@ -48,6 +49,7 @@ export function PullRequestMarkdownEditor({
   const gt = useGT();
   const canWriteSourceControl = useEnvironmentScope(environmentId, AuthSourceControlWriteScope);
   const [draft, setDraft] = useState(value);
+  const textarea = useRef<HTMLTextAreaElement>(null);
   const [preview, setPreview] = useState(false);
   const [seed, setSeed] = useState(value);
   if (seed !== value) {
@@ -87,7 +89,11 @@ export function PullRequestMarkdownEditor({
         disabled={saving}
         onValueChange={(next) => {
           const mode = next[0];
-          if (mode === "write" || mode === "preview") setPreview(mode === "preview");
+          if (mode === "preview") setPreview(true);
+          if (mode === "write") {
+            flushSync(() => setPreview(false));
+            textarea.current?.focus();
+          }
         }}
       >
         <Toggle value="write">
@@ -112,8 +118,11 @@ export function PullRequestMarkdownEditor({
             />
           )}
         </div>
-      ) : (
+      ) : null}
+      {/* Keep the selection and native undo stack while previewing. */}
+      <div hidden={preview}>
         <PullRequestMarkdownTextarea
+          ref={textarea}
           autoFocus
           disabled={saving}
           completionScope={completionScope}
@@ -126,7 +135,7 @@ export function PullRequestMarkdownEditor({
             onDraftChange?.(next);
           }}
         />
-      )}
+      </div>
       <div className="flex justify-end gap-2">
         <Button size="xs" variant="ghost" disabled={saving} onClick={onCancel}>
           <T>Cancel</T>

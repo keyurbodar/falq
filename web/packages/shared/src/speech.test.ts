@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
   SPEECH_MAX_OPTIONS_BYTES,
-} from "@falq/contracts/speech";
+} from "@t3tools/contracts/speech";
 
 import {
   chooseSetupSpeechModel,
@@ -92,7 +92,7 @@ describe("resolveSpeechVocabulary", () => {
       project: [{ term: "effect", aliases: ["a fact"] }],
       hints: ["  T3   Code ", "word1", "", "x".repeat(51), "t3 code"],
     });
-    expect(resolved.speechHints).toEqual(["Falq"]);
+    expect(resolved.speechHints).toEqual(["T3 Code"]);
     expect(resolved.speechCustomWords).toHaveLength(100);
     expect(resolved.speechCustomWords.slice(0, 2)).toEqual([
       { term: "effect", aliases: ["a fact"] },

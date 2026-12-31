@@ -1,11 +1,11 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { PROVIDER_DISPLAY_NAMES } from "@falq/contracts/model";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import {
   defaultInstanceIdForDriver,
   type ProviderDriverKind,
   type ProviderInstanceId,
-} from "@falq/contracts/providerInstance";
-import type { ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { type M, mSource, msg, part, plural } from "gt-i18n";
 
 import { thrownErrorMessage } from "./errors/translatable.ts";
@@ -91,7 +91,7 @@ function hasOneClickUpdateProviderCandidate(
     return false;
   }
 
-  // A null command is an installer Falq runs itself, such as a managed runtime.
+  // A null command is an installer T3 Code runs itself, such as a managed runtime.
   const updateCommands = new Set<string | null>();
   for (const provider of driverProviders) {
     if (!isProviderUpdateCandidate(provider)) {
@@ -116,7 +116,7 @@ export function canOneClickUpdateProviderCandidate(
   );
 }
 
-/** What "Update all" updates on one environment: each driver once, where Falq can do it itself. */
+/** What "Update all" updates on one environment: each driver once, where T3 Code can do it itself. */
 export const providerUpdateTargets = (
   providers: ReadonlyArray<ServerProvider>,
 ): ReadonlyArray<ProviderUpdateCandidate> =>
@@ -264,7 +264,7 @@ export const providerUpdateMachines = (
     return candidates.length === 0 ? [] : [{ environmentId, label, candidates }];
   });
 
-/** Names the providers Falq could update here, but whose latest version it could not look up. */
+/** Names the providers T3 Code could update here, but whose latest version it could not look up. */
 export const uncheckedProviderNames = (providers: ReadonlyArray<ServerProvider>): string => {
   const names = providers
     .filter(

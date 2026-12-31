@@ -1,8 +1,8 @@
-import { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import { scopeThreadRef } from "@falq/client-runtime/environment";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { describe, expect, it } from "vite-plus/test";
 import type { ComposerThreadDraftState } from "../../composerDraftStore";
-import { threadContextRecord } from "@falq/shared/composerContextReferences";
+import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import {
   composerDraftContentChanged,
   environmentsReadingEveryThread,

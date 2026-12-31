@@ -5,7 +5,7 @@ import {
   decodeFilePreviewText,
   FILE_TEXT_PREVIEW_MAX_BYTES,
   isFilePreviewDecodeError,
-} from "@falq/shared/filePreview";
+} from "@t3tools/shared/filePreview";
 
 export function filePreviewResponseSize(
   response: Pick<Response, "ok" | "status" | "headers">,
@@ -158,4 +158,12 @@ export async function readFilePreviewResponse(
     offset += chunk.length;
   }
   return decodeFilePreviewText(bytes);
+}
+
+/** Tracks a monotonic revision for source text so same-length edits still invalidate caches. */
+export function advanceSourceContentsRevision(
+  current: { readonly contents: string; readonly revision: number },
+  contents: string,
+) {
+  return current.contents === contents ? current : { contents, revision: current.revision + 1 };
 }

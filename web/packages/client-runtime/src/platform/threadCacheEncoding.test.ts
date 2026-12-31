@@ -7,12 +7,12 @@ import {
   NodeId,
   ThreadId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import { ProviderDriverKind } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

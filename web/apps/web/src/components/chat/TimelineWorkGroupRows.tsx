@@ -1,24 +1,25 @@
+import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
 import {
   type WorkEntryIconName,
   toolGroupSummaryIconName,
   workEntryIconName,
-} from "@falq/client-runtime/work-log/entry-icon";
+} from "@t3tools/client-runtime/work-log/entry-icon";
 import { WorkLogButton, WorkLogList, WorkLogRow } from "./WorkLog";
-import type { ToolActivityIcon } from "@falq/contracts/providerRuntime";
-import type { WorktreeSetupSnapshot } from "@falq/contracts/worktreeSetup";
+import type { ToolActivityIcon } from "@t3tools/contracts/providerRuntime";
+import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
 import {
   liveThoughtLine,
   resolveViewedImageAsset,
   workEntriesViewedImagePaths,
-} from "@falq/client-runtime/work-log/presentation";
-import { resolveWorkGroupScrollAnchor } from "@falq/client-runtime/work-log/scroll-anchor";
+} from "@t3tools/client-runtime/work-log/presentation";
+import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/scroll-anchor";
 import { useAssetUrls } from "~/assets/assetUrls";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { observeResize } from "~/lib/observeResize";
 import { tickTextContent } from "~/lib/tickTextContent";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { T, useGT, useMessages, plural, part } from "gt-react";
-import { lazy, memo, Suspense, use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { memo, use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { workEntryDisplayIndicatesToolFailure } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
@@ -31,23 +32,18 @@ import {
   liveWorkEntryLabel,
   resolveWorkGroupScrollIndex,
   shouldFollowWorkGroupAppend,
+  timelineRowSpanIndices,
   workEntryIsVisibleInGroup,
   type MessagesTimelineRow,
 } from "./MessagesTimeline.logic";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Spinner } from "../ui/spinner";
-const LazyWorktreeSetupCard = lazy(() =>
-  import("./WorktreeSetupCard").then((mod) => ({ default: mod.WorktreeSetupCard })),
-);
-const LazyTimelinePendingApprovalRow = lazy(() =>
-  import("./TimelinePendingApprovalRow").then((mod) => ({
-    default: mod.TimelinePendingApprovalRow,
-  })),
-);
+import { WorktreeSetupCard } from "./WorktreeSetupCard";
 import { cn } from "~/lib/utils";
 import { textDirection, type TextDirection } from "~/textDirection";
-import { type TimestampFormat } from "@falq/contracts/settings";
+import { type TimestampFormat } from "@t3tools/contracts/settings";
 import {
+  SelectedTimelineRowIdsCtx,
   TimelineRowCtx,
   TimelineRowActivityCtx,
   WorkGroupViewCtx,
@@ -76,7 +72,6 @@ import {
 } from "./TimelineWorkEntryRow.logic";
 import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
 import { useMcpServerIcon } from "./McpServerIconsContext";
-import { RunLineOutlet } from "~/plugins/chatOutlets";
 
 export const WorkGroupSection = memo(function WorkGroupSection({
   anchorKey,
@@ -114,20 +109,13 @@ export const WorkGroupSection = memo(function WorkGroupSection({
   return (
     <section aria-label={gt`Activity`}>
       {nonEmptyEntries.map((workEntry) => (
-        <RunLineOutlet
+        <SimpleWorkEntryRow
           key={workEntry.id}
-          runId={anchorKey}
-          lineId={workEntry.id}
-          kind={workEntry.itemType ?? "tool"}
-          text={workEntry.label ?? ""}
-        >
-          <SimpleWorkEntryRow
-            workEntry={workEntry}
-            workspaceRoot={workspaceRoot}
-            displayLabel={displayLabel}
-            groupAnchorKey={anchorKey}
-          />
-        </RunLineOutlet>
+          workEntry={workEntry}
+          workspaceRoot={workspaceRoot}
+          displayLabel={displayLabel}
+          groupAnchorKey={anchorKey}
+        />
       ))}
     </section>
   );
@@ -213,6 +201,12 @@ function ExpandedWorkGroupEntries({
     resolveWorkGroupScrollIndex(entries, viewState.scrollPositions.get(anchorKey)),
   );
   const [restoringPosition, setRestoringPosition] = useState(initialScrollIndex !== undefined);
+  const alwaysRenderIndices = [
+    // Measure the restored row even when an intra-row offset puts its
+    // estimated bounds outside the list's small bootstrap render window.
+    ...(restoringPosition && initialScrollIndex ? [initialScrollIndex.index] : []),
+    ...timelineRowSpanIndices(entries, use(SelectedTimelineRowIdsCtx)),
+  ];
   const listRef = useRef<LegendListRef>(null);
   const [expandedContentHeight, setExpandedContentHeight] = useState(0);
   const [fades, setFades] = useState({ top: false, bottom: false, viewportHeight: 0 });
@@ -344,10 +338,8 @@ function ExpandedWorkGroupEntries({
             appendState.follow ? { animated: false, on: { dataChange: true } } : false
           }
           maintainScrollAtEndThreshold={1 / Math.max(1, fades.viewportHeight)}
-          // Measure the restored row even when an intra-row offset puts its
-          // estimated bounds outside the list's small bootstrap render window.
-          {...(restoringPosition && initialScrollIndex
-            ? { alwaysRender: { indices: [initialScrollIndex.index] } }
+          {...(alwaysRenderIndices.length > 0
+            ? { alwaysRender: { indices: alwaysRenderIndices } }
             : {})}
           maintainVisibleContentPosition
           onLoad={handleLoad}
@@ -357,6 +349,7 @@ function ExpandedWorkGroupEntries({
           tabIndex={0}
           role="region"
           aria-label={gt`Tool calls`}
+          aria-keyshortcuts="Space Shift+Space"
           data-tool-group-scroll
           style={{
             maxHeight: `calc(min(18rem, 50dvh) + ${expandedContentHeight}px + var(${workGroupOverflowAllowanceVar}, 0px))`,
@@ -488,16 +481,14 @@ function BackgroundWorktreeSetupChip({ snapshot }: { snapshot: WorktreeSetupSnap
         </span>
       </PopoverTrigger>
       <PopoverPopup side="bottom" align="end" width="lg" padding="compact">
-        <Suspense fallback={null}>
-          <LazyWorktreeSetupCard
-            environmentId={ctx.activeThreadEnvironmentId}
-            snapshot={snapshot}
-            embedded
-            onCancel={null}
-            onWorkLocally={null}
-            onOpenTerminal={onOpenTerminal}
-          />
-        </Suspense>
+        <WorktreeSetupCard
+          environmentId={ctx.activeThreadEnvironmentId}
+          snapshot={snapshot}
+          embedded
+          onCancel={null}
+          onWorkLocally={null}
+          onOpenTerminal={onOpenTerminal}
+        />
       </PopoverPopup>
     </Popover>
   );
@@ -723,13 +714,7 @@ export function LiveWorkEntryTimelineRow({
   const item = row.entry.projectedItem?.item;
   const pendingApproval =
     item?.type === "approval_request" ? ctx.pendingApprovals.get(item.requestId) : undefined;
-  if (pendingApproval) {
-    return (
-      <Suspense fallback={null}>
-        <LazyTimelinePendingApprovalRow approval={pendingApproval} />
-      </Suspense>
-    );
-  }
+  if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
 
   const failed = workEntryDisplayIndicatesToolFailure(row.entry);
   const thoughtLine =

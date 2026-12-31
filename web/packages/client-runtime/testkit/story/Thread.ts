@@ -5,7 +5,7 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2GetTurnItemResult,
@@ -19,7 +19,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem as OrchestrationV2ThreadStreamItemType,
   type OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import { expect } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

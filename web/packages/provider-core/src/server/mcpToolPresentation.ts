@@ -1,8 +1,8 @@
-import type { ToolActivityIcon, ToolActivitySource } from "@falq/contracts/providerRuntime";
+import type { ToolActivityIcon, ToolActivitySource } from "@t3tools/contracts/providerRuntime";
 import {
   isT3McpServerName,
   resolveT3McpToolDefinition,
-} from "@falq/shared/t3McpToolPresentation";
+} from "@t3tools/shared/t3McpToolPresentation";
 
 export function normalizeMcpText(value: unknown, maxLength = 160): string | undefined {
   if (typeof value !== "string") return undefined;

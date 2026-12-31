@@ -6,14 +6,14 @@ import {
   withPullRequestDiffFold,
   type FileDiffFoldChoices,
   type PullRequestDiffFolds,
-} from "@falq/client-runtime/pull-request-diff-fold";
+} from "@t3tools/client-runtime/pull-request-diff-fold";
 import {
   parsePullRequestAnchor,
   pullRequestDiffPathMatches,
   pullRequestLinkCommit,
   resolvePullRequestAnchorRange,
-} from "@falq/shared/pullRequestAnchor";
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
+} from "@t3tools/shared/pullRequestAnchor";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { textDirection } from "~/textDirection";
 import type {
   CodeViewItem,
@@ -22,9 +22,9 @@ import type {
   SelectedLineRange,
 } from "@pierre/diffs";
 import type { CodeViewAnnotationArgs, CodeViewDiffItem, CodeViewHandle } from "@pierre/diffs/react";
-import { SOURCE_CONTROL_MEDIA_ASSET } from "@falq/contracts/assets";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import { SOURCE_CONTROL_MEDIA_ASSET } from "@t3tools/contracts/assets";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   PullRequestDetailView,
   PullRequestDiffSide,
@@ -34,7 +34,7 @@ import type {
   PullRequestReviewPosition,
   PullRequestReviewThread,
   PullRequestThreadCommentsResult,
-} from "@falq/contracts/pullRequest";
+} from "@t3tools/contracts/pullRequest";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -83,13 +83,13 @@ import {
 import {
   canEditPullRequestComment,
   canResolvePullRequestThread,
-} from "@falq/client-runtime/pull-request-editing";
-import { fileDiffRows } from "@falq/client-runtime/review-guide-tour";
-import { isTestChangedFile } from "@falq/shared/changedFileKind";
-import { orderDiffFilesForReview } from "@falq/client-runtime/diff-file-order";
-import { orderByTime } from "@falq/client-runtime/time-order";
-import { withheldDiffFile } from "@falq/client-runtime/withheld-diff-file";
-import { isWorkspaceImagePreviewPath } from "@falq/shared/mediaPreview";
+} from "@t3tools/client-runtime/pull-request-editing";
+import { fileDiffRows } from "@t3tools/client-runtime/review-guide-tour";
+import { isTestChangedFile } from "@t3tools/shared/changedFileKind";
+import { orderDiffFilesForReview } from "@t3tools/client-runtime/diff-file-order";
+import { orderByTime } from "@t3tools/client-runtime/time-order";
+import { withheldDiffFile } from "@t3tools/client-runtime/withheld-diff-file";
+import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import {
   buildFileDiffContentVersion,
   buildFileDiffIdentityKey,
@@ -156,7 +156,7 @@ import { getFileViewedRange, isLineInFileDiff } from "./pullRequestDiff.logic";
 import { PullRequestDiffStat, PullRequestMetaLine } from "./pullRequestPresentation";
 import { PullRequestDiffUnavailableState } from "./PullRequestDiffUnavailableState";
 import { usePullRequestFilesViewed } from "./usePullRequestFilesViewed";
-import { hasCutLines } from "@falq/shared/diffCutLines";
+import { hasCutLines } from "@t3tools/shared/diffCutLines";
 import pullRequestCodeTabCss from "./pullRequestCodeTab.css?inline";
 import { markCutLineNotes } from "./cutLineNotes";
 import {

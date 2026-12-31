@@ -1,7 +1,7 @@
 import type {
   ResourceTelemetryProcess,
   ResourceTelemetrySourceStatus,
-} from "@falq/contracts/resourceTelemetry";
+} from "@t3tools/contracts/resourceTelemetry";
 import { mSource, msg, plural, part } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";

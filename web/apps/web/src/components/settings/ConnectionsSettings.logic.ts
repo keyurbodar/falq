@@ -1,21 +1,22 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import type { TimestampFormat } from "@falq/contracts/settings";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { mSource, msg } from "gt-react";
 
-import { getPairingTokenFromUrl } from "@falq/shared/remote";
+import { getPairingTokenFromUrl } from "@t3tools/shared/remote";
 import { readHostedPairingRequest } from "../../hostedPairing";
 import type { MessageResolver } from "../../i18n/messages";
+import { ipcErrorMessage } from "../../lib/ipcError";
 import { formatDateTimeTimestamp } from "../../timestampFormat";
-import type { AuthClientMetadata, ServerAuthPolicy } from "@falq/contracts/auth";
+import type { AuthClientMetadata, ServerAuthPolicy } from "@t3tools/contracts/auth";
 import type {
   DesktopBridge,
   DesktopServerExposureState,
   DesktopSshEnvironmentTarget,
   DesktopUpdateState,
   DesktopWslState,
-} from "@falq/contracts/ipc";
-import type { AdvertisedEndpoint } from "@falq/contracts/remoteAccess";
-import type { ServerDirectEndpoint } from "@falq/contracts/server";
+} from "@t3tools/contracts/ipc";
+import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
+import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
 import {
   getDesktopUpdateDownloadedVersion,
   resolveDesktopUpdateButtonAction,
@@ -246,12 +247,7 @@ export function formatDesktopSshConnectionError(
   const fallback = resolve(msg("Failed to connect SSH host."));
   const rawMessage =
     error instanceof Error ? (thrownErrorMessage(error, resolve) ?? error.message) : fallback;
-  const withoutIpcPrefix = rawMessage.replace(
-    /^Error invoking remote method 'desktop:ensure-ssh-environment':\s*/u,
-    "",
-  );
-  const withoutTaggedErrorPrefix = withoutIpcPrefix.replace(/^Ssh[A-Za-z]+Error:\s*/u, "");
-  return withoutTaggedErrorPrefix.trim() || fallback;
+  return ipcErrorMessage(rawMessage).trim() || fallback;
 }
 
 /** A loopback server advertises a direct endpoint only once its Tailscale Serve URL answers. */

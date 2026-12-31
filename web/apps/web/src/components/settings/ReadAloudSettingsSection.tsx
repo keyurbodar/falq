@@ -1,6 +1,6 @@
-import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
-import { speechLanguageLabel } from "@falq/client-runtime/speech-model-search";
+import { speechLanguageLabel } from "@t3tools/client-runtime/speech-model-search";
 import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { plural, part, T, useGT, useLocale, Var } from "gt-react";
 import * as Option from "effect/Option";
@@ -14,10 +14,10 @@ import {
   linkSpeechSynthesisModels,
   removeSpeechSynthesisModel,
   speechModelDownloadErrorDetail,
-} from "@falq/client-runtime/voice-input";
-import type { PreparedConnection } from "@falq/client-runtime/connection";
-import { AuthFilesystemReadScope, AuthSettingsWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/client-runtime/voice-input";
+import type { PreparedConnection } from "@t3tools/client-runtime/connection";
+import { AuthFilesystemReadScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   CloudSpeechSynthesisProvider,
   READ_ALOUD_LABELS,
@@ -28,9 +28,9 @@ import {
   type SpeechSynthesisCatalog,
   type SpeechSynthesisModelInstall,
   type SpeechSynthesisProvider,
-} from "@falq/contracts/readAloud";
-import { CLOUD_SPEECH_PROVIDER_NAMES } from "@falq/contracts/speech";
-import { foldSearchText } from "@falq/shared/path";
+} from "@t3tools/contracts/readAloud";
+import { CLOUD_SPEECH_PROVIDER_NAMES } from "@t3tools/contracts/speech";
+import { foldSearchText } from "@t3tools/shared/path";
 import {
   getClientSettings,
   useClientSettings,

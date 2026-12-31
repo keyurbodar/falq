@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import type { AuthSessionState } from "@falq/contracts/auth";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { AuthSessionState } from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";

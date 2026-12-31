@@ -1,5 +1,5 @@
-import { FAVICON_CAPTURED_AT_MAX, FAVICON_DATA_URL_MAX_LENGTH } from "@falq/contracts/ipc";
-import { isWildcardHost } from "@falq/shared/hostClassification";
+import { FAVICON_CAPTURED_AT_MAX, FAVICON_DATA_URL_MAX_LENGTH } from "@t3tools/contracts/ipc";
+import { isWildcardHost } from "@t3tools/shared/hostClassification";
 
 import { isLocalLoopbackHost, normalizeHostname } from "./browser/browserTargetResolver";
 

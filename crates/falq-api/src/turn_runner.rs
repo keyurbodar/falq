@@ -60,7 +60,7 @@ impl Default for StartTurnRequest {
             command: None,
             cwd: None,
             options: HarnessOptions::default(),
-            runtime_mode: RuntimeMode::ApprovalRequired,
+            runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
         }
     }

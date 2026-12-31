@@ -2,29 +2,37 @@ import {
   markedTextEnglish,
   type MarkedText,
   thrownErrorMessage,
-} from "@falq/client-runtime/errors";
-import { falqSessionState } from "@falq/client-runtime/falq";
-import type { AuthSessionState } from "@falq/contracts/auth";
-import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@falq/contracts/ipc";
+} from "@t3tools/client-runtime/errors";
+import type { AuthBrowserSessionResult, AuthSessionState } from "@t3tools/contracts/auth";
+import {
+  EnvironmentHttpCommonError,
+  type EnvironmentHttpCommonError as EnvironmentHttpCommonErrorType,
+} from "@t3tools/contracts/environmentHttp";
+import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts/ipc";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as HttpClientError from "effect/http/HttpClientError";
 
 import {
   getPairingTokenFromUrl,
   stripPairingTokenFromUrl as stripPairingTokenUrl,
-} from "@falq/shared/remote";
+} from "@t3tools/shared/remote";
 
-import {
-  clearStoredAccessKey,
-  readPrimaryBearerToken,
-  readStoredAccessKey,
-  storeAccessKey,
-} from "./accessKey";
-import { resolvePrimaryEnvironmentHttpUrl } from "./target";
+import { PrimaryEnvironmentHttpClient } from "./httpClient";
+import { readDesktopPrimaryBearerToken } from "./desktopAuth";
+import { runPrimaryHttp } from "../../lib/runtime";
 import { getMessages, msg } from "gt-react";
 
 const PrimaryEnvironmentRequestOperation = Schema.Literals([
   "fetch-session-state",
   "exchange-bootstrap-credential",
+  "fetch-environment-descriptor",
+  "create-pairing-credential",
+  "list-pairing-links",
+  "revoke-pairing-link",
+  "list-client-sessions",
+  "revoke-client-session",
+  "revoke-other-client-sessions",
 ]);
 type PrimaryEnvironmentRequestOperation = typeof PrimaryEnvironmentRequestOperation.Type;
 
@@ -32,11 +40,28 @@ export class PrimaryEnvironmentRequestError extends Schema.TaggedError<PrimaryEn
   "PrimaryEnvironmentRequestError",
   {
     operation: PrimaryEnvironmentRequestOperation,
-    /** 0 when the server did not answer. */
     status: Schema.Number,
+    pairingLinkId: Schema.optional(Schema.String),
+    sessionId: Schema.optional(Schema.String),
     cause: Schema.Defect(),
   },
 ) {
+  static fromCause(input: {
+    readonly operation: PrimaryEnvironmentRequestOperation;
+    readonly cause: unknown;
+    readonly pairingLinkId?: string;
+    readonly sessionId?: string;
+  }): PrimaryEnvironmentRequestError {
+    const status = readHttpApiStatus(input.cause) ?? 500;
+    return new PrimaryEnvironmentRequestError({
+      operation: input.operation,
+      status,
+      ...(input.pairingLinkId !== undefined ? { pairingLinkId: input.pairingLinkId } : {}),
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      cause: input.cause,
+    });
+  }
+
   override get message(): string {
     return markedTextEnglish(this.i18nMessage);
   }
@@ -66,6 +91,22 @@ export class PrimaryEnvironmentPairingCredentialRejectedError extends Schema.Tag
   }
 }
 
+export class PrimaryEnvironmentAuthSessionTimeoutError extends Schema.TaggedError<PrimaryEnvironmentAuthSessionTimeoutError>()(
+  "PrimaryEnvironmentAuthSessionTimeoutError",
+  {
+    timeoutMs: Schema.Number,
+    elapsedMs: Schema.Number,
+  },
+) {
+  override get message(): string {
+    return markedTextEnglish(this.i18nMessage);
+  }
+
+  get i18nMessage(): MarkedText {
+    return [msg("Timed out waiting for authenticated session after bootstrap.")];
+  }
+}
+
 export class PrimaryEnvironmentPairingCredentialRequiredError extends Schema.TaggedError<PrimaryEnvironmentPairingCredentialRequiredError>()(
   "PrimaryEnvironmentPairingCredentialRequiredError",
   {
@@ -81,6 +122,8 @@ export class PrimaryEnvironmentPairingCredentialRequiredError extends Schema.Tag
   }
 }
 
+const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
+
 type ServerAuthGateState =
   | { status: "authenticated" }
   | {
@@ -92,28 +135,8 @@ type ServerAuthGateState =
 let bootstrapPromise: Promise<ServerAuthGateState> | null = null;
 let resolvedAuthenticatedGateState: ServerAuthGateState | null = null;
 let explicitPairingRequested = false;
-const authRejectedListeners = new Set<() => void>();
-
-/** Subscribe to revoked/rejected bearer-token events from the primary connection. */
-export function onPrimaryAuthRejected(listener: () => void): () => void {
-  authRejectedListeners.add(listener);
-  return () => void authRejectedListeners.delete(listener);
-}
-
-/**
- * Clears cached auth-gate state and any rejected stored key, then notifies the router to re-check sign-in.
- * When `rejectedToken` is provided, skips clearing if a newer key has already been stored in the meantime.
- */
-export function handlePrimaryAuthRejected(rejectedToken?: string | null): void {
-  const current = readStoredAccessKey();
-  if (rejectedToken !== undefined && current !== null && current !== rejectedToken) {
-    return;
-  }
-  resolvedAuthenticatedGateState = null;
-  bootstrapPromise = null;
-  clearStoredAccessKey();
-  for (const listener of authRejectedListeners) listener();
-}
+const AUTH_SESSION_ESTABLISH_TIMEOUT_MS = 2_000;
+const AUTH_SESSION_ESTABLISH_STEP_MS = 100;
 
 export function peekPairingTokenFromUrl(): string | null {
   return getPairingTokenFromUrl(new URL(window.location.href));
@@ -146,65 +169,120 @@ function getDesktopBootstrapCredential(): string | null {
     : null;
 }
 
-/** Probes `GET /api/auth/session` (utoipa-axum T3 REST route) with optional bearer token. */
-function probeAccess(
-  operation: PrimaryEnvironmentRequestOperation,
-  key: string | null,
-): Promise<{ readonly accepted: true } | { readonly accepted: false; readonly cause: unknown }> {
-  const url = resolvePrimaryEnvironmentHttpUrl("/api/auth/session");
-  return retryTransientBootstrap(async () => {
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (key !== null && key.trim().length > 0) {
-      headers.Authorization = `Bearer ${key.trim()}`;
-    }
-    let response: Response;
-    try {
-      response = await fetch(url, { method: "GET", headers, cache: "no-store" });
-    } catch (cause) {
-      throw new PrimaryEnvironmentRequestError({ operation, status: 0, cause });
-    }
-    if (response.status === 401) {
-      return { accepted: false, cause: new Error("Unauthorized") } as const;
-    }
-    if (!response.ok) {
-      throw new PrimaryEnvironmentRequestError({
-        operation,
-        status: response.status,
-        cause: new Error(`HTTP ${response.status}`),
-      });
-    }
-    const body = (await response.json()) as { readonly authenticated?: boolean };
-    return body.authenticated === false
-      ? ({ accepted: false, cause: new Error("Not authenticated") } as const)
-      : ({ accepted: true } as const);
-  });
+/** Asks once. Another device can revoke the desktop app's session; then the app signs in again. */
+export const requestSessionStateEffect = Effect.gen(function* () {
+  const client = yield* PrimaryEnvironmentHttpClient;
+  const request = client.auth.session({ headers: {} });
+  // Read first, so a token another caller has since replaced is not dropped too. The requests
+  // read it themselves and report why it can't be loaded.
+  const token = yield* Effect.promise(() => readDesktopPrimaryBearerToken().catch(() => null));
+  const session = yield* request;
+  if (session.authenticated || !token) return session;
+  yield* Effect.promise(
+    () =>
+      window.desktopBridge?.getLocalEnvironmentBearerToken(token).catch(() => null) ??
+      Promise.resolve(null),
+  );
+  return yield* request;
+});
+
+async function requestSessionState(): Promise<AuthSessionState> {
+  return runPrimaryHttp(requestSessionStateEffect);
 }
 
 export async function fetchSessionState(): Promise<AuthSessionState> {
-  const { accepted } = await probeAccess("fetch-session-state", await readPrimaryBearerToken());
-  return falqSessionState(accepted);
+  return retryTransientBootstrap(async () => {
+    try {
+      return await requestSessionState();
+    } catch (error) {
+      throw PrimaryEnvironmentRequestError.fromCause({
+        operation: "fetch-session-state",
+        cause: error,
+      });
+    }
+  });
 }
 
-/** Falq's access key is the credential itself, so one it accepts is kept as it is. */
-async function exchangeBootstrapCredential(credential: string): Promise<void> {
-  const probe = await probeAccess("exchange-bootstrap-credential", credential);
-  if (!probe.accepted) {
-    throw new PrimaryEnvironmentPairingCredentialRejectedError({
-      providedLength: credential.length,
-      cause: probe.cause,
-    });
+function readHttpApiStatus(error: unknown): number | null {
+  if (isEnvironmentHttpCommonError(error)) {
+    return readEnvironmentHttpErrorStatus(error);
   }
-  storeAccessKey(credential);
+  return HttpClientError.isHttpClientError(error) && error.response !== undefined
+    ? error.response.status
+    : null;
 }
 
-const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([0, 429, 502, 503, 504]);
+function readEnvironmentHttpErrorStatus(error: EnvironmentHttpCommonErrorType): number {
+  switch (error._tag) {
+    case "EnvironmentRequestInvalidError":
+      return 400;
+    case "EnvironmentAuthInvalidError":
+      return 401;
+    case "EnvironmentScopeRequiredError":
+    case "EnvironmentOperationForbiddenError":
+    case "EnvironmentConnectApprovalPendingError":
+      return 403;
+    case "EnvironmentResourceNotFoundError":
+      return 404;
+    case "EnvironmentInternalError":
+      return 500;
+  }
+}
+
+async function exchangeBootstrapCredential(credential: string): Promise<AuthBrowserSessionResult> {
+  return retryTransientBootstrap(async () => {
+    try {
+      return await runPrimaryHttp(
+        PrimaryEnvironmentHttpClient.pipe(
+          Effect.flatMap((client) => client.auth.browserSession({ payload: { credential } })),
+        ),
+      );
+    } catch (error) {
+      if (
+        isEnvironmentHttpCommonError(error) &&
+        error._tag === "EnvironmentAuthInvalidError" &&
+        error.reason === "invalid_credential"
+      ) {
+        throw new PrimaryEnvironmentPairingCredentialRejectedError({
+          providedLength: credential.length,
+          cause: error,
+        });
+      }
+      throw PrimaryEnvironmentRequestError.fromCause({
+        operation: "exchange-bootstrap-credential",
+        cause: error,
+      });
+    }
+  });
+}
+
+async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionState> {
+  const startedAt = Date.now();
+
+  while (true) {
+    const session = await fetchSessionState();
+    if (session.authenticated) {
+      return session;
+    }
+
+    const elapsedMs = Date.now() - startedAt;
+    if (elapsedMs >= AUTH_SESSION_ESTABLISH_TIMEOUT_MS) {
+      throw new PrimaryEnvironmentAuthSessionTimeoutError({
+        timeoutMs: AUTH_SESSION_ESTABLISH_TIMEOUT_MS,
+        elapsedMs,
+      });
+    }
+
+    await waitForBootstrapRetry(AUTH_SESSION_ESTABLISH_STEP_MS);
+  }
+}
+
+const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([502, 503, 504]);
 const BOOTSTRAP_RETRY_TIMEOUT_MS = 15_000;
-const BOOTSTRAP_RETRY_STEP_MS = 250;
-const BOOTSTRAP_RETRY_MAX_STEP_MS = 1_500;
+const BOOTSTRAP_RETRY_STEP_MS = 500;
 
 async function retryTransientBootstrap<T>(operation: () => Promise<T>): Promise<T> {
   const startedAt = Date.now();
-  let attempt = 0;
   while (true) {
     try {
       return await operation();
@@ -217,13 +295,7 @@ async function retryTransientBootstrap<T>(operation: () => Promise<T>): Promise<
         throw error;
       }
 
-      const baseDelay = Math.min(
-        BOOTSTRAP_RETRY_MAX_STEP_MS,
-        Math.round(BOOTSTRAP_RETRY_STEP_MS * Math.pow(1.4, attempt)),
-      );
-      const jitter = Math.floor(Math.random() * 120);
-      attempt += 1;
-      await waitForBootstrapRetry(baseDelay + jitter);
+      await waitForBootstrapRetry(BOOTSTRAP_RETRY_STEP_MS);
     }
   }
 }
@@ -235,19 +307,22 @@ function waitForBootstrapRetry(delayMs: number): Promise<void> {
 }
 
 function isTransientBootstrapError(error: unknown): boolean {
-  return (
-    isPrimaryEnvironmentRequestError(error) && TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status)
-  );
+  if (isPrimaryEnvironmentRequestError(error)) {
+    return TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status) || isTransportError(error.cause);
+  }
+
+  if (error instanceof TypeError) {
+    return true;
+  }
+
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+function isTransportError(error: unknown): boolean {
+  return HttpClientError.isHttpClientError(error) && error.reason._tag === "TransportError";
 }
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
-  if (!urlCredential && !getDesktopBootstrapCredential()) {
-    const storedKey = readStoredAccessKey();
-    if (storedKey !== null && storedKey.length > 0) {
-      return { status: "authenticated" };
-    }
-  }
-
   const currentSession = await fetchSessionState();
   if (currentSession.authenticated && !urlCredential) {
     return { status: "authenticated" };
@@ -263,6 +338,7 @@ async function bootstrapServerAuth(urlCredential: string | null): Promise<Server
 
   try {
     await exchangeBootstrapCredential(bootstrapCredential);
+    await waitForAuthenticatedSessionAfterBootstrap();
     return { status: "authenticated" };
   } catch (error) {
     const m = await getMessages();
@@ -284,6 +360,7 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
 
   resolvedAuthenticatedGateState = null;
   await exchangeBootstrapCredential(trimmedCredential);
+  await waitForAuthenticatedSessionAfterBootstrap();
   resolvedAuthenticatedGateState = { status: "authenticated" };
   bootstrapPromise = null;
   explicitPairingRequested = false;
@@ -343,5 +420,4 @@ export function __resetServerAuthBootstrapForTests() {
   bootstrapPromise = null;
   resolvedAuthenticatedGateState = null;
   explicitPairingRequested = false;
-  authRejectedListeners.clear();
 }

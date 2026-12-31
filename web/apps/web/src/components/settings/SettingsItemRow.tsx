@@ -1,5 +1,5 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { isManagedSettingPath } from "@falq/contracts/managedPolicy";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
 import { T, useGT, Var } from "gt-react";
 import { MoreVertical } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";

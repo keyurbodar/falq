@@ -4,18 +4,18 @@ import {
   type AgentMcpServer,
   type AgentMcpServerSource,
   type McpServerConfig,
-} from "@falq/contracts/agentTools";
-import { AuthSettingsWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import { isManagedSettingPath } from "@falq/contracts/managedPolicy";
-import type { McpGatewayServer } from "@falq/contracts/provider";
-import { codexMcpToolApprovalKey, type ServerSettings } from "@falq/contracts/settings";
+} from "@t3tools/contracts/agentTools";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
+import type { McpGatewayServer } from "@t3tools/contracts/provider";
+import { codexMcpToolApprovalKey, type ServerSettings } from "@t3tools/contracts/settings";
 import { useAtomValue } from "@effect/atom-react";
-import { T3_TOOLS_TITLE, alwaysAllowedCount } from "@falq/client-runtime/state/shared-settings";
+import { T3_TOOLS_TITLE, alwaysAllowedCount } from "@t3tools/client-runtime/state/shared-settings";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
-import { scopeThreadRef } from "@falq/client-runtime/environment";
-import { writeAgentMcpServerOff } from "@falq/client-runtime/state/server";
-import { isAgentMcpServerOff } from "@falq/shared/agentTools";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { writeAgentMcpServerOff } from "@t3tools/client-runtime/state/server";
+import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import { useNavigate } from "@tanstack/react-router";
 import { T, useGT, useMessages } from "gt-react";
 import { BuildingIcon, CheckIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
@@ -80,7 +80,7 @@ import {
   type McpServerNote,
   type McpServerNoteTone,
   type McpServerSource,
-} from "@falq/client-runtime/tools-settings";
+} from "@t3tools/client-runtime/tools-settings";
 
 const TOOLS_GRID_ACTIONS =
   "@min-[42rem]/tools-table:grid @min-[42rem]/tools-table:grid-cols-[13rem_minmax(0,1fr)_max-content_max-content]";

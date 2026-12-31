@@ -1,6 +1,6 @@
-import { speechLanguageLabel } from "@falq/client-runtime/speech-model-search";
+import { speechLanguageLabel } from "@t3tools/client-runtime/speech-model-search";
 import { ReadAloudSettingsSection } from "./ReadAloudSettingsSection";
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import {
   cancelEnvironmentSpeechModelDownload,
@@ -15,11 +15,11 @@ import {
   unloadEnvironmentSpeechModel,
   updateEnvironmentSpeechAcceleration,
   updateEnvironmentSpeechModelUnloadTimeout,
-} from "@falq/client-runtime/voice-input";
-import type { PreparedConnection } from "@falq/client-runtime/connection";
-import { AuthFilesystemReadScope, AuthSettingsWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { VoiceShortcutMode } from "@falq/contracts/settings";
+} from "@t3tools/client-runtime/voice-input";
+import type { PreparedConnection } from "@t3tools/client-runtime/connection";
+import { AuthFilesystemReadScope, AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { VoiceShortcutMode } from "@t3tools/contracts/settings";
 import {
   CLOUD_SPEECH_LABELS,
   CloudSpeechProvider,
@@ -31,17 +31,17 @@ import {
   type SpeechBenchmarkTier,
   type SpeechCustomWords,
   type SpeechModelUnloadTimeout,
-} from "@falq/contracts/speech";
+} from "@t3tools/contracts/speech";
 import * as Option from "effect/Option";
-import { createModelSelection, pickModelSelection } from "@falq/shared/model";
-import { resolveSpeechPostProcessingModelSelection } from "@falq/shared/serverSettings";
+import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
+import { resolveSpeechPostProcessingModelSelection } from "@t3tools/shared/serverSettings";
 import {
   cloudSpeechLanguages,
   chooseSetupSpeechModel,
   recommendSpeechModels,
   speechModelDownloadPercent,
   type SpeechRecommendationRole,
-} from "@falq/shared/speech";
+} from "@t3tools/shared/speech";
 import {
   AudioLinesIcon,
   CheckIcon,
@@ -665,7 +665,7 @@ function CleanupModelRow() {
                   settingLabel={gt`Cleanup model`}
                   getModelDisabledReason={modelDisabledReason}
                   onInstanceModelChange={(instanceId, model) =>
-                    setModel(pickModelSelection(selection, instanceId, model))
+                    setModel(pickModelSelection(selection, instanceId, model, instanceEntries))
                   }
                 />
                 <TraitsPicker
@@ -1354,7 +1354,7 @@ function TranscriptionTest(props: {
                 onSkipPostProcessing={() => speech.skipPostProcessing()}
               />
             )}
-            {speech.available ? (
+            {speech.available && !speech.destinationDisconnected ? (
               speech.state.phase === "idle" ? (
                 <Button
                   size="sm"

@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { DesktopPortForward } from "@falq/contracts/ipc";
-import { allowsPreviewTunnel } from "@falq/contracts/managedPolicy";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DesktopPortForward } from "@t3tools/contracts/ipc";
+import { allowsPreviewTunnel } from "@t3tools/contracts/managedPolicy";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -13,14 +13,15 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { type M, msg } from "gt-react";
 
-import type { ConnectionTarget } from "@falq/client-runtime/connection";
+import type { ConnectionTarget } from "@t3tools/client-runtime/connection";
 
 import { tunnelsEnvironmentLoopback } from "../browser/browserTargetResolver";
 import {
   translatableError,
   markedTextEnglish,
   type MarkedText,
-} from "@falq/client-runtime/errors";
+} from "@t3tools/client-runtime/errors";
+import { ipcErrorMessage } from "../lib/ipcError";
 import { environmentAtomList } from "./environmentAtomList";
 import { environmentSession } from "./session";
 
@@ -152,7 +153,6 @@ export function forwardPort(environmentId: EnvironmentId, remotePort: number, m:
   if (!bridge)
     return Promise.reject(translatableError(msg("Port forwarding needs the desktop app.")));
   return bridge.forwardPort(environmentId, remotePort).catch((error: unknown) => {
-    // Electron flattens main-process errors into "Error invoking remote method '…': Tag: text".
     const raw = error instanceof Error ? error.message : String(error);
     throw new Error(
       raw.includes("LoopbackTunnelSameMachineError")
@@ -161,7 +161,7 @@ export function forwardPort(environmentId: EnvironmentId, remotePort: number, m:
           )
         : raw.includes("LoopbackTunnelUnavailableError")
           ? m(msg("This environment can't be reached right now. Try again once it reconnects."))
-          : raw.replace(/^Error invoking remote method '[^']*':\s*(\w+Error:\s*)?/u, ""),
+          : ipcErrorMessage(error),
       { cause: error },
     );
   });

@@ -1,13 +1,13 @@
 import { ArrowDownIcon, ArrowUpIcon, MoreVertical, PlusIcon, StarIcon } from "lucide-react";
 import { part, plural, T, useGT, useMessages } from "gt-react";
 import { memo, useEffect, useId, useRef, useState } from "react";
-import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProviderModel } from "@falq/contracts/server";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import {
   customModelPlaceholder,
   customModelSlugProblem,
   supportsCustomModels,
-} from "@falq/client-runtime/custom-model-editor";
+} from "@t3tools/client-runtime/custom-model-editor";
 import {
   bulkHideModels,
   describeModelCapabilities,
@@ -16,8 +16,8 @@ import {
   listProviderModels,
   moveProviderModel,
   providerModelCounts,
-} from "@falq/client-runtime/provider-models";
-import type { CustomModelDefinition } from "@falq/shared/model";
+} from "@t3tools/client-runtime/provider-models";
+import type { CustomModelDefinition } from "@t3tools/shared/model";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { cn } from "../../lib/utils";

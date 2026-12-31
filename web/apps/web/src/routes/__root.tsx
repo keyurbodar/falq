@@ -1,122 +1,107 @@
 import { useBroadcastMode } from "~/hooks/useBroadcastMode";
 import { reportClientError } from "~/lib/clientErrorReporting";
-import type { ServerLifecycleWelcomePayload } from "@falq/contracts/server";
-import { scopedProjectKey, scopeProjectRef } from "@falq/client-runtime/environment";
+import type { ServerLifecycleWelcomePayload } from "@t3tools/contracts/server";
+import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   Outlet,
   Link,
+  redirect,
   createRootRoute,
   type ErrorComponentProps,
   useLocation,
   useNavigate,
   useRouter,
 } from "@tanstack/react-router";
-import { errorDisplayMessage } from "@falq/client-runtime/errors";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { type M, msg, T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { APP_DISPLAY_NAME, APP_VERSION } from "../branding";
-import { useCommandPaletteMount, useCommandPaletteStore } from "../commandPaletteStore";
-import { ComposerHandleContext } from "../composerHandleContext";
-import type { ChatComposerHandle } from "../components/chat/ChatComposer";
-import { ThreadContextDragGhost } from "../components/chat/ThreadContextDragGhost";
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
-import { CustomSnoozeDialogHost } from "../components/LazyRootDialogs";
+import { CommandPalette } from "../components/CommandPaletteHost";
+import { CustomSnoozeDialogHost, UseInAnotherAppDialogHost } from "../components/LazyRootDialogs";
 import { AddProjectToMachineDialogHost } from "../components/AddProjectToMachineDialog";
 import { ThreadHandoffDialogHost } from "../components/chat/ThreadHandoffDialog";
 import { ThreadGroupDialogHost } from "../components/ThreadGroupDialog";
 import { ThreadPopoutHost } from "../components/ThreadPopoutHost";
+import { GuestShareDialogHost } from "../components/chat/GuestShareControls";
 import { ThreadWorkspaceDialogHost } from "../components/chat/ThreadWorkspaceDialog";
 import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
 import { WorktreeLayoutApprovalDialogHost } from "../components/WorktreeLayoutApprovalDialogHost";
 import { DevReplayHost } from "../components/DevReplayHost";
+import { FirstRunGate } from "../components/onboarding/FirstRunGate";
+import { ConnectOnboardingDialogHost } from "../components/cloud/ConnectOnboardingDialogHost";
+import { RelayClientInstallDialog } from "../components/cloud/RelayClientInstallDialog";
+import { SshPasswordPromptDialog } from "../components/desktop/SshPasswordPromptDialog";
+import { SnapShotCoordinator } from "../components/desktop/SnapShotCoordinator";
+import { DesktopAppActivationCoordinator } from "../components/desktop/DesktopAppActivationCoordinator";
+import { DesktopWebLinkCoordinator } from "../components/desktop/DesktopWebLinkCoordinator";
+import { RunningThreadKeepAlive } from "../components/desktop/RunningThreadKeepAlive";
 import { ReopenClosedViewShortcut } from "../components/ReopenClosedViewShortcut";
+import { isShellLessPage } from "../components/sidebar/mainAppLocation";
 import { ProjectCloneToastCoordinator } from "../components/ProjectCloneToastCoordinator";
+import { DesktopHostRequestNotice } from "../components/cloud/HostRequests";
+import { ConnectDeviceApprovalCoordinator } from "../components/ConnectDeviceApprovalCoordinator";
+import { ChatGptWelcomeCoordinator } from "../components/settings/ChatGptWelcomeCoordinator";
+import { ThemeEditorHost } from "../components/settings/ThemeEditorHost";
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { Button } from "../components/ui/button";
 import { StandalonePage, StandalonePageHeader } from "../components/ui/standalone-page";
 import { SharedTooltipProvider } from "../components/ui/shared-tooltip";
 import { AnchoredToastProvider, ToastProvider } from "../components/ui/toast";
+import { isElectron } from "../env";
 import { useClientSettings } from "../hooks/useSettings";
 import {
   deriveLogicalProjectKeyFromSettings,
   derivePhysicalProjectKeyFromPath,
   selectProjectGroupingSettings,
-} from "@falq/client-runtime/state/project-grouping";
+} from "@t3tools/client-runtime/state/project-grouping";
 import { useUiStateStore } from "../uiStateStore";
-import { browserTraceUploadAtom } from "../state/browserTraceUpload";
+import { configureClientTracing } from "../observability/clientTracing";
 import { resolveInitialServerAuthGateState } from "../environments/primary";
-import { onPrimaryAuthRejected } from "../environments/primary/auth";
+import { GUEST_PAGE_PATH } from "../guestPage";
+import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { useHostedPromptLinkLanding } from "../components/promptLinks/HostedPromptLinkLanding";
-import { isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { useAtomValue } from "@effect/atom-react";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { primaryServerConfigAtom, primaryServerWelcomeAtom } from "../state/server";
 import { readProject } from "../state/entities";
 
+import { getDesktopSnapShotBridge } from "../lib/desktopSnapShot";
 import { isChunkLoadError } from "../lib/chunkReloadGuard";
-import { appPluginRuntime } from "../plugins/appRuntime";
-import {
-  ExtensionSync,
-  HostTopics,
-  PluginPage,
-  ShellAppOutlet,
-  usePluginChrome,
-} from "../plugins/hostShell";
-import { SealedSecurityDialogHost } from "../plugins/sealedHosts";
-import { SealedThreadPrompts } from "../plugins/sealedPrompts";
+import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
 
-const LazyCommandPalette = lazy(() =>
-  import("../components/CommandPalette").then((module) => ({ default: module.CommandPalette })),
-);
-
-let clientTracingWatcherInstalled = false;
-
-// Only pull in the ~99 KB OpenTelemetry / OTLP exporter chunk when the server actually enables tracing.
-function ensureClientTracingWhenEnabled(): void {
-  if (clientTracingWatcherInstalled) return;
-  clientTracingWatcherInstalled = true;
-  const trigger = (policy: unknown) => {
-    if (policy === null) return false;
-    void import("../observability/clientTracing").then(({ configureClientTracing }) =>
-      configureClientTracing(),
-    );
-    return true;
-  };
-  if (trigger(appAtomRegistry.get(browserTraceUploadAtom))) return;
-  const unsubscribe = appAtomRegistry.subscribe(browserTraceUploadAtom, (policy) => {
-    if (trigger(policy)) unsubscribe();
-  });
-}
-
-function LazyCommandPaletteShell({ children }: { readonly children: ReactNode }) {
-  useCommandPaletteMount();
-  const open = useCommandPaletteStore((state) => state.open);
-  const [everOpened, setEverOpened] = useState(open);
-  if (open && !everOpened) {
-    setEverOpened(true);
-  }
-  const composerHandleRef = useRef<ChatComposerHandle | null>(null);
-
-  return (
-    <ComposerHandleContext value={composerHandleRef}>
-      <ThreadContextDragGhost />
-      <div className="contents" inert={open}>
-        {children}
-      </div>
-      {everOpened ? (
-        <Suspense fallback={null}>
-          <LazyCommandPalette>{null}</LazyCommandPalette>
-        </Suspense>
-      ) : null}
-    </ComposerHandleContext>
-  );
-}
+// Confirming a hosted pairing link strips its token from the URL, which reloads the routes; the
+// page must stay on its result instead of falling through to the hosted app.
+let hostedPairingPageOpened = false;
 
 export const Route = createRootRoute({
-  beforeLoad: async () => {
+  beforeLoad: async ({ location }) => {
+    if (location.pathname !== "/pair") hostedPairingPageOpened = false;
+    // Guest links open on the owner's tunnel host in a browser with no T3 session, and must
+    // not trigger pairing or an environment connection.
+    if (location.pathname === GUEST_PAGE_PATH) {
+      return {
+        authGateState: {
+          status: "guest",
+        } as const,
+      };
+    }
+
+    if (
+      location.pathname === "/pair" &&
+      (hostedPairingPageOpened || hasHostedPairingRequest(new URL(window.location.href)))
+    ) {
+      hostedPairingPageOpened = true;
+      return {
+        authGateState: {
+          status: "hosted-pairing",
+        } as const,
+      };
+    }
+
     if (isLocalEnvironmentDisabled() || isHostedStaticApp(new URL(window.location.href))) {
       return {
         authGateState: {
@@ -128,7 +113,15 @@ export const Route = createRootRoute({
     const authGateState = await resolveInitialServerAuthGateState();
     if (authGateState.status === "authenticated") {
       // Idempotent, so every navigation can ask for it.
-      ensureClientTracingWhenEnabled();
+      void configureClientTracing();
+    }
+    if (
+      authGateState.status === "authenticated" &&
+      getDesktopSnapShotBridge() &&
+      shouldResumeSnapShotSetupOnStartup() &&
+      location.pathname !== "/settings/snap-shot"
+    ) {
+      throw redirect({ to: "/settings/snap-shot", replace: true });
     }
     return {
       authGateState,
@@ -167,7 +160,7 @@ function RootRouteNotFoundView() {
 function RootRouteView() {
   useBroadcastMode(window);
   // Above every branch: app services raise toasts for the whole page, so the surface they write to
-  // must not unmount when the root switches branches.
+  // must not unmount when the root switches branches (for example /welcome to the app shell).
   return (
     <ToastProvider>
       <AnchoredToastProvider>
@@ -182,20 +175,22 @@ function RootRouteView() {
 }
 
 function RootRouteBranch() {
+  const pathname = useLocation({ select: (location) => location.pathname });
   const { authGateState } = Route.useRouteContext();
-  const router = useRouter();
-  useEffect(
-    () =>
-      onPrimaryAuthRejected(() => {
-        void router.invalidate();
-      }),
-    [router],
-  );
   const primaryEnvironmentAuthenticated = authGateState.status === "authenticated";
+  // A sync IPC read; the setting only changes across a relaunch.
+  const [localEnvironmentDisabled] = useState(isLocalEnvironmentDisabled);
+  const isWelcome = /^\/welcome\/?$/.test(pathname);
+  // Once true, stays true: a visit to /welcome means the bootstrap already chose a route.
+  const [returningFromWelcome, setReturningFromWelcome] = useState(isWelcome);
+  if (isWelcome && !returningFromWelcome) setReturningFromWelcome(true);
   const hostedPromptLinkLanding = useHostedPromptLinkLanding(
     authGateState.status === "hosted-static",
   );
 
+  if (isShellLessPage(pathname)) return <Outlet />;
+
+  // Handle links before onboarding redirects lose them.
   if (hostedPromptLinkLanding !== null) {
     return hostedPromptLinkLanding;
   }
@@ -204,49 +199,75 @@ function RootRouteBranch() {
     return <Outlet />;
   }
 
-  return (
+  // Settings can reopen /welcome mid-session, so it mounts everything the app does except the
+  // first-run gate and the event router, whose first navigation would leave the page.
+  const appHosts = (
     <>
+      {/* Pairing links confirm through ConfirmDialogHost, so this mounts alongside it. */}
+      {primaryEnvironmentAuthenticated || localEnvironmentDisabled ? (
+        <DesktopWebLinkCoordinator />
+      ) : null}
+      {isElectron ? <RunningThreadKeepAlive /> : null}
+      <RelayClientInstallDialog />
+      <ConnectOnboardingDialogHost />
+      <SshPasswordPromptDialog />
+      <SnapShotCoordinator />
       <ReopenClosedViewShortcut />
       {/* Each of these draws in the window the user works in when it opens: see DialogWindow. */}
       <ConfirmDialogHost />
       <WorktreeLayoutApprovalDialogHost />
-      {/* While extensions run, these ask what the chat and the dialogs above otherwise would. */}
-      <SealedSecurityDialogHost />
-      <SealedThreadPrompts />
       <CustomSnoozeDialogHost />
       <ThreadGroupDialogHost />
+      <GuestShareDialogHost />
       <ThreadHandoffDialogHost />
       <ThreadWorkspaceDialogHost />
       <ProjectCloneToastCoordinator />
+      <ConnectDeviceApprovalCoordinator />
+      {isElectron ? <DesktopHostRequestNotice /> : null}
       <AddProjectToMachineDialogHost />
+      <UseInAnotherAppDialogHost />
       {import.meta.env.DEV && primaryEnvironmentAuthenticated ? <DevReplayHost /> : null}
-      {primaryEnvironmentAuthenticated ? <EventRouter /> : null}
-      {primaryEnvironmentAuthenticated ? <ExtensionSync runtime={appPluginRuntime()} /> : null}
-      <HostTopics />
-      <ShellAppOutlet>
-        <LazyCommandPaletteShell>
-          <AppPage />
-          {/* Beside the layout, so a pop-out does not read the main window's sidebar state. */}
-          <ThreadPopoutHost />
-        </LazyCommandPaletteShell>
-      </ShellAppOutlet>
     </>
   );
-}
-
-/** The current page inside the sidebar layout. An extension's `full` page takes the window. */
-function AppPage() {
-  const chrome = usePluginChrome();
-  // The router reads /p/name as a thread's address, so extensions' paths never reach its outlet.
-  if (chrome === "full") return <PluginPage chrome="full" notFound={<RootRouteNotFoundView />} />;
-  return (
-    <AppSidebarLayout>
-      {chrome === "none" ? (
+  const appShell = (
+    <CommandPalette>
+      {/* Setup starts with an empty workspace, so the Welcome page has no thread list. */}
+      <AppSidebarLayout showSidebar={!isWelcome}>
         <Outlet />
+      </AppSidebarLayout>
+      {/* Beside the layout, so a pop-out does not read the main window's sidebar state. */}
+      <ThreadPopoutHost />
+    </CommandPalette>
+  );
+
+  return (
+    <>
+      <ChatGptWelcomeCoordinator />
+      {/* Outside the Welcome/app branch: leaving Welcome remounts that subtree, which would drop
+          an activation in flight, such as the one that opens a project from Welcome. */}
+      {primaryEnvironmentAuthenticated || localEnvironmentDisabled ? (
+        <DesktopAppActivationCoordinator />
+      ) : null}
+      {isWelcome ? (
+        <>
+          {appHosts}
+          {appShell}
+        </>
       ) : (
-        <PluginPage chrome="app" notFound={<RootRouteNotFoundView />} />
+        <FirstRunGate
+          enabled={primaryEnvironmentAuthenticated}
+          hostedStatic={authGateState.status === "hosted-static"}
+        >
+          {appHosts}
+          {primaryEnvironmentAuthenticated ? (
+            <EventRouter skipInitialBootstrapNavigation={returningFromWelcome} />
+          ) : null}
+          {appShell}
+        </FirstRunGate>
       )}
-    </AppSidebarLayout>
+      {/* Above both shells and the router, so drafts survive navigation, including to /welcome. */}
+      <ThemeEditorHost />
+    </>
   );
 }
 
@@ -363,13 +384,18 @@ function errorReport(error: unknown, pathname: string): string {
   return lines.join("\n");
 }
 
-function EventRouter() {
+function EventRouter({
+  skipInitialBootstrapNavigation,
+}: {
+  readonly skipInitialBootstrapNavigation: boolean;
+}) {
   const navigate = useNavigate();
   const pathname = useLocation({ select: (loc) => loc.pathname });
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
   const serverWelcome = useAtomValue(primaryServerWelcomeAtom);
   const readPathname = useEffectEvent(() => pathname);
   const handledBootstrapThreadIdRef = useRef<string | null>(null);
+  const skipInitialBootstrapNavigationRef = useRef(skipInitialBootstrapNavigation);
 
   const handleWelcome = useEffectEvent((payload: ServerLifecycleWelcomePayload | null) => {
     if (!payload) return;
@@ -395,6 +421,11 @@ function EventRouter() {
       useUiStateStore.getState().setProjectExpanded(bootstrapProjectKey, true);
 
       if (readPathname() !== "/") {
+        return;
+      }
+      if (skipInitialBootstrapNavigationRef.current) {
+        skipInitialBootstrapNavigationRef.current = false;
+        handledBootstrapThreadIdRef.current = payload.bootstrapThreadId;
         return;
       }
       if (handledBootstrapThreadIdRef.current === payload.bootstrapThreadId) {

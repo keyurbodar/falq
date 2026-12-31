@@ -3,17 +3,16 @@ import {
   applyTerminalAttachStreamEvent,
   INITIAL_TERMINAL_OUTPUT_CURSOR,
   nextTerminalAttachSeedState,
-} from "@falq/client-runtime/state/terminal";
+} from "@t3tools/client-runtime/state/terminal";
 import { synchronizeTerminalSession } from "../../components/ThreadTerminalDrawer";
-import "../../lib/falqCompute";
 import { webGhosttyHost } from "./host";
 
 import {
   GhosttyTerminalCore,
   type GhosttyCell,
   type GhosttyRow,
-} from "@falq/terminal-ghostty/core";
-import { extractTerminalLinks } from "@falq/terminal-ghostty/links";
+} from "@t3tools/terminal-ghostty/core";
+import { extractTerminalLinks } from "@t3tools/terminal-ghostty/links";
 import {
   advanceTerminalSelectionClickSequence,
   applyTerminalCopyEvent,
@@ -23,13 +22,16 @@ import {
   terminalWheelDeltaRows,
   GhosttyTerminalSurface,
   type GhosttyTerminalSurfaceOptions,
-} from "@falq/terminal-ghostty/surface";
+} from "@t3tools/terminal-ghostty/surface";
 
-vi.mock("../../wasm/falq-compute.wasm?url", async () => ({
-  default: (await import("../../wasm/falq-compute.wasm?inline")).default,
+vi.mock("@t3tools/terminal-ghostty/vendor/ghostty-vt.wasm?url", async () => ({
+  default: (await import("@t3tools/terminal-ghostty/vendor/ghostty-vt.wasm?inline")).default,
 }));
-vi.mock("@falq/terminal-ghostty/links", async (importOriginal) => {
-  const links = await importOriginal<typeof import("@falq/terminal-ghostty/links")>();
+vi.mock("@t3tools/terminal-ghostty/vendor/ghostty-write-pty.wasm?url&no-inline", async () => ({
+  default: (await import("@t3tools/terminal-ghostty/vendor/ghostty-write-pty.wasm?inline")).default,
+}));
+vi.mock("@t3tools/terminal-ghostty/links", async (importOriginal) => {
+  const links = await importOriginal<typeof import("@t3tools/terminal-ghostty/links")>();
   return { ...links, extractTerminalLinks: vi.fn(links.extractTerminalLinks) };
 });
 
@@ -250,6 +252,7 @@ describe("GhosttyTerminalSurface visibility", () => {
         }
       },
     );
+    Object.assign(window, { ResizeObserver });
     const snapshot = vi.spyOn(GhosttyTerminalCore.prototype, "snapshot");
     const onData = vi.fn<(data: string) => void>();
 
@@ -529,9 +532,7 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(harness.onData).not.toHaveBeenCalled();
   });
 
-  // The `it.fails` tests in this file describe what ghostty-vt did and the Blood engine does not
-  // do yet. Each starts to fail, and becomes a plain `it`, once the engine supports it.
-  it.fails("sends Ctrl+Alt+C to the terminal program even with a selection", async () => {
+  it("sends Ctrl+Alt+C to the terminal program even with a selection", async () => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64" });
     const harness = createHarness();
     const surface = await harness.create({ beforeKey: () => true });
@@ -543,7 +544,7 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(surface.getSelection()).toBe("selected");
   });
 
-  it.fails("sends nothing for Ctrl+Shift+C or Ctrl+Insert without a selection but keeps Ctrl+C", async () => {
+  it("sends nothing for Ctrl+Shift+C or Ctrl+Insert without a selection but keeps Ctrl+C", async () => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64" });
     const harness = createHarness();
     const surface = await harness.create({ beforeKey: () => true });
@@ -563,7 +564,7 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(harness.onData).not.toHaveBeenCalled();
   });
 
-  it.fails("reports Kitty releases only for presses encoded by this surface", async () => {
+  it("reports Kitty releases only for presses encoded by this surface", async () => {
     const harness = createHarness();
     const surface = await harness.create({ beforeKey: () => true });
     surface.write("\x1b[>11u");
@@ -701,7 +702,7 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(harness.onData.mock.calls.filter(([data]) => data === "clipboard text")).toHaveLength(3);
   });
 
-  it.fails("leaves Ctrl+Alt+V on Windows and Ctrl+V on Linux to the terminal program", async () => {
+  it("leaves Ctrl+Alt+V on Windows and Ctrl+V on Linux to the terminal program", async () => {
     const harness = createHarness();
     const readText = vi.fn(() => Promise.resolve("echo hi"));
     vi.stubGlobal("navigator", { platform: "Win32", clipboard: { readText } });
@@ -746,6 +747,8 @@ describe("GhosttyTerminalSurface visibility", () => {
   it.each([
     { name: "Ctrl+C", key: "c", code: "KeyC", kitty: false, sent: "\x03" },
     { name: "Ctrl+D", key: "d", code: "KeyD", kitty: false, sent: "\x04" },
+    // Kitty mode sends CSI u instead of a control byte; Caps Lock makes the key uppercase.
+    { name: "Kitty Ctrl+D", key: "D", code: "KeyD", kitty: true, sent: "\x1b[100;5u" },
   ])("does not send a pending paste into the next prompt after $name", async (press) => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64" });
     const harness = createHarness();
@@ -756,18 +759,6 @@ describe("GhosttyTerminalSurface visibility", () => {
     await pending;
     await surface.pasteFromClipboard(() => Promise.resolve("fresh"));
     expect(harness.onData.mock.calls).toEqual([[press.sent], ["fresh"]]);
-  });
-
-  it.fails("does not send a pending paste into the next prompt after Kitty Ctrl+D", async () => {
-    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
-    const harness = createHarness();
-    const surface = await harness.create({ beforeKey: () => true });
-    surface.write("\x1b[>1u");
-    const pending = surface.pasteFromClipboard(() => Promise.resolve("stale"));
-    key(surface, "D", "KeyD", { ctrlKey: true });
-    await pending;
-    await surface.pasteFromClipboard(() => Promise.resolve("fresh"));
-    expect(harness.onData.mock.calls).toEqual([["\x1b[100;5u"], ["fresh"]]);
   });
 
   it.each(["hidden", "blurred"])(
@@ -954,7 +945,7 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(surface.findMatches("error")).toHaveLength(0);
   });
 
-  it.fails("does not treat a click at the start of a previous drag as a double-click", async () => {
+  it("does not treat a click at the start of a previous drag as a double-click", async () => {
     const harness = createHarness();
     const surface = await harness.create();
     surface.write("hello world");
@@ -1017,7 +1008,7 @@ describe("GhosttyTerminalSurface visibility", () => {
     expect(surface.getSelection()).toBe("row 6\nrow 7\nrow 8");
   });
 
-  it.fails("reuses an OSC 8 hover range until output changes the viewport", async () => {
+  it("reuses an OSC 8 hover range until output changes the viewport", async () => {
     const harness = createHarness();
     const surface = await harness.create();
     const link = (label: string) => `\x1b]8;;https://t3.codes\x1b\\${label}\x1b]8;;\x1b\\`;
@@ -1172,6 +1163,45 @@ describe("GhosttyTerminalSurface visibility", () => {
       }),
     );
     expect(harness.onData.mock.calls).toEqual([["\x1b[<64;1;1M".repeat(3)]]);
+  });
+
+  it.each([
+    ["at 100% zoom", 120, {}],
+    [
+      "in a browser tab at 110% zoom",
+      109,
+      {
+        devicePixelRatio: 1.1,
+        outerWidth: 900,
+        innerWidth: 818,
+        outerHeight: 700,
+        innerHeight: 506,
+      },
+    ],
+  ])("sends one mouse wheel report per notch of a mechanical wheel %s", async (_, delta, view) => {
+    const harness = createHarness();
+    Object.assign(window, view);
+    const surface = await harness.create();
+    surface.write("\x1b[?1000h\x1b[?1006h");
+    harness.flushFrame();
+    for (let notch = 0; notch < 3; notch += 1) {
+      // Chromium on Linux reports one notch as a single event of 120px over the zoom.
+      harness.canvas.dispatchEvent(
+        Object.assign(new Event("wheel", { cancelable: true }), {
+          deltaY: delta,
+          deltaMode: 0,
+          wheelDeltaY: -delta,
+          clientX: 5,
+          clientY: 5,
+          buttons: 0,
+        }),
+      );
+    }
+    expect(harness.onData.mock.calls).toEqual([
+      ["\x1b[<65;1;1M"],
+      ["\x1b[<65;1;1M"],
+      ["\x1b[<65;1;1M"],
+    ]);
   });
 
   it("reports browser Back and Forward as side buttons rather than scrolls", async () => {

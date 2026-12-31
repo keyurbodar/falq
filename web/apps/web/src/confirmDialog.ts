@@ -1,4 +1,4 @@
-import type { ConfirmDialogOptions, ConfirmDialogVariant } from "@falq/contracts/ipc";
+import type { ConfirmDialogOptions, ConfirmDialogVariant } from "@t3tools/contracts/ipc";
 import type { ReactNode } from "react";
 
 import { useThreadPopoutStore } from "./threadPopoutStore";
@@ -6,20 +6,13 @@ import { useThreadPopoutStore } from "./threadPopoutStore";
 type ConfirmDialogRequestOptions = ConfirmDialogOptions & {
   /** Scrolls between the question and the buttons. */
   readonly details?: ReactNode;
-  /** Plain-text detail shown in sealed dialogs while extensions are active. */
-  readonly detailsText?: string | undefined;
-  /** Route through the sealed prompt surface when extensions are active. */
-  readonly sealed?: boolean | undefined;
 };
 
 type Confirmation = {
-  readonly id: number;
   readonly message: string;
   readonly variant: ConfirmDialogVariant;
   readonly initialFocus: ConfirmDialogOptions["initialFocus"];
   readonly details: ReactNode;
-  readonly detailsText: string | undefined;
-  readonly sealed: boolean;
 };
 
 type ConfirmDialogState =
@@ -30,7 +23,6 @@ const idleState: ConfirmDialogState = { status: "idle" };
 
 function createConfirmDialogQueue() {
   let state: ConfirmDialogState = idleState;
-  let nextId = 1;
   const pending: Array<Confirmation & { resolve: (confirmed: boolean) => void }> = [];
   const listeners = new Set<() => void>();
 
@@ -42,8 +34,8 @@ function createConfirmDialogQueue() {
   function showNext() {
     const next = pending[0];
     if (!next) return publish(idleState);
-    const { id, message, variant, initialFocus, details, detailsText, sealed } = next;
-    publish({ status: "confirming", id, message, variant, initialFocus, details, detailsText, sealed });
+    const { message, variant, initialFocus, details } = next;
+    publish({ status: "confirming", message, variant, initialFocus, details });
   }
 
   function reset() {
@@ -64,13 +56,10 @@ function createConfirmDialogQueue() {
       if (listeners.size === 0) return undefined;
       return new Promise<boolean>((resolve) => {
         pending.push({
-          id: nextId++,
           message,
           variant: options?.variant ?? "default",
           initialFocus: options?.initialFocus,
           details: options?.details,
-          detailsText: options?.detailsText,
-          sealed: options?.sealed ?? false,
           resolve,
         });
         if (state.status === "idle") showNext();

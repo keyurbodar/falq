@@ -1,9 +1,9 @@
-import { CommandId, EnvironmentId, ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import { CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   OrchestrationV2ThreadShellJson,
   type OrchestrationV2ShellSnapshot,
-} from "@falq/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

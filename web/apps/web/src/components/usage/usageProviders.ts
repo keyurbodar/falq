@@ -1,6 +1,6 @@
-import { PROVIDER_DISPLAY_NAMES } from "@falq/contracts/model";
-import { ProviderDriverKind } from "@falq/contracts/providerInstance";
-import type { UsageProviderKind } from "@falq/contracts/usage";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { UsageProviderKind } from "@t3tools/contracts/usage";
 
 import type { UsageMetric } from "./usageShortcuts";
 

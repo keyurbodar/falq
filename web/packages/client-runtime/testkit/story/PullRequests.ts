@@ -1,5 +1,5 @@
-import { ProjectId, type EnvironmentId } from "@falq/contracts/baseSchemas";
-import { IssueLinkedThreadsResult } from "@falq/contracts/issue";
+import { ProjectId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { IssueLinkedThreadsResult } from "@t3tools/contracts/issue";
 import {
   PullRequestActivity,
   PullRequestChecks,
@@ -24,9 +24,9 @@ import {
   type PullRequestRef,
   type PullRequestRefreshSignal as PullRequestRefreshSignalType,
   type PullRequestUpdateInput,
-} from "@falq/contracts/pullRequest";
-import { WS_METHODS } from "@falq/contracts/rpc";
-import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
+} from "@t3tools/contracts/pullRequest";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { expect } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as PullRequestRefreshes from "../../src/state/pullRequestRefreshes.ts";

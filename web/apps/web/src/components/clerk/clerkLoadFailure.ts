@@ -1,4 +1,4 @@
-import { useClerk } from "~/cloud/clerkStub";
+import { useClerk } from "@clerk/react";
 
 export function useClerkLoadFailed() {
   return useClerk().status === "error";

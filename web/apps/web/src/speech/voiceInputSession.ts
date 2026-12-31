@@ -7,16 +7,16 @@ import {
   type VoiceInputControllerDependencies,
   type VoiceInputFailure,
   type VoiceInputState,
-} from "@falq/client-runtime/voice-input";
+} from "@t3tools/client-runtime/voice-input";
 import {
   type AttachmentAddition,
   beginAttachmentAddition,
   endAttachmentAddition,
-} from "@falq/client-runtime/state/attachments";
-import type { PreparedConnection } from "@falq/client-runtime/connection";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { EnvironmentInternalError } from "@falq/contracts/environmentHttp";
-import { type ClientSettings, DEFAULT_CLIENT_SETTINGS } from "@falq/contracts/settings";
+} from "@t3tools/client-runtime/state/attachments";
+import type { PreparedConnection } from "@t3tools/client-runtime/connection";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentInternalError } from "@t3tools/contracts/environmentHttp";
+import { type ClientSettings, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type {
   CloudSpeechModelId,
   CloudSpeechProvider,
@@ -25,8 +25,8 @@ import type {
   SpeechPostProcessingOptions,
   SpeechStreamText,
   SpeechTranscriptionOptions,
-} from "@falq/contracts/speech";
-import { encodeSpeechWav, resolveSpeechVocabulary } from "@falq/shared/speech";
+} from "@t3tools/contracts/speech";
+import { encodeSpeechWav, resolveSpeechVocabulary } from "@t3tools/shared/speech";
 import * as Schema from "effect/Schema";
 import { useEffect, useSyncExternalStore } from "react";
 
@@ -44,7 +44,7 @@ import {
   useRawAudioChoice,
 } from "./voiceConsent";
 import { getMessages, msg, useMessages } from "gt-react";
-import { translatableError } from "@falq/client-runtime/errors";
+import { translatableError } from "@t3tools/client-runtime/errors";
 
 const isEnvironmentInternalError = Schema.is(EnvironmentInternalError);
 
@@ -53,6 +53,7 @@ export const IDLE_VOICE_STATE: VoiceInputState = { phase: "idle", error: null, e
 type DraftInput = {
   readonly text: string;
   readonly selection: { readonly start: number; readonly end: number };
+  readonly appendBoundary?: VoiceDraftSnapshot["appendBoundary"];
 };
 
 /** What a recording needs from its editor, read once when it starts. */

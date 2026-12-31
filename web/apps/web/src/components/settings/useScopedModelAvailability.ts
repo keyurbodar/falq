@@ -1,10 +1,10 @@
-import { chooseSeparateModel } from "@falq/client-runtime/provider-instance-settings";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { chooseSeparateModel } from "@t3tools/client-runtime/provider-instance-settings";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   isProviderCheckoutInvestigationCapable,
   type ServerProvider,
-} from "@falq/contracts/server";
+} from "@t3tools/contracts/server";
 import {
   type ClientSettings,
   DEFAULT_SERVER_SETTINGS,
@@ -12,7 +12,7 @@ import {
   type ServerSettingsPatch,
   textGeneratorForSelection,
   type UnifiedSettings,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import * as Equal from "effect/Equal";
 import { useGT } from "gt-react";
 

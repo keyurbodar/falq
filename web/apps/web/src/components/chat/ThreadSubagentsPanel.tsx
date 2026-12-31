@@ -1,39 +1,39 @@
 import { useAtomValue } from "@effect/atom-react";
 import { textDirection } from "~/textDirection";
-import { scopeThreadRef } from "@falq/client-runtime/environment";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   sideThreadComposer,
   sideThreadKindOf,
   type SideThreadOpenIntent,
-} from "@falq/client-runtime/side-thread";
-import { threadKey } from "@falq/client-runtime/state/entities";
+} from "@t3tools/client-runtime/side-thread";
+import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   formatSubagentDisplayTitle,
   resolveSubagentMetadata,
   subagentCardDetail,
   subagentDetailPreview,
   summarizeSubagentStatuses,
-} from "@falq/client-runtime/state/subagent-display";
+} from "@t3tools/client-runtime/state/subagent-display";
 import {
   isTerminalSubagentStatus,
   promptTitle,
   workflowMemberModelSelection,
   type RuntimeSubagent,
-} from "@falq/client-runtime/state/subagentRuntime";
+} from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   deriveThreadSubagentsOverview,
   type ThreadSubagentOverviewRow,
-} from "@falq/client-runtime/state/thread-subagents";
-import { subagentRequest, threadFamilyRead } from "@falq/client-runtime/state/threads";
-import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+} from "@t3tools/client-runtime/state/thread-subagents";
+import { subagentRequest, threadFamilyRead } from "@t3tools/client-runtime/state/threads";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShell,
-} from "@falq/contracts/orchestrationV2";
-import type { ServerProvider } from "@falq/contracts/server";
-import { deriveSubagentElapsedMs } from "@falq/shared/orchestrationTiming";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import { LegendList } from "@legendapp/list/react";
 import { useNavigate } from "@tanstack/react-router";
 import * as DateTime from "effect/DateTime";
@@ -63,7 +63,6 @@ import {
   useQuietThreadProjection,
   useQuietThreadShell,
   useReopenedRemoteTasks,
-  useServerConfigs,
 } from "~/state/entities";
 import {
   useEnvironmentConnected,
@@ -73,7 +72,7 @@ import { useLinkedThreadOpener } from "~/state/linkedThreadView";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
-import { threadEnvironment, threadFamilies } from "~/state/threads";
+import { environmentThreadShells, threadEnvironment, threadFamilies } from "~/state/threads";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
@@ -857,17 +856,6 @@ function SubagentRowItem(props: {
 }
 
 export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
-  const configs = useServerConfigs();
-  if (configs.get(threadRef.environmentId) === undefined) return null;
-  return (
-    <EnabledThreadSubagentsPanel
-      key={`${threadRef.environmentId}:${threadRef.threadId}`}
-      threadRef={threadRef}
-    />
-  );
-}
-
-function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const gt = useGT();
   const m = useMessages();
   const navigate = useNavigate();
@@ -910,7 +898,7 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
     shells: descendantShells,
     reopenedRemoteTaskIds: reopenedRemoteTasks,
     isThreadHidden: (targetId) => hiddenKeys.has(threadKey({ environmentId, threadId: targetId })),
-    childShellsComplete: familyReadState === "settled",
+    excludedChildIds: useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(threadRef)),
     resolve: m,
   });
 
@@ -958,6 +946,7 @@ function EnabledThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
     }
   };
 
+  if (hiddenKeys.has(threadKey(threadRef))) return null;
   if (overview.rows.length === 0) {
     const loadingEmpty =
       familyReadState === "pending" ||

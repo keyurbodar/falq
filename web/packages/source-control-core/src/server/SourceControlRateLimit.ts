@@ -10,13 +10,13 @@ import * as Schema from "effect/Schema";
 import {
   SourceControlProviderKind as SourceControlProviderKindSchema,
   type SourceControlProviderKind,
-} from "@falq/contracts/sourceControl";
+} from "@t3tools/contracts/sourceControl";
 
 const FALLBACK_COOLDOWN = Duration.seconds(30);
 const MAX_FALLBACK_COOLDOWN = Duration.minutes(15);
 
 export const CredentialScope = Context.Reference<string>(
-  "@falq/source-control-core/server/SourceControlRateLimit/CredentialScope",
+  "@t3tools/source-control-core/server/SourceControlRateLimit/CredentialScope",
   {
     defaultValue: () => "",
   },
@@ -24,7 +24,7 @@ export const CredentialScope = Context.Reference<string>(
 
 /** Interactive requests may use reserved quota and bypass pauses caused by background reads. */
 export const Interactive = Context.Reference<boolean>(
-  "@falq/source-control-core/server/SourceControlRateLimit/Interactive",
+  "@t3tools/source-control-core/server/SourceControlRateLimit/Interactive",
   { defaultValue: () => false },
 );
 
@@ -82,7 +82,7 @@ export class SourceControlRateLimit extends Context.Service<
     ) => Effect.Effect<number | undefined>;
     readonly recordSuccess: (input: RateLimitLease) => Effect.Effect<void>;
   }
->()("@falq/source-control-core/server/SourceControlRateLimit") {}
+>()("@t3tools/source-control-core/server/SourceControlRateLimit") {}
 
 function normalizedKey(key: RateLimitKey, scope: string): string {
   return `${key.provider}\0${key.host.trim().toLowerCase()}\0${scope}`;

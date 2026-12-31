@@ -1,31 +1,30 @@
-import { mSource, getMessages, msg, type Msg } from "gt-react";
-import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { mSource, msg, type Msg } from "gt-react";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES,
   type ChatAttachment,
-} from "@falq/contracts/chatAttachment";
-import { parseScopedThreadKey } from "@falq/client-runtime/environment";
-import { translatableError, errorDisplayMessage } from "@falq/client-runtime/errors";
-import { FalqBlob, falqBlobHeaders } from "@falq/client-runtime/falq";
-import { resolveAssetUrl } from "@falq/client-runtime/state/assets";
+} from "@t3tools/contracts/chatAttachment";
+import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
+import { translatableError, errorI18nMessage } from "@t3tools/client-runtime/errors";
+import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
   ATTACHMENT_UPLOADS_PER_ENVIRONMENT,
+  attachmentUploadAdvice,
   attachmentUploadError,
   createAttachmentUploadRegistry,
-} from "@falq/client-runtime/state/attachment-uploads";
+} from "@t3tools/client-runtime/state/attachment-uploads";
 import {
   deletePendingAttachmentUpload,
   runAttachmentUploadCycle,
   verifyPersistedAttachmentUpload,
   type PersistedAttachmentVerification,
-} from "@falq/client-runtime/state/attachments";
-import { runAtomCommand } from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/attachments";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { create } from "zustand";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import {
@@ -144,64 +143,19 @@ function deletePendingUpload(environmentId: EnvironmentId, attachmentId: string)
   });
 }
 
-const decodeFalqBlob = Schema.decodeUnknownOption(Schema.fromJsonString(FalqBlob));
-
-/** The headers of an upload, and how its reply names the file when the host does so. */
-function uploadProtocol(job: UploadJob, mimeType: string) {
-  const connection = readPreparedConnection(job.environmentId);
-  if (connection?.transport !== "falq") {
-    return { headers: { "Content-Type": mimeType }, storedId: () => Option.some(undefined) };
-  }
-  const { httpAuthorization } = connection;
-  return {
-    headers: {
-      ...falqBlobHeaders({ name: job.image.name, mimeType }),
-      ...(httpAuthorization?._tag === "Bearer"
-        ? { Authorization: `Bearer ${httpAuthorization.token}` }
-        : {}),
-    },
-    storedId: (reply: string) =>
-      decodeFalqBlob(reply).pipe(
-        Option.filter((blob) => blob.ok && blob.id !== ""),
-        Option.map((blob) => blob.id),
-      ),
-  };
-}
-
-function parseUploadErrorDetail(responseText: string): string | null {
-  if (!responseText) return null;
-  try {
-    const parsed: unknown = JSON.parse(responseText);
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const record = parsed as Record<string, unknown>;
-    if (typeof record.message === "string" && record.message.trim().length > 0) {
-      return record.message.trim();
-    }
-    if (typeof record.error === "string" && record.error.trim().length > 0) {
-      return record.error.trim();
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 function uploadBytes(input: {
   readonly url: string;
   readonly file: File;
-  readonly headers: Readonly<Record<string, string>>;
-  /** The stored file's id from the reply, or none when the reply says it was not stored. */
-  readonly storedId: (reply: string) => Option.Option<string | undefined>;
+  readonly mimeType: string;
   readonly signal: AbortSignal;
   readonly onProgress: (progress: number) => void;
   readonly onTransportFailure: () => void;
-}): Promise<string | undefined> {
+}): Promise<void> {
   const xhr = new XMLHttpRequest();
-  return new Promise((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     xhr.open("POST", input.url, true);
-    xhr.withCredentials = !("Authorization" in input.headers);
     xhr.timeout = UPLOAD_STALL_TIMEOUT_MS;
-    for (const [name, value] of Object.entries(input.headers)) xhr.setRequestHeader(name, value);
+    xhr.setRequestHeader("Content-Type", input.mimeType);
     const startedAt = performance.now();
     xhr.upload.addEventListener("progress", (event) => {
       // `timeout` counts from the start of the request. Moving it forward with each progress
@@ -212,24 +166,19 @@ function uploadBytes(input: {
       }
     });
     xhr.addEventListener("load", () => {
-      const stored =
-        xhr.status >= 200 && xhr.status < 300
-          ? input.storedId(xhr.responseText)
-          : Option.none<string | undefined>();
-      if (Option.isSome(stored)) {
-        resolve(stored.value);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
       } else {
-        const detail = xhr.status >= 400 ? parseUploadErrorDetail(xhr.responseText) : null;
         reject(
-          detail
-            ? translatableError(msg`Upload rejected (${{ status: xhr.status }}): ${{ detail }}`)
-            : translatableError(msg`Upload rejected (${{ status: xhr.status }})`),
+          translatableError(
+            attachmentUploadAdvice(xhr.status) ?? msg`Upload rejected (${{ status: xhr.status }})`,
+          ),
         );
       }
     });
     xhr.addEventListener("error", () => {
       input.onTransportFailure();
-      reject(translatableError(msg("Upload failed")));
+      reject(translatableError(msg("Check the connection and try again.")));
     });
     xhr.addEventListener("timeout", () => {
       input.onTransportFailure();
@@ -333,7 +282,6 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
 
   let lastStep = -1;
   let transportFailed = false;
-  let uploadedBlobId: string | undefined;
   const result = yield* runAttachmentUploadCycle({
     registry: appAtomRegistry,
     createUploadUrl: attachmentEnvironment.createUploadUrl,
@@ -352,11 +300,11 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
     },
     transport: (url) =>
       Effect.tryPromise({
-        try: async (signal) => {
-          const storedId = await uploadBytes({
+        try: (signal) =>
+          uploadBytes({
             url,
             file,
-            ...uploadProtocol(job, mimeType),
+            mimeType,
             signal,
             onTransportFailure: () => {
               transportFailed = true;
@@ -372,26 +320,22 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
                 ...(job.previous ? { previous: job.previous } : {}),
               });
             },
-          });
-          if (storedId) uploadedBlobId = storedId;
-        },
+          }),
         catch: attachmentUploadError,
       }),
   });
   if (result.status === "uploaded") {
-    const attachmentId = uploadedBlobId ?? result.attachmentId;
     setUploadState(job.image.id, {
       status: "ready",
       environmentId: job.environmentId,
-      attachmentId,
+      attachmentId: result.attachmentId,
     });
-    stampDraftFileUpload(job, attachmentId);
+    stampDraftFileUpload(job, result.attachmentId);
     if (job.previous) {
       deletePendingUpload(job.previous.environmentId, job.previous.attachmentId);
     }
-    return attachmentId;
+    return result.attachmentId;
   }
-  const m = yield* Effect.promise(() => getMessages());
   return yield* failUpload(
     job,
     result.step === "mint"
@@ -401,7 +345,7 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
           ? msg("Not connected")
           : msg("This connection cannot upload attachments.")
         : result.error instanceof Error
-          ? msg`${{ reason: errorDisplayMessage(result.error, m) ?? result.error.message }}`
+          ? (errorI18nMessage(result.error)?.[0] ?? msg`${{ reason: result.error.message }}`)
           : msg("Upload failed"),
     result.attachmentId ?? undefined,
   ).pipe(

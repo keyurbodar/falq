@@ -1,10 +1,10 @@
 import {
   backgroundCompactionDescription,
   managedCapabilityDenial,
-} from "@falq/client-runtime/contract-labels";
-import { useAuth } from "~/cloud/clerkStub";
+} from "@t3tools/client-runtime/contract-labels";
+import { useAuth } from "@clerk/react";
 import { TriangleAlertIcon, XIcon } from "lucide-react";
-import { hiddenSettingInUse, hiddenSettingsVisible } from "@falq/client-runtime/hidden-settings";
+import { hiddenSettingInUse, hiddenSettingsVisible } from "@t3tools/client-runtime/hidden-settings";
 import { T, useGT, useMessages } from "gt-react";
 
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
@@ -51,12 +51,8 @@ export function LabsSettingsPanel() {
 
 function HiddenSettingsSection() {
   const subsection = useSettingsSubsection();
-  const visible = useClientSettings((settings) =>
-    hiddenSettingsVisible({ ...settings, hiddenSettingsUnlocked: false }),
-  );
-  const canHide = useClientSettings(
-    (settings) => !hiddenSettingInUse({ ...settings, hiddenSettingsUnlocked: false }),
-  );
+  const visible = useClientSettings(hiddenSettingsVisible);
+  const canHide = useClientSettings((settings) => !hiddenSettingInUse(settings));
   if (!visible) return null;
   return (
     <SettingsSection
@@ -66,7 +62,7 @@ function HiddenSettingsSection() {
           <Button
             size="xs"
             variant="ghost-muted"
-            onClick={() => undefined}
+            onClick={() => void updateClientSettings({ hiddenSettingsUnlocked: false })}
           >
             <T>Hide again</T>
           </Button>

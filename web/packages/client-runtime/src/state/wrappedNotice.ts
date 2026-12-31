@@ -1,5 +1,5 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { WRAPPED_UNTIL } from "@falq/shared/wrappedEveryone";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { WRAPPED_UNTIL } from "@t3tools/shared/wrappedEveryone";
 import * as Atom from "effect/reactivity/Atom";
 
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";

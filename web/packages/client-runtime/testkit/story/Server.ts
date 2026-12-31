@@ -1,7 +1,7 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ExecutionEnvironmentDescriptor } from "@falq/contracts/environment";
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import { WS_METHODS } from "@falq/contracts/rpc";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import {
   ServerLifecycleStreamEvent,
   ServerSelfUpdateError,
@@ -10,8 +10,8 @@ import {
   type ServerLifecycleStreamEvent as ServerLifecycleStreamEventType,
   type ServerLifecycleStreamReadyEvent,
   type ServerSelfUpdateOutcome,
-} from "@falq/contracts/server";
-import { ServerSettings } from "@falq/contracts/settings";
+} from "@t3tools/contracts/server";
+import { ServerSettings } from "@t3tools/contracts/settings";
 import {
   USAGE_CONTRACT_VERSION,
   UsageDay,
@@ -20,7 +20,7 @@ import {
   UsageSummary,
   UsageSummaryInput,
   type UsageSource,
-} from "@falq/contracts/usage";
+} from "@t3tools/contracts/usage";
 import { expect } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";

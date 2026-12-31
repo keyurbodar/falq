@@ -1,11 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
-import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import {
   pullRequestRoutingConnectionKey,
   pullRequestRoutingPermissionFor,
   type PullRequestRoutingPermission,
-} from "@falq/client-runtime/connection";
-import { PULL_REQUEST_ROUTING_OPTIONS } from "@falq/client-runtime/pull-request-routing-options";
+} from "@t3tools/client-runtime/connection";
+import { PULL_REQUEST_ROUTING_OPTIONS } from "@t3tools/client-runtime/pull-request-routing-options";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 

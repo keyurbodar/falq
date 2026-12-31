@@ -11,14 +11,14 @@ import {
   RunAttemptId,
   ThreadId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ExecutionNode,
   OrchestrationV2RunAttempt,
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import { ProviderInstanceId, ProviderDriverKind } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { v2Projection } from "../state/orchestrationV2TestFixtures.ts";
 import { mergeOlderHistoryIntoProjection } from "../state/threadHistoryMerge.ts";
 import { summarizeToolGroup } from "./presentation.ts";
@@ -31,6 +31,7 @@ import {
   buildThreadFeed,
   createWorkRowCopyCoordinator,
   formatItemCopyText,
+  formatLiveThoughtPreview,
   resolveWorkRowCopyText,
   workEntryRowLabel,
   threadFeedCompactionLabels,
@@ -591,6 +592,11 @@ it("keeps a long answer visible when a delegated task wakes the run after it", (
     },
     new Set(),
   ).map((entry) => entry.id);
+  expect(ids.filter((id) => id.startsWith("run-fold:"))).toEqual([
+    "run-fold:run-1",
+    "run-fold:wake",
+  ]);
+  expect(ids[ids.indexOf("run-fold:wake") - 1]).toContain("review-done");
   expect(ids.some((id) => id.includes("summary"))).toBe(true);
   expect(ids.some((id) => id.includes("status"))).toBe(true);
   expect(ids.some((id) => id.includes("read-logs"))).toBe(false);
@@ -3284,7 +3290,8 @@ it.each([false, true])(
 
 it("caps live thought previews while preserving reasoning detail", () => {
   const at = "2026-06-20T00:00:02.000Z";
-  const text = "Considering the pending approval\n".repeat(100);
+  const text = "Considering the pending approval\n".repeat(500);
+  expect(formatLiveThoughtPreview(" ".repeat(10_000) + text)).toBe(formatLiveThoughtPreview(text));
   const thought: OrchestrationV2TurnItem = {
     ...base("long-thought", at, 1),
     type: "reasoning",

@@ -237,9 +237,9 @@ describe("scoreThreadSearch", () => {
     expect(
       rankTitles("t3code", [
         thread("Fix sidebar lag", { ...busy, projectTitle: "t3code", branch: "t3code/sidebar" }),
-        thread("Falq vs Gemini Token Volume", { projectTitle: "slophouse" }),
+        thread("T3 Code vs Gemini Token Volume", { projectTitle: "slophouse" }),
       ])[0],
-    ).toBe("Falq vs Gemini Token Volume");
+    ).toBe("T3 Code vs Gemini Token Volume");
   });
 
   it("matches pull request numbers, branches, and projects with every token somewhere", () => {
@@ -869,6 +869,13 @@ describe("scoreMessageMatch", () => {
       ["osprey files missing", '"missing osprey files"', null],
       // No further apart than the server's index reads.
       [`missing${" ".repeat(17)}osprey files`, '"missing osprey files"', null],
+      ["Then run **`vp`** _test_ first", '"run vp test"', { quality: 1.25, offset: 5 }],
+      [`run${"*".repeat(8)} ${"*".repeat(8)}test`, '"run test"', null],
+      ["Then run foo_bar test", '"run foo bar"', null],
+      ["**alpha**\n\nbravo", '"alpha bravo"', null],
+      ["call **kwargs", '"call **kwargs"', { quality: 1.25, offset: 0 }],
+      // Marks in the query must not multiply the ways to read a run of them.
+      [`needle ${`${"*".repeat(16)} `.repeat(6)}wrong`, '"* * * * * * needle"', null],
       // Whole words by the rule single words follow.
       ["quickFix JSONSchema", '"fix JSON"', { quality: 1.25, offset: 5 }],
       // Past a place where the phrase only starts a longer word, emoji first or not.

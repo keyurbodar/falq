@@ -1,12 +1,12 @@
-import type { EnvironmentId, RunId } from "@falq/contracts/baseSchemas";
-import type { OrchestrationV2Run } from "@falq/contracts/orchestrationV2";
+import type { EnvironmentId, RunId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { useSyncExternalStore } from "react";
 
 import type { Thread } from "../../types";
 import { useServerConfigs } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
-import { offeredPromptSuggestion } from "@falq/client-runtime/state/thread-activity-announcement";
+import { offeredPromptSuggestion } from "@t3tools/client-runtime/state/thread-activity-announcement";
 
 // Dismissed suggestions, keyed by environment and run, shared by every mounted composer and kept
 // across remounts. Run ids derive from thread ids, which can repeat across environments.
@@ -35,7 +35,7 @@ export function usePromptSuggestion(
   environmentId: EnvironmentId,
   thread: Thread | undefined,
   runs: ReadonlyArray<OrchestrationV2Run>,
-): { readonly suggestion: string | null; readonly dismiss: () => void } {
+) {
   // Older servers decode the missing setting as false, so true also proves the method exists.
   const enabled = useServerConfigs().get(environmentId)?.settings.promptSuggestionsEnabled === true;
   const { data } = useEnvironmentQuery(
@@ -51,7 +51,7 @@ export function usePromptSuggestion(
   const offered = offeredPromptSuggestion(data, thread?.latestRun, runs);
   return {
     suggestion:
-      offered && !dismissed.has(dismissKey(environmentId, offered.runId)) ? offered.text : null,
+      offered && !dismissed.has(dismissKey(environmentId, offered.runId)) ? offered : null,
     dismiss: () => {
       if (offered === null) return;
       dismissedKeys = new Set(dismissedKeys).add(dismissKey(environmentId, offered.runId));

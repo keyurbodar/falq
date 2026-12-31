@@ -2,20 +2,20 @@ import type {
   AuthEnvironmentScope,
   AuthSessionState,
   EnvironmentAuthorizationError,
-} from "@falq/contracts/auth";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { ScopedProjectRef } from "@falq/contracts/environment";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import {
   PeerLink,
   PeerLinkSummary,
   type PeerLinkSummary as PeerLinkSummaryType,
-} from "@falq/contracts/peerLink";
+} from "@t3tools/contracts/peerLink";
 import {
   ProjectReadFileError,
   ProjectReadFileResult,
   type ProjectReadFileResult as ProjectReadFileResultType,
-} from "@falq/contracts/project";
-import { WS_METHODS } from "@falq/contracts/rpc";
+} from "@t3tools/contracts/project";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { expect } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";

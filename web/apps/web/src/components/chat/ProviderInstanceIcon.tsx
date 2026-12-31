@@ -6,9 +6,9 @@ import {
   providerInstanceGlyphs,
   providerInstanceInitials,
   providerInstanceTabMetrics,
-} from "@falq/client-runtime/state/provider-instance-display";
+} from "@t3tools/client-runtime/state/provider-instance-display";
 
-import { ProviderDriverKind } from "@falq/contracts/providerInstance";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   AnthropicIcon,
   AntigravityIcon,

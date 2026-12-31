@@ -7,50 +7,39 @@ import {
 import wordsWasm from "@pierre/words/wasm";
 import { decodeHTML, decodeHTMLAttribute } from "entities";
 import { find, html as htmlSchema, svg as svgSchema } from "property-information";
-import { resolveCodexArtifactTemplate } from "@falq/shared/codexArtifactTemplates";
-import { resolveCodexFileCitationLink } from "@falq/shared/codexFileCitations";
-import { blankCodexQuestionFences } from "@falq/shared/codexQuestionBlocks";
-import type { ReferenceAutolink } from "@falq/client-runtime/source-control-clients";
-import { expandGithubEmojiAliases } from "@falq/client-runtime/pull-request-markdown";
-import { resolveChangeRequestMediaUrl } from "@falq/client-runtime/pull-request-references";
-import { markdownWithWholeDisplayMath, mayContainMath } from "@falq/shared/markdownDisplayMath";
-import { expandIndentedCodeTabs } from "@falq/shared/markdownListIndentation";
-import { ascendingRangeLookup, type MarkdownRange } from "@falq/shared/markdownRanges";
-import { taskListMarkerOffset } from "@falq/shared/markdownTaskEdits";
+import { resolveCodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
+import { resolveCodexFileCitationLink } from "@t3tools/shared/codexFileCitations";
+import { blankCodexQuestionFences } from "@t3tools/shared/codexQuestionBlocks";
+import type { ReferenceAutolink } from "@t3tools/client-runtime/source-control-clients";
+import { expandGithubEmojiAliases } from "@t3tools/client-runtime/pull-request-markdown";
+import { resolveChangeRequestMediaUrl } from "@t3tools/client-runtime/pull-request-references";
+import { markdownWithWholeDisplayMath, mayContainMath } from "@t3tools/shared/markdownDisplayMath";
+import { expandIndentedCodeTabs } from "@t3tools/shared/markdownListIndentation";
+import { ascendingRangeLookup, type MarkdownRange } from "@t3tools/shared/markdownRanges";
+import { taskListMarkerOffset } from "@t3tools/shared/markdownTaskEdits";
 import {
   GITHUB_ALERT_MARKER,
   GITHUB_ALERT_MARKER_PREFIX,
-} from "@falq/shared/markdownGithubAlerts";
-import { parseUrl } from "@falq/shared/url";
-import { isWindowsDrivePath } from "@falq/shared/path";
-import { absoluteFilePathMatches, literalFileLinkLabel } from "@falq/shared/markdownLinks";
+} from "@t3tools/shared/markdownGithubAlerts";
+import { parseUrl } from "@t3tools/shared/url";
+import { isWindowsDrivePath } from "@t3tools/shared/path";
+import { absoluteFilePathMatches, literalFileLinkLabel } from "@t3tools/shared/markdownLinks";
 import {
   rehypeNormalizeLocalFileLinks,
   rehypePreserveImageSourceMeta,
   sanitizeChatHast,
-} from "@falq/shared/markdownHast";
+} from "@t3tools/shared/markdownHast";
 
 import { rehypeChipPunctuation } from "../components/chat/markdownChipPunctuation";
 import { createHeadingIds, rehypeHeadingIds } from "../components/chat/markdownFragments";
 import { rehypeTextDirection } from "../components/chat/markdownTextDirection";
-import { setBareLinkMeasure } from "@falq/shared/markdownClipboard";
-import { THREAD_LINK_PROTOCOL } from "@falq/shared/threadLinks";
-
-const BARE_CUSTOM_LINK = new RegExp(`${THREAD_LINK_PROTOCOL}://[^\\s<>()]+`, "g");
-function bareThreadLinkMatches(text: string) {
-  return text.matchAll(BARE_CUSTOM_LINK);
-}
-function bareThreadLinkUnderscores(markdown: string): Set<number> | undefined {
-  if (!markdown.includes(`${THREAD_LINK_PROTOCOL}://`) || !markdown.includes("_")) return undefined;
-  const offsets = new Set<number>();
-  for (const match of markdown.matchAll(BARE_CUSTOM_LINK)) {
-    const start = match.index ?? 0;
-    const end = start + match[0].length;
-    for (let i = start; i < end; i++) if (markdown[i] === "_") offsets.add(i);
-  }
-  return offsets.size ? offsets : undefined;
-}
-import { THREAD_FIND_BLOCK_TAGS } from "@falq/shared/threadFindBlockTags";
+import { setBareLinkMeasure } from "@t3tools/shared/markdownClipboard";
+import {
+  bareThreadLinkMatches,
+  bareThreadLinkUnderscores,
+  THREAD_LINK_PROTOCOL,
+} from "@t3tools/shared/threadLinks";
+import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindBlockTags";
 import { CLOSES_PARAGRAPH, hastSize, type HtmlBlock, htmlBlocks, TAG, VOID } from "./htmlBlocks";
 
 /** What a kind of message adds to chat Markdown. Pass a stable object: renderers cache by it. */

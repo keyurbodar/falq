@@ -1,4 +1,4 @@
-import { type RepositoryIdentity, repositoryGroupingKeyOf } from "@falq/contracts/environment";
+import { type RepositoryIdentity, repositoryGroupingKeyOf } from "@t3tools/contracts/environment";
 
 type Repository = Pick<RepositoryIdentity, "canonicalKey" | "origin">;
 

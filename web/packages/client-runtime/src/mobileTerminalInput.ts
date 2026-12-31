@@ -1,9 +1,9 @@
-import type { ExecutionEnvironmentPlatformOs } from "@falq/contracts/environment";
+import type { ExecutionEnvironmentPlatformOs } from "@t3tools/contracts/environment";
 import {
   chunkTerminalWrite,
   terminalWritePhase,
   type TerminalWriteInput,
-} from "@falq/contracts/terminal";
+} from "@t3tools/contracts/terminal";
 
 export type PendingModifier = "ctrl" | "meta";
 export type HostPlatform = "mac" | "linux" | "windows" | "unknown";

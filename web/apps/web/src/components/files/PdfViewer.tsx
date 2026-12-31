@@ -1,6 +1,5 @@
-import { useAtomValue } from "@effect/atom-react";
 import { FilePasswordPrompt } from "./FilePasswordPrompt";
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   useEffect,
   useEffectEvent,
@@ -17,10 +16,12 @@ import { useMessages, msg, useGT, plural, part } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon, MinusIcon, PlusIcon, XIcon } from "lucide-react";
 import { Button } from "~/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
+import { findBarStepFromKey } from "~/keybindings";
+import { useOwnerWindow } from "~/lib/ownerWindow";
 import { cn } from "~/lib/utils";
-import { resolveShortcutCommand } from "~/keybindings";
-import { primaryServerKeybindingsAtom } from "~/state/server";
+import { registerCommands } from "~/shortcuts/dispatcher";
 import { observeResize } from "~/lib/observeResize";
+import { useOwnerPixelRatio } from "~/lib/pixelRatio";
 import {
   FileSurfaceAction,
   FileSurfaceFailure,
@@ -31,12 +32,6 @@ import { readBoundedDocument } from "./readBoundedDocument";
 import { previewErrorText } from "./previewFailureMessages";
 import { previewDownloadFailure, type PreviewFailure } from "./previewFailure";
 import { openPdf } from "./pdfDocument";
-import { parseFalqWorkspaceRawSrc } from "./BinaryViewer";
-import {
-  buildFalqWorkspacePdfPageUrl,
-  fetchFalqWorkspacePreviewPdfMeta,
-  resolveFalqEnvironmentTarget,
-} from "~/state/falqClient";
 import {
   currentPdfPage,
   foldPdfPageText,
@@ -57,91 +52,7 @@ import "./pdfViewer.css";
 
 const MAX_PAGES = 2000;
 const MAX_FIND_TEXT = 4 * 1024 * 1024;
-const BLOOD_PDF_SLICE_MIN_BYTES = 5 * 1024 * 1024;
-const BLOOD_PDF_SLICE_MIN_PAGES = 20;
-const BLOOD_PDF_SLICE_CACHE_SIZE = 12;
-
-function createSlicedPdfProxy(input: {
-  readonly numPages: number;
-  readonly httpBaseUrl: string;
-  readonly token: string | null;
-  readonly projectId: string;
-  readonly path: string;
-  readonly cwd?: string | undefined;
-}): { readonly proxy: PDFDocumentProxy; readonly destroy: () => Promise<void> } {
-  const pageTasks = new Map<
-    number,
-    { readonly task: ReturnType<typeof openPdf>; readonly doc: PDFDocumentProxy }
-  >();
-  const inflight = new Map<number, Promise<PDFDocumentProxy>>();
-  let destroyed = false;
-
-  const loadSliceDoc = (pageNumber: number): Promise<PDFDocumentProxy> => {
-    const cached = pageTasks.get(pageNumber);
-    if (cached) {
-      pageTasks.delete(pageNumber);
-      pageTasks.set(pageNumber, cached);
-      return Promise.resolve(cached.doc);
-    }
-    const existing = inflight.get(pageNumber);
-    if (existing) return existing;
-    const url = buildFalqWorkspacePdfPageUrl({
-      httpBaseUrl: input.httpBaseUrl,
-      projectId: input.projectId,
-      path: input.path,
-      page: pageNumber,
-      cwd: input.cwd,
-    });
-    const promise = fetch(
-      url,
-      input.token ? { headers: { authorization: `Bearer ${input.token}` } } : undefined,
-    )
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const bytes = await res.arrayBuffer();
-        const sliceTask = openPdf(bytes);
-        const doc = await sliceTask.promise;
-        if (destroyed) {
-          void sliceTask.destroy();
-          throw new Error("PDF viewer disposed");
-        }
-        pageTasks.set(pageNumber, { task: sliceTask, doc });
-        while (pageTasks.size > BLOOD_PDF_SLICE_CACHE_SIZE) {
-          const oldest = pageTasks.keys().next();
-          if (oldest.done) break;
-          const evicted = pageTasks.get(oldest.value);
-          pageTasks.delete(oldest.value);
-          void evicted?.task.destroy();
-        }
-        return doc;
-      })
-      .finally(() => {
-        inflight.delete(pageNumber);
-      });
-    inflight.set(pageNumber, promise);
-    return promise;
-  };
-
-  const destroy = async () => {
-    destroyed = true;
-    const entries = [...pageTasks.values()];
-    pageTasks.clear();
-    inflight.clear();
-    await Promise.allSettled(entries.map((entry) => entry.task.destroy()));
-  };
-
-  const proxy = {
-    numPages: input.numPages,
-    getPage: async (pageNumber: number) => {
-      const slice = await loadSliceDoc(pageNumber);
-      return slice.getPage(1);
-    },
-    getDestination: async () => null,
-    getPageIndex: async () => -1,
-  } as unknown as PDFDocumentProxy;
-
-  return { proxy, destroy };
-}
+const PDF_MAX_ZOOM_LABEL = `${Math.round(PDF_MAX_ZOOM * 100)}%`;
 
 const MAX_POSITIONS = 50;
 type PdfPosition = PdfViewState & { width: number; ratios: readonly number[] };
@@ -174,6 +85,7 @@ function PdfPage(props: {
   document: PDFDocumentProxy;
   index: number;
   width: number;
+  pixelRatio: number;
   query: string;
   onSize: (index: number, ratio: number) => void;
   onError: (error: string) => void;
@@ -187,7 +99,7 @@ function PdfPage(props: {
   const canvas = useRef<HTMLCanvasElement>(null);
   const text = useRef<HTMLDivElement>(null);
   const painted = useRef<PDFDocumentProxy>(null);
-  const { document: pdf, index, width, onSize, onError } = props;
+  const { document: pdf, index, width, pixelRatio, onSize, onError } = props;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Render the PDF page canvas and text layer, cancelling tasks and releasing pdf.js page resources on cleanup.
   useEffect(() => {
     let cancelled = false;
@@ -209,8 +121,7 @@ function PdfPage(props: {
       onSize(index, natural.height / natural.width);
       const viewport = page.getViewport({ scale: width / natural.width });
       const ratio = Math.min(
-        2,
-        window.devicePixelRatio || 1,
+        pixelRatio,
         Math.sqrt((8 * 1024 * 1024) / (viewport.width * viewport.height)),
       );
       // Resizing a canvas blanks it, so the page paints off screen and replaces the old one whole.
@@ -278,7 +189,7 @@ function PdfPage(props: {
       // Release operator lists when virtual pages leave the viewport.
       void Promise.allSettled([paint?.promise]).then(() => loadedPage?.cleanup());
     };
-  }, [pdf, index, width, onSize, onError]);
+  }, [pdf, index, width, pixelRatio, onSize, onError]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Highlight pdf.js-owned text nodes and observe asynchronous text layer mutations for the current search query.
   useEffect(() => {
     const node = text.current;
@@ -374,7 +285,8 @@ export default function PdfViewer(props: {
   const m = useMessages();
   const readMessages = useEffectEvent(() => m);
   const gt = useGT();
-  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const view = useOwnerWindow();
+  const pagePixelRatio = Math.min(2, useOwnerPixelRatio());
   const [savedPosition] = useState(() =>
     props.positionKey === undefined ? undefined : positions.get(props.positionKey),
   );
@@ -418,18 +330,12 @@ export default function PdfViewer(props: {
   const [finding, setFinding] = useState(false);
   const [findError, setFindError] = useState<string | null>(null);
   const [match, setMatch] = useState(0);
+  const root = useRef<HTMLDivElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const find = useRef<HTMLInputElement>(null);
   const findText = useRef<{
     pdf: PDFDocumentProxy;
     pages: { extractedLength: number; folded: string }[];
-  } | null>(null);
-  const bloodPdfContext = useRef<{
-    readonly httpBaseUrl: string;
-    readonly token: string | null;
-    readonly projectId: string;
-    readonly path: string;
-    readonly cwd?: string | undefined;
   } | null>(null);
   const zoomAnchor = useRef<{
     page: number;
@@ -462,131 +368,96 @@ export default function PdfViewer(props: {
     setFindError(null);
     setFinding(false);
   };
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Registers the find shortcut while a document is shown.
+  useEffect(() => {
+    if (!ready) return;
+    return registerCommands(
+      {
+        "preview.find": (event) => {
+          // Hidden panel tabs stay mounted.
+          if (!root.current?.getClientRects().length) return false;
+          event.preventDefault();
+          event.stopPropagation();
+          setFindOpen(true);
+          find.current?.focus({ preventScroll: true });
+          find.current?.select();
+        },
+      },
+      {
+        view,
+        // Ahead of the chat, which takes the find shortcut while focus is in a dialog.
+        capture: true,
+        context: () => ({ previewFocus: true, previewOpen: true, rightPanelOpen: true }),
+        // A dialog opens with focus on its header, so focus anywhere in the dialog or panel counts,
+        // except in the file tree, which has its own search.
+        when: () => {
+          const focused = view.document.activeElement;
+          const host =
+            root.current?.closest('[role="dialog"], [data-preview-panel-mode]') ?? root.current;
+          return (
+            host?.contains(focused) === true &&
+            focused?.closest("[data-file-browser-panel]") == null
+          );
+        },
+      },
+    );
+  }, [ready, view]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Own the PDF fetch, load timeout, and pdf.js document task across source changes, retries, and unmounts.
   useEffect(() => {
     const controller = new AbortController();
     let disposed = false;
     let task: ReturnType<typeof openPdf> | undefined;
-    let destroySlicedProxy: (() => Promise<void>) | undefined;
-    bloodPdfContext.current = null;
     const startTimeout = () =>
       setTimeout(() => {
         setError(readMessages()(msg("This PDF took too long to load. Try again.")));
         controller.abort();
         void task?.destroy();
-        void destroySlicedProxy?.();
       }, 30_000);
     let timeout = allowLargeFile ? undefined : startTimeout();
-
-    const loadFullPdf = async () => {
-      const bytes = await readBoundedDocument(
-        src,
-        controller.signal,
-        allowLargeFile ? Infinity : 50 * 1024 * 1024,
-        {
-          cache: revision > 0 ? "reload" : "default",
-        },
-      );
-      controller.signal.throwIfAborted();
-      setRetrying(false);
-      if (timeout === undefined) timeout = startTimeout();
-      task = openPdf(bytes);
-      task.onPassword = (updatePassword: (password: string) => void, reason: number) => {
-        if (controller.signal.aborted) return;
-        clearTimeout(timeout);
-        submitPassword.current = (password) => {
-          submitPassword.current = null;
-          timeout = startTimeout();
-          updatePassword(password);
+    void readBoundedDocument(src, controller.signal, allowLargeFile ? Infinity : 50 * 1024 * 1024, {
+      cache: revision > 0 ? "reload" : "default",
+    })
+      .then(async (bytes) => {
+        controller.signal.throwIfAborted();
+        setRetrying(false);
+        if (timeout === undefined) timeout = startTimeout();
+        task = openPdf(bytes);
+        task.onPassword = (updatePassword: (password: string) => void, reason: number) => {
+          if (controller.signal.aborted) return;
+          clearTimeout(timeout);
+          submitPassword.current = (password) => {
+            submitPassword.current = null;
+            timeout = startTimeout();
+            updatePassword(password);
+          };
+          setIncorrectPassword(reason === PasswordResponses.INCORRECT_PASSWORD);
         };
-        setIncorrectPassword(reason === PasswordResponses.INCORRECT_PASSWORD);
-      };
-      const document = await task.promise;
-      if (document.numPages > MAX_PAGES)
-        throw new Error(
-          readMessages()(
-            msg("Preview limited to 2,000 pages. Save this PDF to read it in full."),
-          ),
-        );
-      const first = (await document.getPage(1)).getViewport({ scale: 1 });
-      const sizes = await Promise.all(
-        Array.from({ length: Math.min(initialPage + 1, document.numPages) }, async (_, index) => {
-          const size = (await document.getPage(index + 1)).getViewport({ scale: 1 });
-          return size.height / size.width;
-        }),
-      );
-      if (controller.signal.aborted) return;
-      setPageWidth(first.width);
-      setRatios(
-        savedPosition?.ratios.length === document.numPages
-          ? savedPosition.ratios
-          : Array.from(
-              { length: document.numPages },
-              (_, index) => sizes[index] ?? first.height / first.width,
+        const document = await task.promise;
+        if (document.numPages > MAX_PAGES)
+          throw new Error(
+            readMessages()(
+              msg("Preview limited to 2,000 pages. Save this PDF to read it in full."),
             ),
-      );
-      setPdf(document);
-    };
-
-    void (async () => {
-      const workspaceRef = parseFalqWorkspaceRawSrc(src);
-      if (workspaceRef !== null) {
-        try {
-          const target = await resolveFalqEnvironmentTarget(null);
-          if (!controller.signal.aborted && target !== null) {
-            const meta = await fetchFalqWorkspacePreviewPdfMeta({
-              httpBaseUrl: target.httpBaseUrl,
-              token: target.token,
-              projectId: workspaceRef.projectId,
-              path: workspaceRef.path,
-              cwd: workspaceRef.cwd,
-            });
-            if (!controller.signal.aborted && meta !== null && meta.ok && meta.page_count > 0) {
-              bloodPdfContext.current = {
-                httpBaseUrl: target.httpBaseUrl,
-                token: target.token,
-                projectId: workspaceRef.projectId,
-                path: workspaceRef.path,
-                cwd: workspaceRef.cwd,
-              };
-              const useSliced =
-                !meta.encrypted &&
-                (meta.size_bytes > BLOOD_PDF_SLICE_MIN_BYTES ||
-                  meta.page_count > BLOOD_PDF_SLICE_MIN_PAGES);
-              if (useSliced && meta.page_count <= MAX_PAGES) {
-                const sliced = createSlicedPdfProxy({
-                  numPages: meta.page_count,
-                  httpBaseUrl: target.httpBaseUrl,
-                  token: target.token,
-                  projectId: workspaceRef.projectId,
-                  path: workspaceRef.path,
-                  cwd: workspaceRef.cwd,
-                });
-                destroySlicedProxy = sliced.destroy;
-                const firstPage = await sliced.proxy.getPage(1);
-                if (controller.signal.aborted) {
-                  void sliced.destroy();
-                  return;
-                }
-                const first = firstPage.getViewport({ scale: 1 });
-                setRetrying(false);
-                setPageWidth(first.width);
-                setRatios(
-                  savedPosition?.ratios.length === meta.page_count
-                    ? savedPosition.ratios
-                    : Array.from({ length: meta.page_count }, () => first.height / first.width),
-                );
-                setPdf(sliced.proxy);
-                return;
-              }
-            }
-          }
-        } catch {
-          // Blood PDF meta/slice unavailable -> fall back to full PDF download below.
-        }
-      }
-      await loadFullPdf();
-    })()
+          );
+        const first = (await document.getPage(1)).getViewport({ scale: 1 });
+        const sizes = await Promise.all(
+          Array.from({ length: Math.min(initialPage + 1, document.numPages) }, async (_, index) => {
+            const size = (await document.getPage(index + 1)).getViewport({ scale: 1 });
+            return size.height / size.width;
+          }),
+        );
+        if (controller.signal.aborted) return;
+        setPageWidth(first.width);
+        setRatios(
+          savedPosition?.ratios.length === document.numPages
+            ? savedPosition.ratios
+            : Array.from(
+                { length: document.numPages },
+                (_, index) => sizes[index] ?? first.height / first.width,
+              ),
+        );
+        setPdf(document);
+      })
       .catch((cause: unknown) => {
         if (!disposed && !controller.signal.aborted) {
           setDownloadTooLarge(previewDownloadFailure(cause));
@@ -599,11 +470,9 @@ export default function PdfViewer(props: {
     return () => {
       disposed = true;
       submitPassword.current = null;
-      bloodPdfContext.current = null;
       controller.abort();
       clearTimeout(timeout);
       void task?.destroy();
-      void destroySlicedProxy?.();
     };
   }, [src, revision, initialPage, savedPosition, allowLargeFile]);
   const retry = () => {
@@ -809,12 +678,11 @@ export default function PdfViewer(props: {
   }, [firstMatch]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Debounce pdf.js text extraction and cancel obsolete searches when the query or document changes.
   useEffect(() => {
-    if (!pdf || !query.trim()) {
+    if (!pdf || !findOpen) {
       findText.current = null;
-      // oxlint-disable-next-line react/set-state-in-effect -- A blank query cancels the previous search.
-      setFinding(false);
       return;
     }
+    if (!query.trim()) return;
     let cancelled = false;
     const timer = setTimeout(() => {
       setFinding(true);
@@ -822,25 +690,6 @@ export default function PdfViewer(props: {
       setMatches([]);
       setMatch(0);
       void (async () => {
-        const bloodCtx = bloodPdfContext.current;
-        if (bloodCtx !== null) {
-          try {
-            const reply = await fetchFalqWorkspacePreviewPdfMeta({
-              ...bloodCtx,
-              query: query.trim(),
-            });
-            if (cancelled) return;
-            if (reply !== null && reply.ok) {
-              const serverPages = reply.matches
-                .map((hit) => hit.page - 1)
-                .filter((pageIdx) => pageIdx >= 0 && pageIdx < pdf.numPages);
-              setMatches(serverPages);
-              return;
-            }
-          } catch {
-            // Fall back to client-side pdf.js text extraction.
-          }
-        }
         if (findText.current?.pdf !== pdf) findText.current = { pdf, pages: [] };
         const { pages } = findText.current;
         const found: number[] = [];
@@ -852,18 +701,16 @@ export default function PdfViewer(props: {
           sizes.push(pageSize.height / pageSize.width);
           if (cancelled) return;
           let text = pages[index];
-          if (!text) {
-            const extracted = pdfPageText((await page.getTextContent()).items);
-            if (cancelled) return;
-            text = { extractedLength: extracted.length, folded: foldPdfPageText(extracted) };
-          }
-          size += text.extractedLength;
+          const extracted = text ? "" : pdfPageText((await page.getTextContent()).items);
+          if (cancelled) return;
+          size += text?.extractedLength ?? extracted.length;
           if (size > MAX_FIND_TEXT)
             throw new Error(
               readMessages()(
                 msg("This PDF has too much text to search. Save it to search in another app."),
               ),
             );
+          text ??= { extractedLength: extracted.length, folded: foldPdfPageText(extracted) };
           pages[index] = text;
           if (!pdfFindIncludes(text.folded, query)) continue;
           found.push(index);
@@ -877,11 +724,13 @@ export default function PdfViewer(props: {
         setMatches(found);
       })()
         .catch((cause: unknown) => {
-          if (!cancelled)
+          if (!cancelled) {
+            setMatches([]);
             setFindError(
               thrownErrorMessage(cause, readMessages()) ??
                 readMessages()(msg("Could not search this PDF.")),
             );
+          }
         })
         .finally(() => {
           if (!cancelled) setFinding(false);
@@ -891,15 +740,18 @@ export default function PdfViewer(props: {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [pdf, query]);
+  }, [pdf, findOpen, query]);
+  const hasQuery = query.trim().length > 0;
+  const fitWidthLabel = gt`Fit width`;
   const moveMatch = (direction: -1 | 1) => {
-    if (!matches.length) return;
+    if (finding || !matches.length) return;
     const next = (match + direction + matches.length) % matches.length;
     setMatch(next);
     showPage(matches[next]!);
   };
   return (
     <div
+      ref={root}
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
       onKeyDown={(event) => {
         if (
@@ -914,19 +766,6 @@ export default function PdfViewer(props: {
           event.preventDefault();
           event.stopPropagation();
           closeFind();
-          return;
-        }
-        const command = resolveShortcutCommand(event, keybindings, {
-          context: { previewFocus: true, previewOpen: true, rightPanelOpen: true },
-        });
-        if (command !== "preview.find") return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (findOpen) {
-          find.current?.focus({ preventScroll: true });
-          find.current?.select();
-        } else {
-          setFindOpen(true);
         }
       }}
     >
@@ -967,13 +806,21 @@ export default function PdfViewer(props: {
             size="xs"
             variant="ghost"
             className="shrink-0"
-            aria-label={gt`Fit width`}
+            aria-label={fitWidthLabel}
             onClick={() => {
               changeZoom(null);
               scroll.current?.scrollTo({ left: 0 });
             }}
           >
-            {zoom === null ? gt`Fit width` : `${Math.round(scale * 100)}%`}
+            <span
+              data-fit-label={fitWidthLabel}
+              data-max-zoom={PDF_MAX_ZOOM_LABEL}
+              className="inline-grid place-items-center tabular-nums before:invisible before:col-start-1 before:row-start-1 before:h-0 before:overflow-hidden before:content-[attr(data-fit-label)] after:invisible after:col-start-1 after:row-start-1 after:h-0 after:overflow-hidden after:content-[attr(data-max-zoom)]"
+            >
+              <span className="col-start-1 row-start-1">
+                {zoom === null ? fitWidthLabel : `${Math.round(scale * 100)}%`}
+              </span>
+            </span>
           </Button>
           <FileSurfaceAction
             label={gt`Zoom in`}
@@ -987,7 +834,16 @@ export default function PdfViewer(props: {
       ) : null}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {ready && findOpen ? (
-          <div className="absolute top-2 right-3 z-10 w-[min(18rem,calc(100%-1.5rem))]">
+          <div
+            className="absolute top-2 right-3 z-10 w-[min(18rem,calc(100%-1.5rem))]"
+            onKeyDown={(event) => {
+              const direction = findBarStepFromKey(event.nativeEvent, find.current);
+              if (direction === null) return;
+              event.preventDefault();
+              event.stopPropagation();
+              moveMatch(direction);
+            }}
+          >
             <InputGroup variant="popover" size="lg" role="search" aria-label={gt`Find in PDF`}>
               <InputGroupInput
                 ref={find}
@@ -1000,36 +856,27 @@ export default function PdfViewer(props: {
                 autoComplete="off"
                 value={query}
                 onChange={(event) => {
-                  setQuery(event.target.value);
+                  const next = event.target.value;
+                  setQuery(next);
                   setMatches([]);
                   setFindError(null);
-                }}
-                onKeyDown={(event) => {
-                  if (
-                    event.key !== "Enter" ||
-                    event.nativeEvent.isComposing ||
-                    event.keyCode === 229
-                  )
-                    return;
-                  event.preventDefault();
-                  event.stopPropagation();
-                  moveMatch(event.shiftKey ? -1 : 1);
+                  setFinding(next.trim().length > 0);
                 }}
               />
               <InputGroupAddon align="inline-end" inset="pill">
-                {query && !findError ? (
+                {hasQuery && !findError ? (
                   <span role="status" className="pr-1 text-xs tabular-nums text-muted-foreground">
                     {finding
                       ? gt`Searching…`
                       : `${matches.length ? match + 1 : 0}/${matches.length}`}
                   </span>
                 ) : null}
-                {query ? (
+                {hasQuery ? (
                   <Button
                     size="icon-xs"
                     variant="ghost"
                     aria-label={gt`Next matching page`}
-                    disabled={!matches.length}
+                    disabled={finding || !matches.length}
                     onClick={() => moveMatch(1)}
                   >
                     <ChevronDownIcon />
@@ -1113,7 +960,8 @@ export default function PdfViewer(props: {
                     document={pdf}
                     index={index}
                     width={width}
-                    query={query}
+                    pixelRatio={pagePixelRatio}
+                    query={findError ? "" : query}
                     onSize={onSize}
                     onError={setError}
                     onPageLink={showPage}

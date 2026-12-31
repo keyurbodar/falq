@@ -1,44 +1,44 @@
-import { backgroundActivityOverrideSettings } from "@falq/client-runtime/provider-advanced";
-import { isProviderUpdateActive } from "@falq/client-runtime/provider-update";
+import { backgroundActivityOverrideSettings } from "@t3tools/client-runtime/provider-advanced";
+import { isProviderUpdateActive } from "@t3tools/client-runtime/provider-update";
 import { SettingsGroup } from "./SettingsGroup";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
-import type { AcpRegistryUrlAuthAction } from "@falq/contracts/acpRegistry";
+import type { AcpRegistryUrlAuthAction } from "@t3tools/contracts/acpRegistry";
 import {
   AuthSettingsWriteScope,
   AuthProvidersManageScope,
   AuthOrchestrationReadScope,
-} from "@falq/contracts/auth";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import { PROVIDER_DISPLAY_NAMES } from "@falq/contracts/model";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import {
   ProviderDriverKind,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
-} from "@falq/contracts/providerInstance";
-import { type ServerProvider, resolveEnvironmentMachineKind } from "@falq/contracts/server";
+} from "@t3tools/contracts/providerInstance";
+import { type ServerProvider, resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import {
   resolveProviderInstanceEnabled,
   type ServerSettings,
   type ServerSettingsPatch,
   type UnifiedSettings,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import {
   type ModelPreferenceWrite,
   outstandingModelWrites,
   settleModelWrite,
-} from "@falq/client-runtime/provider-models";
+} from "@t3tools/client-runtime/provider-models";
 import {
   finishProviderInstanceSave,
   observeProviderInstance,
   rebaseProviderInstance,
   startProviderInstanceSave,
   trackProviderInstance,
-} from "@falq/client-runtime/provider-instance-saves";
-import { applyServerSettingsPatch } from "@falq/shared/serverSettings";
-import { providerAccountStatus } from "@falq/client-runtime/provider-sign-in";
+} from "@t3tools/client-runtime/provider-instance-saves";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import { providerAccountStatus } from "@t3tools/client-runtime/provider-sign-in";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { errorDisplayMessage, thrownErrorMessage } from "@falq/client-runtime/errors";
+import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   buildProviderInstanceOverridePatch,
   canManageProviderAccount,
@@ -58,16 +58,16 @@ import {
   resolveProviderInstanceEnablement,
   resolveRemoteOperateAccess,
   settleProviderInstanceSave,
-} from "@falq/client-runtime/provider-instance-settings";
+} from "@t3tools/client-runtime/provider-instance-settings";
 import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import {
   getBackgroundActivityPresetSettings,
   resolveServerBackgroundActivitySettings,
-} from "@falq/shared/backgroundActivitySettings";
+} from "@t3tools/shared/backgroundActivitySettings";
 import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
 import * as Result from "effect/Result";
@@ -764,10 +764,16 @@ export function EnvironmentProviderSettings({
         >
           {rows.length > 0 ? (
             <div className="min-h-0 border-b border-border/60 @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0">
-              <ScrollArea scrollFade chainVerticalScroll hideScrollbars radius="none">
+              <ScrollArea
+                scrollFade
+                chainVerticalScroll
+                hideScrollbars
+                persistentHorizontalScrollbar
+                radius="none"
+              >
                 <nav
                   aria-label={gt`Providers`}
-                  className="flex w-max gap-0.5 p-1.5 @min-[48rem]/providers:w-full @min-[48rem]/providers:flex-col"
+                  className="flex w-max gap-0.5 p-1.5 @min-[48rem]/providers:w-full @min-[48rem]/providers:contain-inline-size @min-[48rem]/providers:flex-col"
                 >
                   {rows.map(renderRow)}
                 </nav>

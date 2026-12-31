@@ -1,8 +1,8 @@
-import { scopedThreadKey } from "@falq/client-runtime/environment";
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import { parsePullRequestAnchor } from "@falq/shared/pullRequestAnchor";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { parsePullRequestAnchor } from "@t3tools/shared/pullRequestAnchor";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { type MouseEvent } from "react";
@@ -11,9 +11,9 @@ import { useMessages, msg } from "gt-react";
 import {
   resolveChangeRequestLinkTarget,
   resolvePullRequestPreviewTarget,
-} from "@falq/client-runtime/change-request-links";
+} from "@t3tools/client-runtime/change-request-links";
 
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 
 import { canOpenLinksInApp } from "../browser/browserLinkTarget";
 import { useOpenLink } from "../browser/useOpenLink";

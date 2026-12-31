@@ -3,24 +3,24 @@ import {
   linkBackBlockLabel,
   linkBatchFailureLabel,
   linkWithMintedCode,
-} from "@falq/client-runtime/link-batch";
-import { linkFormTarget, peerLinkStatusText } from "@falq/client-runtime/link-form";
+} from "@t3tools/client-runtime/link-batch";
+import { linkFormTarget, peerLinkStatusText } from "@t3tools/client-runtime/link-form";
 import {
   ANOTHER_ADDRESS,
   type LinkPairingInput,
   linkPairing,
   staleLinkChoices,
   linkRequestFailureMessage,
-} from "@falq/client-runtime/link-request";
-import { AuthAccessWriteScope, type AuthMcpClientAccess } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { PeerLinkSummary } from "@falq/contracts/peerLink";
+} from "@t3tools/client-runtime/link-request";
+import { AuthAccessWriteScope, type AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import {
   isAtomCommandInterrupted,
   atomCommandFailureMessage,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
-import { peerLinkHealth } from "@falq/client-runtime/state/peerLinks";
+} from "@t3tools/client-runtime/state/runtime";
+import { peerLinkHealth } from "@t3tools/client-runtime/state/peerLinks";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";

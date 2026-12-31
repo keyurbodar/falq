@@ -1,13 +1,13 @@
-import { AuthOrchestrationOperateScope } from "@falq/contracts/auth";
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+} from "@t3tools/client-runtime/state/runtime";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import { useDebouncedValue } from "@tanstack/react-pacer";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { T, useGT, Var, select, part, useMessages } from "gt-react";
 import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
 
@@ -18,12 +18,12 @@ import {
 } from "~/state/sourceControlActions";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
-import { parsePullRequestReference } from "@falq/client-runtime/pull-request-link-input";
+import { parsePullRequestReference } from "@t3tools/client-runtime/pull-request-link-input";
 import {
   getSourceControlPresentation,
   getSourceControlPresentationForKind,
 } from "~/sourceControlPresentation";
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { useEnvironmentQuery } from "~/state/query";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { vcsEnvironment } from "~/state/vcs";
@@ -81,6 +81,7 @@ export function PullRequestThreadDialog({
   const m = useMessages();
   const gt = useGT();
   const referenceInputRef = useRef<HTMLInputElement>(null);
+  const validationMessageId = useId();
   const [reference, setReference] = useState(initialReference ?? "");
   const [referenceDirty, setReferenceDirty] = useState(false);
   const [preparingMode, setPreparingMode] = useState<"local" | "worktree" | null>(null);
@@ -280,6 +281,8 @@ export function PullRequestThreadDialog({
               </span>
               <Input
                 ref={referenceInputRef}
+                aria-invalid={validationMessage !== null || undefined}
+                aria-describedby={validationMessage !== null ? validationMessageId : undefined}
                 placeholder={gt`${select({ term }, { mr: "MR", cr: "change request", other: "PR" })} URL, checkout command, or #42`}
                 value={reference}
                 onChange={(event) => {
@@ -301,6 +304,7 @@ export function PullRequestThreadDialog({
               />
             </label>
             <p
+              id={validationMessageId}
               aria-live="polite"
               aria-atomic="true"
               className={validationMessage === null ? "sr-only" : "mt-4 text-destructive text-xs"}

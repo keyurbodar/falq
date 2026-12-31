@@ -1,7 +1,7 @@
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import { PROVIDER_DISPLAY_NAMES } from "@falq/contracts/model";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   UsageLimitsReport,
   ProviderConsumeResetCreditInput,
@@ -10,20 +10,20 @@ import type {
   UsageLimitSourceAccount,
   UsageLimitSourceSnapshot,
   UsageLimitSourceSnapshots,
-} from "@falq/contracts/providerUsageLimits";
+} from "@t3tools/contracts/providerUsageLimits";
 import {
   type ServerProviderSlashCommand,
   type ServerProvider,
   isProviderAvailable,
-} from "@falq/contracts/server";
+} from "@t3tools/contracts/server";
 import {
   type ServerSettings,
   resolveProjectProviderInstanceEnabled,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 
 import * as DateTime from "effect/DateTime";
 
-import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
+import { isMachineLocalUrlHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
 
@@ -199,7 +199,7 @@ export const CHATGPT_WORKSPACE_USAGE_LIMIT_CODE =
   "subscription_sharing_workplace_individual_usage_limit_exceeded";
 /** OpenAI's partner guidelines fix this wording; the user sends it to their admin themselves. */
 export const CHATGPT_WORKSPACE_ADMIN_REQUEST =
-  "I've reached the limit for using my ChatGPT plan in Falq. Could you increase our workspace's usage limits so I can continue?\n\nGo to admin.openai.com → Workspace → Usage limits. Thank you!";
+  "I've reached the limit for using my ChatGPT plan in T3 Code. Could you increase our workspace's usage limits so I can continue?\n\nGo to admin.openai.com → Workspace → Usage limits. Thank you!";
 
 export function usesChatGptSharing(provider: ServerProvider | null | undefined): boolean {
   return provider?.auth.status === "authenticated" && provider.auth.subscriptionSharing === true;
@@ -371,13 +371,9 @@ function hubIdentity(environmentId: EnvironmentId, source: UsageLimitSourceSnaps
   // The server supplies canonical endpoints; native URL polyfills can misparse IPv6 hosts.
   const endpoint = source.endpoint;
   const host = endpoint?.match(/^https?:\/\/(\[[\da-f:.]+\]|[^:/?#@]+)(?::\d+)?(?:\/|$)/)?.[1];
-  const local =
-    !host ||
-    isLocalLoopbackHost(host) ||
-    isWildcardHost(host) ||
-    // Each machine resolves these to itself too; shared host classification leaves them out.
-    /\.localhost\.*$|^\[::ffff:(?:127\.|7f[\da-f]{2}:)/i.test(host);
-  return endpoint && !local ? endpoint : `${environmentId}:${source.id}`;
+  return endpoint && host && !isMachineLocalUrlHost(host)
+    ? endpoint
+    : `${environmentId}:${source.id}`;
 }
 
 export interface LimitAccount {
@@ -974,6 +970,7 @@ export function collectLimitNotices(
     const environmentLabel = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       const limits = provider.usageLimits;
+      if (limits?.usageAccessDenied) continue;
       // A bare unsupported means the account has no limits; an external usage link shows its message.
       if (
         limits?.unavailable?.reason === "unsupported" &&
@@ -1172,6 +1169,7 @@ export function hubRoutes(
   sources: UsageLimitSourceSnapshots,
   driver: ServerProvider["driver"],
   model: string | null,
+  options?: { readonly requireListedModel?: boolean },
 ): (account: UsageLimitSourceAccount) => boolean {
   // Claude Code's 1M-context suffix is not part of the model id a hub routes.
   const full = model?.replace(/\[1m\]$/i, "");
@@ -1182,6 +1180,7 @@ export function hubRoutes(
   const slug = lists(base) ? base : full;
   const listed = (account: UsageLimitSourceAccount) =>
     slug !== undefined && account.models?.includes(slug) === true;
+  if (options?.requireListedModel) return listed;
   const serving = new Set(
     sources.flatMap((source) => source.accounts.filter(listed).map((account) => account.driver)),
   );

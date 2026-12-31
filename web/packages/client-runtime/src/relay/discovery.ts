@@ -3,12 +3,12 @@ import { translatableDetail } from "../errors/translatable.ts";
 import type {
   RelayClientEnvironmentRecord,
   RelayEnvironmentStatusResponse,
-} from "@falq/contracts/relay";
-import { decodeRelayJwt } from "@falq/shared/relayJwt";
+} from "@t3tools/contracts/relay";
+import { decodeRelayJwt } from "@t3tools/shared/relayJwt";
 import {
   RelayEnvironmentConnectScope,
   RelayEnvironmentStatusScope,
-} from "@falq/contracts/relay";
+} from "@t3tools/contracts/relay";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -53,7 +53,7 @@ export class RelayEnvironmentDiscovery extends Context.Service<
     readonly state: SubscriptionRef.SubscriptionRef<RelayEnvironmentDiscoveryState>;
     readonly refresh: Effect.Effect<void>;
   }
->()("@falq/client-runtime/relay/discovery/RelayEnvironmentDiscovery") {}
+>()("@t3tools/client-runtime/relay/discovery/RelayEnvironmentDiscovery") {}
 
 export const EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE: RelayEnvironmentDiscoveryState = {
   environments: new Map(),
@@ -406,13 +406,16 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* (
         listed.every((environment) => known.has(environment.environmentId))
       ) {
         // A refresh already holding the lock checks every status itself; one queued behind
-        // this recheck publishes after it, so a late reply never overwrites newer state.
+        // this recheck publishes after it, so a late reply never overwrites newer state. After one
+        // that finished during this check, `listed` may be the older answer: list again.
         return yield* refreshLock.withPermitsIfAvailable(1)(
-          Effect.forEach(
-            listed,
-            (environment) => refreshStatus(generation, clerkToken, environment),
-            { concurrency: "unbounded", discard: true },
-          ).pipe(Effect.andThen(startFocusCooldown(generation))),
+          known === current.environments
+            ? Effect.forEach(
+                listed,
+                (environment) => refreshStatus(generation, clerkToken, environment),
+                { concurrency: "unbounded", discard: true },
+              ).pipe(Effect.andThen(startFocusCooldown(generation)))
+            : Ref.set(registrationCheckRequested, true),
         );
       }
       yield* refresh;

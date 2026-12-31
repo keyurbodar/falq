@@ -1,12 +1,12 @@
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   isNullableProjectSettingsOverride,
   type ProjectScopedServerSettingKey,
   type ProjectSettingsOverrides,
   type ServerSettings,
   type ServerSettingsPatch,
-} from "@falq/contracts/settings";
-import { resolveProjectSettings } from "@falq/shared/projectSettings";
+} from "@t3tools/contracts/settings";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Equal from "effect/Equal";
 
 import { projectWorktreeCleanupOverride } from "./worktreeCleanupSettings.ts";

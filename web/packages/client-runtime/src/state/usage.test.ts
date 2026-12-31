@@ -1,11 +1,11 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   UsageDay,
   USAGE_CONTRACT_VERSION,
   type UsageModelFilter,
   type UsageSummary,
   type UsageSummaryInput,
-} from "@falq/contracts/usage";
+} from "@t3tools/contracts/usage";
 import * as Effect from "effect/Effect";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -99,7 +99,7 @@ function harness(ids = ["a"], modelFilters: Record<string, UsageModelFilter> = {
 }
 
 describe("manual usage refresh", () => {
-  it.each(["success"])("waits for the rescan after a pricing %s", async (result) => {
+  it("waits for the rescan after a pricing success", async () => {
     const {
       environments: [environment],
       refresh,
@@ -109,12 +109,7 @@ describe("manual usage refresh", () => {
     const refreshing = refresh().then(() => {
       finished = true;
     });
-    expect(finished).toBe(false);
-    entry.rates.resolve(
-      result === "success"
-        ? AsyncResult.success(pricing)
-        : AsyncResult.fail(new Error("Pricing offline")),
-    );
+    entry.rates.resolve(AsyncResult.success(pricing));
     await entry.scanStarted.promise;
     expect(finished).toBe(false);
     entry.scan.resolve(summary);

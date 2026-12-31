@@ -9,7 +9,7 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2DomainEvent,
@@ -19,9 +19,9 @@ import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import * as DateTime from "effect/DateTime";
 
 import {
@@ -980,6 +980,19 @@ describe("provider-thread.updated", () => {
       payload: providerThread("provider-thread-next"),
     } as OrchestrationV2DomainEvent);
     expect(next?.thread.activeProviderThreadId).toBe(ProviderThreadId.make("provider-thread-next"));
+
+    const recovered = applyOrchestrationV2ProjectionEvent(next, {
+      id: "event-previous-thread-cleanup",
+      type: "provider-thread.updated",
+      threadId,
+      occurredAt: now,
+      cleanup: true,
+      payload: providerThread("provider-thread-previous", { status: "idle" }),
+    } as OrchestrationV2DomainEvent);
+    expect(recovered?.providerThreads.map((thread) => thread.status)).toEqual(["idle", "active"]);
+    expect(recovered?.thread.activeProviderThreadId).toBe(
+      ProviderThreadId.make("provider-thread-next"),
+    );
   });
 
   it("keeps the active provider thread for queued placeholders and other threads", () => {
@@ -1125,7 +1138,6 @@ describe("applyOrchestrationV2ThreadTextDelta", () => {
       updatedAt: now,
       mirrorUpdatedAt: later,
     });
-    expect(mid).not.toBeNull();
     expect(mid?.updatedAt).toEqual(later);
     expect(mid?.messages[0]).toMatchObject({ text: "Hello", streaming: true, updatedAt: now });
     expect(mid?.turnItems[0]).toMatchObject({

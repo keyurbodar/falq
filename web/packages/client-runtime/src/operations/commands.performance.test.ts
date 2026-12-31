@@ -1,4 +1,4 @@
-import { CommandId, EnvironmentId, MessageId, TurnItemId } from "@falq/contracts/baseSchemas";
+import { CommandId, EnvironmentId, MessageId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2RpcSchemas,
@@ -6,7 +6,7 @@ import {
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import { describe, expect, it } from "@effect/vitest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -169,9 +169,9 @@ const makeSupervisor = Effect.fn("CommandPerformance.makeSupervisor")(function* 
       },
     } as never),
     subscribeServerConfig: (requestInput = {}) => client.subscribeServerConfig(requestInput),
-    socketOpened: Effect.void,
     ready: Effect.void,
     probe: Effect.void,
+    socketOpened: Effect.void,
     inboundFrames: Effect.succeed(0),
     awaitingReply: Effect.succeed(false),
     closed: Effect.never,

@@ -5,7 +5,7 @@ import * as Clock from "effect/Clock";
 import type {
   RelayClientInstallProgressEvent,
   RelayClientInstallProgressStage,
-} from "@falq/contracts/relayClient";
+} from "@t3tools/contracts/relayClient";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -24,6 +24,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -186,7 +187,7 @@ export function isPinnedManagedRelayClient(client: AvailableRelayClient): boolea
 }
 
 export class RelayClient extends Context.Service<RelayClient, RelayClientShape>()(
-  "@falq/shared/relayClient",
+  "@t3tools/shared/relayClient",
 ) {}
 
 function executableFileName(platform: NodeJS.Platform): string {
@@ -310,8 +311,8 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
     executablePath: string,
     timeout: Duration.Input,
   ) {
-    return yield* spawner
-      .string(
+    return yield* Effect.gen(function* () {
+      const handle = yield* spawner.spawn(
         ChildProcess.make(executablePath, ["version"], {
           stdin: "ignore",
           stderr: "ignore",
@@ -320,13 +321,20 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
           env: { GODEBUG: "" },
           extendEnv: true,
         }),
-      )
-      .pipe(
-        Effect.map(parseCloudflaredVersionOutput),
-        Effect.timeoutOption(timeout),
-        Effect.map(Option.getOrNull),
-        Effect.orElseSucceed(() => null),
       );
+      // Windows can close stdout before it reports the exit. Releasing the child in that gap runs
+      // `taskkill /T`, which can take longer than the timeout when WMI is slow.
+      const [output] = yield* Effect.all(
+        [handle.stdout.pipe(Stream.decodeText(), Stream.mkString), handle.exitCode],
+        { concurrency: 2 },
+      );
+      return parseCloudflaredVersionOutput(output);
+    }).pipe(
+      Effect.scoped,
+      Effect.timeoutOption(timeout),
+      Effect.map(Option.getOrNull),
+      Effect.orElseSucceed(() => null),
+    );
   });
 
   // Cache successful version probes per file revision; do not let transient failures hide valid binaries.
@@ -631,7 +639,7 @@ export const makeCloudflaredRelayClient = Effect.fn("cloudflared.make")(function
     if (!releaseAsset) {
       return yield* new RelayClientInstallError({
         reason: "unsupported_platform",
-        message: `Falq does not provide a managed relay client binary for ${platform}-${arch}.`,
+        message: `T3 Code does not provide a managed relay client binary for ${platform}-${arch}.`,
       });
     }
 

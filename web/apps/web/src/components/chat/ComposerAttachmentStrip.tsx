@@ -1,13 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   ChatAttachment,
   ChatFileAttachment,
   SnapShotSource,
-} from "@falq/contracts/chatAttachment";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import { addedOrderIndex, formatAttachmentSize } from "@falq/client-runtime/state/attachments";
-import { voiceMessageDuration } from "@falq/shared/speech";
+} from "@t3tools/contracts/chatAttachment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { addedOrderIndex, formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { T, useGT, useMessages, plural, part } from "gt-react";
 import {

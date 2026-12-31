@@ -1,12 +1,12 @@
-import type { ProjectId } from "@falq/contracts/baseSchemas";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   isManagedDriverAllowed,
   type ManagedPolicySummary,
-} from "@falq/contracts/managedPolicy";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import { isProviderDriverKind } from "@falq/contracts/providerInstance";
-import type { ServerProvider } from "@falq/contracts/server";
-import { resolveReportedProviderEnabled, type ServerSettings } from "@falq/contracts/settings";
+} from "@t3tools/contracts/managedPolicy";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { isProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { resolveReportedProviderEnabled, type ServerSettings } from "@t3tools/contracts/settings";
 import { readCustomModelEntries } from "./model.ts";
 
 export type ModelListSource = {

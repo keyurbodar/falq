@@ -9,14 +9,14 @@ import {
   type FeedbackRequestItem,
   feedbackTraceLines,
   feedbackTraceSummary,
-} from "@falq/client-runtime/feedback-request";
+} from "@t3tools/client-runtime/feedback-request";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
-import type { AgentFeedbackPreview } from "@falq/contracts/agentFeedback";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { OrchestrationV2ProjectedTurnItem } from "@falq/contracts/orchestrationV2";
+} from "@t3tools/client-runtime/state/runtime";
+import type { AgentFeedbackPreview } from "@t3tools/contracts/agentFeedback";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
 import { CheckIcon, ChevronDownIcon, LockIcon, MessageSquareIcon, MinusIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState } from "react";

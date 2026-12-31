@@ -1,44 +1,45 @@
-import type { AssetImageDimensions, AssetResource } from "@falq/contracts/assets";
-import type { ThreadId } from "@falq/contracts/baseSchemas";
+import type { AssetImageDimensions, AssetResource } from "@t3tools/contracts/assets";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
+  TOOL_STOPPED_AWAITING_APPROVAL,
   type OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import {
   isToolLifecycleItemType,
   type RuntimeItemStatus,
   type ToolActivitySource,
   type ToolActivitySurface,
   type ToolActivityIcon,
-} from "@falq/contracts/providerRuntime";
-import type { ToolCallVisibility } from "@falq/contracts/settings";
+} from "@t3tools/contracts/providerRuntime";
+import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 import {
   resolveT3McpSummaryAction,
   resolveT3McpToolDefinition,
   type T3McpToolDefinition,
   type T3McpToolSummaryAction,
-} from "@falq/shared/t3McpToolPresentation";
-import { classifyMarkdownImageSource } from "@falq/client-runtime/markdown-images";
-import { formatConjunctionList } from "@falq/client-runtime/list-format";
-import { resolveMediaSource } from "@falq/client-runtime/media-source";
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
-import { viewedImageMarkdownSource } from "@falq/shared/markdownLinks";
-import { viewedImagePreviewPath } from "@falq/shared/mediaPreview";
-import { formatTokens } from "@falq/shared/usageFormat";
+} from "@t3tools/shared/t3McpToolPresentation";
+import { classifyMarkdownImageSource } from "@t3tools/client-runtime/markdown-images";
+import { formatConjunctionList } from "@t3tools/client-runtime/list-format";
+import { resolveMediaSource } from "@t3tools/client-runtime/media-source";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { viewedImageMarkdownSource } from "@t3tools/shared/markdownLinks";
+import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
+import { formatTokens } from "@t3tools/shared/usageFormat";
 import {
   classifyToolActivity,
   collectToolFilePaths,
   fileChangeOperation,
   formatSearchToolLabel,
-} from "@falq/shared/toolActivity";
-import { toolOutputIndicatesFailure } from "@falq/shared/toolOutput";
+} from "@t3tools/shared/toolActivity";
+import { toolOutputIndicatesFailure } from "@t3tools/shared/toolOutput";
 
 import {
   summarizeT3ToolCalls,
   t3ToolOutcomeLabel,
   t3ToolResultIndicatesFailure,
   type T3ToolSummaryCall,
-} from "@falq/client-runtime/t3ToolSummary";
+} from "@t3tools/client-runtime/t3ToolSummary";
 import { mSource, msg, plural, part } from "gt-i18n";
 import { t3ToolSentence } from "./t3ToolSentences.ts";
 import type { M } from "gt-i18n";
@@ -171,7 +172,7 @@ export function providerErrorPresentation(
 }
 
 export interface WorkLogPresentationEntry {
-  readonly questionAnswer?: import("@falq/contracts/providerPolicy").UserInputAttachmentAnswerPayload;
+  readonly questionAnswer?: import("@t3tools/contracts/providerPolicy").UserInputAttachmentAnswerPayload;
   readonly id: string;
   readonly createdAt: string;
   readonly label: string;
@@ -446,6 +447,18 @@ function workLogEntryIsToolLike(entry: WorkLogPresentationEntry): boolean {
   return entry.itemType !== undefined && isToolLifecycleItemType(entry.itemType);
 }
 
+// These items populate `detail` with model prose, search queries, or prompts
+// rather than tool output; scanning them misreads phrases like "ENOENT" or
+// "exit code 1" as failures and rescans large prose blocks on long threads.
+const NON_OUTPUT_DETAIL_ITEM_TYPES: ReadonlySet<WorkLogPresentationEntry["itemType"]> = new Set([
+  "reasoning",
+  "file_search",
+  "web_search",
+  "subagent",
+  "approval_request",
+  "user_input_request",
+]);
+
 function workEntryIndicatesToolFailureFromOutput(
   entry: WorkLogPresentationEntry,
   includeCommand: boolean,
@@ -457,10 +470,9 @@ function workEntryIndicatesToolFailureFromOutput(
   ) {
     return true;
   }
-  // Reasoning detail is the model's own prose (often tens of KB), not tool
-  // output: scanning it is slow on long threads and misreads phrases like
-  // "that exit code 2 is expected" as a failed tool.
-  if (!workLogEntryIsToolLike(entry) || entry.itemType === "reasoning") return false;
+  if (!workLogEntryIsToolLike(entry) || NON_OUTPUT_DETAIL_ITEM_TYPES.has(entry.itemType)) {
+    return false;
+  }
   if (
     resolveT3McpToolDefinition(workEntryToolName(entry)) &&
     t3ToolResultIndicatesFailure(workEntryToolOutput(entry))
@@ -785,9 +797,15 @@ function toolGroupStepDidNotHappen(
   entry: WorkLogPresentationEntry,
 ): boolean {
   if (entry.toolLifecycleStatus === "declined") return true;
+  const nonExecutionKind = entry.structuredPayload?.toolNonExecutionKind;
+  // A stopped step may have run until Stop; any other kind on it, such as Claude's
+  // "user-rejected", does not say which.
+  if (entry.toolLifecycleStatus === "stopped") {
+    return nonExecutionKind === TOOL_STOPPED_AWAITING_APPROVAL;
+  }
   if (entry.toolLifecycleStatus !== "failed") return false;
   // Claude reports a declined call as failed and marks it as never executed.
-  return action === "edit" || entry.structuredPayload?.toolNonExecutionKind !== undefined;
+  return action === "edit" || nonExecutionKind !== undefined;
 }
 
 function summarizeToolGroupAction(

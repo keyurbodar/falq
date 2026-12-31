@@ -1,13 +1,13 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { useMessages, msg } from "gt-react";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type ProjectListEntriesResult,
   type ProjectReadFileResult,
   ProjectReadFileError,
-} from "@falq/contracts/project";
-import { T3_PROJECT_FILE_NAME } from "@falq/contracts/t3ProjectFile";
+} from "@t3tools/contracts/project";
+import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -18,11 +18,10 @@ import type { MessageResolver } from "~/i18n/messages";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useFilesystemReadAccess } from "~/state/filesystem";
 import { projectEnvironment } from "~/state/projects";
-import type { OptimisticProjectFile } from "@falq/client-runtime/state/projects";
+import type { OptimisticProjectFile } from "@t3tools/client-runtime/state/projects";
 import { useProjectPathSearch } from "~/state/queries";
-import { revisionedQuery } from "@falq/client-runtime/state/revisionedQuery";
-import { fileContentRevision } from "@falq/shared/fileContentRevision";
-import { falqFileCache, type CachedProjectFileData } from "~/falqFileCache";
+import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
+import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 
 const EMPTY_PROJECT_FILE_PATH = "";
 const EMPTY_PROJECT_ENTRIES_QUERY_ATOM = Atom.make(
@@ -88,57 +87,6 @@ export function getProjectFileQueryAtom(
       relativePath: relativePath ?? EMPTY_PROJECT_FILE_PATH,
       ...(relativePath === T3_PROJECT_FILE_NAME ? { allowMissing: true } : {}),
     },
-  });
-}
-
-/**
- * Prefetches a workspace file through the Effect query atom and stores it in `falqFileCache`.
- * Respects `AbortSignal` so leaving a hovered file row cancels the mount cleanly.
- */
-export function prefetchProjectFileToCache(
-  environmentId: EnvironmentId,
-  cwd: string,
-  relativePath: string,
-  signal: AbortSignal,
-): Promise<CachedProjectFileData | null> {
-  if (signal.aborted) return Promise.resolve(null);
-  const cached = falqFileCache.get({ environmentId, cwd, relativePath });
-  if (cached !== null) return Promise.resolve(cached);
-
-  const atom = getProjectFileQueryAtom(environmentId, cwd, relativePath);
-  const current = appAtomRegistry.get(atom);
-  const existing = Option.getOrUndefined(AsyncResult.value(current));
-  if (existing && existing.exists !== false) {
-    return Promise.resolve(existing);
-  }
-
-  return new Promise<CachedProjectFileData | null>((resolve) => {
-    let settled = false;
-    let unmount: (() => void) | null = null;
-    let unsubscribe: (() => void) | null = null;
-
-    const finish = (value: CachedProjectFileData | null) => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener("abort", onAbort);
-      unsubscribe?.();
-      unmount?.();
-      resolve(value);
-    };
-
-    const onAbort = () => finish(null);
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    const check = (result: AsyncResult.AsyncResult<ProjectReadFileResult, unknown>) => {
-      if (result._tag === "Success") {
-        finish(result.value.exists === false ? null : result.value);
-      } else if (result._tag === "Failure") {
-        finish(null);
-      }
-    };
-
-    unmount = appAtomRegistry.mount(atom);
-    unsubscribe = appAtomRegistry.subscribe(atom, check, { immediate: true });
   });
 }
 
@@ -213,11 +161,18 @@ export function updateUnsavedProjectFile(
   });
 }
 
-/** Whether a draft waits until the person chooses between it and the file on disk. */
-export const isAnyFileChangedOnDisk = (): boolean =>
+/** Whether a file has typed text that is not on disk, going by the finished saves. */
+export const hasUnsavedProjectFile = (): boolean =>
   [...unsavedFileMounts.keys()].some((atom) => {
     const file = appAtomRegistry.get(atom);
-    return file?.saved === false && file.changedOnDisk;
+    if (file?.saved !== false) return false;
+    // An edit taken back leaves the text the file already holds.
+    const revision = fileContentRevision(file.data.contents);
+    const isFileText =
+      !file.changedOnDisk &&
+      !!file.replaces?.length &&
+      file.replaces.every((replaced) => replaced === revision);
+    return !isFileText;
   });
 
 export function confirmProjectFileQueryData(
@@ -337,6 +292,11 @@ export function useProjectFilePickerQuery(
     resolve,
   );
 
+  // The debounce can still be returning the previous checkout under the new project's heading.
+  if (search.searchedTarget.environmentId !== environmentId || search.searchedTarget.cwd !== cwd) {
+    return { entries: [], error: null, isPending: true, matchedQuery: "" };
+  }
+
   return {
     // Kept entries answer the earlier query, so pickers must not open one while this is pending.
     entries: search.entries,
@@ -378,21 +338,7 @@ export function useProjectFileQuery(
     !enabled || relativePath === null || (readError !== null && optimisticResult?.saved)
       ? null
       : optimisticResult;
-  if (canReadFiles && relativePath !== null && readData !== null && !isMissing) {
-    falqFileCache.set({ environmentId, cwd, relativePath }, readData);
-  }
-  const cachedData =
-    canReadFiles &&
-    enabled &&
-    relativePath !== null &&
-    readData === null &&
-    readError === null &&
-    optimisticFile === null
-      ? falqFileCache.get({ environmentId, cwd, relativePath })
-      : null;
-  const data = canReadFiles
-    ? (optimisticFile?.data ?? (isMissing ? null : (readData ?? cachedData)))
-    : null;
+  const data = canReadFiles ? (optimisticFile?.data ?? (isMissing ? null : readData)) : null;
   const isNotFile = readError?.failure === "path_not_file";
 
   return {
@@ -405,7 +351,7 @@ export function useProjectFileQuery(
             ? resolve(msg`'${{ path: relativePath }}' does not exist.`)
             : errorMessage(cause, resolve)
           : (fileAccess.error ?? resolve(msg("This connection cannot read host files."))),
-    isPending: isQueryEnabled && cachedData === null && (fileAccess.isPending || result.waiting),
+    isPending: isQueryEnabled && (fileAccess.isPending || result.waiting),
     readError,
     isNotFile,
     isFile: !isNotFile && (data !== null || readError?.failure === "binary_file"),

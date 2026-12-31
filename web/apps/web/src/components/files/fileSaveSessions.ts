@@ -1,15 +1,15 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import { AuthFilesystemWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { ProjectWriteFileError } from "@falq/contracts/project";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { AuthFilesystemWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProjectWriteFileError } from "@t3tools/contracts/project";
 import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
   isAtomCommandOutcomeUnknown,
   runAtomCommand,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
-import { fileContentRevision } from "@falq/shared/fileContentRevision";
+} from "@t3tools/client-runtime/state/runtime";
+import { fileContentRevision } from "@t3tools/shared/fileContentRevision";
 import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { getMessages, msg } from "gt-react";
@@ -27,10 +27,9 @@ import {
   confirmProjectFileQueryData,
   getProjectFileQueryAtom,
   getUnsavedProjectFile,
+  hasUnsavedProjectFile,
   updateUnsavedProjectFile,
 } from "./projectFilesQueryState";
-
-const hasUnsavedProjectFile = () => false;
 
 export interface FileSaveTarget {
   readonly environmentId: EnvironmentId;

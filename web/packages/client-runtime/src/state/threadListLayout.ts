@@ -12,16 +12,16 @@ import {
   pinnedThreadsByGroup,
   threadGroupPinTargets,
 } from "./threadGroups.ts";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { ScopedProjectRef } from "@falq/contracts/environment";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import {
   type ThreadGroup,
   sameThreadGroup,
   isListedThreadLineage,
   isProviderNativeSubagentThread,
-} from "@falq/contracts/orchestrationV2";
-import type { SnoozePresetSetting } from "@falq/contracts/settings";
-import { foldSearchQuery } from "@falq/shared/paletteSearch";
+} from "@t3tools/contracts/orchestrationV2";
+import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
+import { foldSearchQuery } from "@t3tools/shared/paletteSearch";
 import * as Schema from "effect/Schema";
 import { mSource, msg, type M } from "gt-i18n";
 
@@ -1376,7 +1376,8 @@ export function buildThreadListItems(input: {
         thread,
         variant: slim.has(thread) ? "slim" : "card",
         snoozed: snoozedThreads.has(thread),
-        pinned: pinnedThreads.has(thread),
+        // A pinned group brings its unpinned members into Pinned.
+        pinned: pinnedThreads.has(thread) && thread.pinnedAt != null,
         wokeAt: slim.has(thread) ? null : resolveThreadListWokeAt(thread, { now }),
         isLast: index === results.length - 1,
       })),

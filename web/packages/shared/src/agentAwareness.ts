@@ -1,10 +1,10 @@
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
   type OrchestrationV2ThreadShell,
-} from "@falq/contracts/orchestrationV2";
-import type { Project } from "@falq/contracts/project";
+} from "@t3tools/contracts/orchestrationV2";
+import type { Project } from "@t3tools/contracts/project";
 import * as DateTime from "effect/DateTime";
 
 import {

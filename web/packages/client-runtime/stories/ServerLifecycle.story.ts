@@ -1,16 +1,16 @@
-import { AgentToolsList } from "@falq/contracts/agentTools";
+import { AgentToolsList } from "@t3tools/contracts/agentTools";
 import {
   McpGatewayServers,
   McpServerIcons,
   ProviderMcpSignInCompleteResult,
-} from "@falq/contracts/provider";
-import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/provider";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   HostResourcesSnapshot,
   ResourceTelemetryHistory,
   ResourceTelemetryHistoryInput,
-} from "@falq/contracts/resourceTelemetry";
-import { WS_METHODS } from "@falq/contracts/rpc";
+} from "@t3tools/contracts/resourceTelemetry";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import {
   ServerProcessResourceHistoryInput,
   ServerProcessResourceHistoryResult,
@@ -19,9 +19,9 @@ import {
   type ServerConfig,
   type ServerLifecycleLegacyThreadMigrationPayload,
   type ServerSelfUpdateOutcome,
-} from "@falq/contracts/server";
-import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@falq/contracts/settings";
-import { UsageLimitSourceId } from "@falq/contracts/usageLimitSourceId";
+} from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";

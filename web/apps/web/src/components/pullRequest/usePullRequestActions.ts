@@ -1,33 +1,33 @@
 import { useAtomCommand } from "~/state/use-atom-command";
-import { type EnvironmentPullRequestEntry } from "@falq/client-runtime/pull-request-list-merge";
-import { scopeProjectRef } from "@falq/client-runtime/environment";
+import { type EnvironmentPullRequestEntry } from "@t3tools/client-runtime/pull-request-list-merge";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { ScopedProjectRef, ScopedThreadRef } from "@falq/contracts/environment";
+} from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   PullRequestAction,
   PullRequestDetail,
   PullRequestMergeMethod,
   PullRequestRef,
   PullRequestSummary,
-} from "@falq/contracts/pullRequest";
+} from "@t3tools/contracts/pullRequest";
 import { useMessages, msg, select, plural, part } from "gt-react";
 import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   sourceControlClients,
   type ChangeRequestTerminology,
-} from "@falq/client-runtime/source-control-clients";
-import { resolveProjectSettings } from "@falq/shared/projectSettings";
+} from "@t3tools/client-runtime/source-control-clients";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useClientSettings, useEnvironmentSettings } from "~/hooks/useSettings";
 import {
   deriveLogicalProjectKeyFromSettings,
   derivePhysicalProjectKey,
   selectProjectGroupingSettings,
-} from "@falq/client-runtime/state/project-grouping";
+} from "@t3tools/client-runtime/state/project-grouping";
 import { buildPhysicalToLogicalProjectKeyMap } from "~/sidebarProjectGrouping";
 import { useProjects } from "~/state/entities";
 import { usePrimaryEnvironmentId } from "~/state/environments";
@@ -304,7 +304,7 @@ export function usePullRequestActionRunner({
     onSuccess?.(action, result.value);
   };
 
-  return { actionPending, pendingAction, perform };
+  return { actionKey, actionPending, pendingAction, perform };
 }
 
 export function usePullRequestCloseBatch(

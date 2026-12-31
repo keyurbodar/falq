@@ -1,4 +1,4 @@
-import type { EnvironmentCloudLinkStateResult } from "@falq/contracts/environmentHttp";
+import type { EnvironmentCloudLinkStateResult } from "@t3tools/contracts/environmentHttp";
 import { describe, expect, it } from "vite-plus/test";
 
 import { cloudChangeReplacesLink } from "./t3ConnectState.ts";

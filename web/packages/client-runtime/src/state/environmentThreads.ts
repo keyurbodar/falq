@@ -1,12 +1,12 @@
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
-import { EnvironmentAuthorizationError } from "@falq/contracts/auth";
+import { EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
 import type {
   RunId,
   EnvironmentId as EnvironmentIdType,
   ThreadId as ThreadIdType,
-} from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+} from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   isOrchestrationV2WorkActive,
   ORCHESTRATION_V2_WS_METHODS,
@@ -17,9 +17,9 @@ import {
   type OrchestrationV2ThreadStreamItem,
   type OrchestrationV2ThreadTextDelta,
   type OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import { boundedSnapshotProjection } from "@falq/shared/orchestrationV2BoundedSnapshot";
-import { pendingBackgroundTurnItems } from "@falq/shared/orchestrationV2PendingBackgroundWork";
+} from "@t3tools/contracts/orchestrationV2";
+import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
+import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -2052,7 +2052,7 @@ export class EnvironmentThreads extends Context.Service<
      */
     readonly forget: (ref: ScopedThreadRef, deletedAt: number) => Effect.Effect<void>;
   }
->()("@falq/client-runtime/state/environmentThreads") {}
+>()("@t3tools/client-runtime/state/environmentThreads") {}
 
 const make = Effect.gen(function* () {
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
@@ -2136,6 +2136,8 @@ const make = Effect.gen(function* () {
           ? EMPTY_ENVIRONMENT_THREAD_STATE
           : cachedThreadState(resume.snapshot.state),
       );
+      const started = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() => Deferred.succeed(started, undefined));
       yield* followStreamInEnvironment(
         environmentId,
         Stream.unwrap(
@@ -2151,10 +2153,14 @@ const make = Effect.gen(function* () {
           ),
         },
       ).pipe(
-        Stream.runForEach((next) => SubscriptionRef.set(state, next)),
+        Stream.runForEach((next) =>
+          SubscriptionRef.set(state, next).pipe(
+            Effect.andThen(Deferred.succeed(started, undefined)),
+          ),
+        ),
         Effect.forkScoped,
       );
-      return state;
+      return { state, started };
     }),
     // A thread's subscription and its large projection go when its last reader leaves.
     idleTimeToLive: 0,
@@ -2163,19 +2169,25 @@ const make = Effect.gen(function* () {
     changes: (ref, options) => {
       const key = threadKey(ref);
       if (!options?.onlyIfOpen)
-        return Stream.unwrap(Effect.map(RcMap.get(states, key), SubscriptionRef.changes));
+        return Stream.unwrap(
+          Effect.map(RcMap.get(states, key), ({ state }) => SubscriptionRef.changes(state)),
+        );
       return Stream.unwrap(
         Effect.map(
           RcMap.getOption(states, key),
           Option.match({
             onNone: () => Stream.empty,
-            onSome: (state) => SubscriptionRef.changes(state),
+            onSome: ({ state }) => SubscriptionRef.changes(state),
           }),
         ),
       );
     },
     loadEarlier: Effect.fn("EnvironmentThreads.loadEarlier")(function* (ref, options) {
       if (Option.isNone(historyController)) return { _tag: "noop" } as const;
+      // A thread kept in memory shows before its sync registers the history loader. Wait without
+      // holding the sync open, so a reader that leaves still ends it.
+      const open = yield* Effect.scoped(RcMap.getOption(states, threadKey(ref)));
+      if (Option.isSome(open)) yield* Deferred.await(open.value.started);
       return yield* historyController.value.loadEarlier(
         ref.environmentId,
         ref.threadId,

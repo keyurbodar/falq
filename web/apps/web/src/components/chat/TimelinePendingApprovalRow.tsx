@@ -3,18 +3,28 @@ import {
   fullAccessOverrideExplanation,
   PUSH_HOOKS_APPROVAL_LABEL,
   PUSH_HOOKS_APPROVAL_QUESTION,
-} from "@falq/client-runtime/state/thread-requests";
-import { T, useMessages } from "gt-react";
+} from "@t3tools/client-runtime/state/thread-requests";
+import { msg, T, useMessages, type Msg } from "gt-react";
 import { ShieldIcon } from "lucide-react";
 import { memo, use } from "react";
 import { type PendingApproval } from "../../session-logic";
 import { InlineButton } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
-import { APPROVAL_PRESENTATION } from "./approvalPresentation";
 import { ApprovalText } from "./ApprovalText";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
 import { PushHooksApprovalDetails } from "./PushHooksApprovalDetails";
 import { TimelineRowCtx } from "./timelineRowContext";
+
+const APPROVAL_PRESENTATION = {
+  command: {
+    label: msg("Command approval"),
+    detailLabel: msg({ context: "noun, shell command awaiting approval" })`Command`,
+  },
+  "file-change": { label: msg("File change approval"), detailLabel: msg("File change") },
+  "file-read": { label: msg("File read approval"), detailLabel: msg("File to read") },
+  permission: { label: msg("App permission approval"), detailLabel: msg("Permission request") },
+  "mcp-elicitation": { label: msg("App access approval"), detailLabel: msg("App access request") },
+} satisfies Record<PendingApproval["requestKind"], { label: string; detailLabel: string | Msg }>;
 
 /** A pending approval as one card: what is asked, the request itself, then the answers. */
 export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalRow({
@@ -26,7 +36,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
     use(TimelineRowCtx);
   const m = useMessages();
   const presentation = APPROVAL_PRESENTATION[approval.requestKind];
-  // Falq's own question reads as the app asking: a plain sentence, then what it names.
+  // T3 Code's own question reads as the app asking: a plain sentence, then what it names.
   const { pushHooks } = approval;
   const label = pushHooks ? PUSH_HOOKS_APPROVAL_LABEL : presentation.label;
   const canRespond = approval.responseCapability === "live";

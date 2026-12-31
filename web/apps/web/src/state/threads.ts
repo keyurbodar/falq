@@ -1,10 +1,10 @@
-import { createChildThreadApprovalsAtom } from "@falq/client-runtime/state/thread-requests";
+import { createChildThreadApprovalsAtom } from "@t3tools/client-runtime/state/thread-requests";
 import { useAtomValue } from "@effect/atom-react";
 import {
   type EnvironmentCatalogState,
   enabledEnvironmentIds,
-} from "@falq/client-runtime/state/connections";
-import { arrayElementsEqual } from "@falq/client-runtime/state/entities";
+} from "@t3tools/client-runtime/state/connections";
+import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
 import {
   createEnvironmentThreadDetailAtoms,
   createEnvironmentThreadShellAtoms,
@@ -15,12 +15,12 @@ import {
   createOlderSettledThreadAtoms,
   createThreadEnvironmentAtoms,
   createThreadFamilyAtoms,
-} from "@falq/client-runtime/state/threads";
-import { isBranchPullRequestLinkedElsewhere } from "@falq/client-runtime/thread-pull-requests";
-import { runAtomCommand } from "@falq/client-runtime/state/runtime";
-import type { EnvironmentThreadShell } from "@falq/client-runtime/state/shell";
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { OrchestrationV2ThreadShell } from "@falq/contracts/orchestrationV2";
+} from "@t3tools/client-runtime/state/threads";
+import { isBranchPullRequestLinkedElsewhere } from "@t3tools/client-runtime/thread-pull-requests";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -92,6 +92,7 @@ export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   snapshotAtom: threadEnvironment.snapshotAtom,
   shellStateAtom: environmentShell.stateValueAtom,
   threadFamilyAtom: threadFamilies.familyAtom,
+  subagentsSourceAtom: environmentThreadDetails.subagentsSourceAtom,
   hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
   threadGroupsEnabledAtom: serverEnvironment.threadGroupsEnabledAtom,
 });

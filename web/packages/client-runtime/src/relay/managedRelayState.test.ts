@@ -1,9 +1,9 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type RelayHostRequest,
   type RelayClientDeviceRecord,
   type RelayClientEnvironmentRecord,
-} from "@falq/contracts/relay";
+} from "@t3tools/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -159,22 +159,31 @@ describe("hostRequestNotice", () => {
 describe("createManagedRelayQueryManager", () => {
   afterEach(resetRegistry);
 
-  it.effect("rejects deregistration after the account changes", () =>
+  it.effect("deregisters only the link the user saw, on the account they saw it on", () =>
     Effect.gen(function* () {
-      const unlinkEnvironment = vi.fn(() => Effect.succeed({ ok: true }));
+      const unlinkEnvironment = vi.fn(() => Effect.succeed({ ok: false }));
       setSession();
+      const deregister = (accountId: string) =>
+        deregisterManagedRelayEnvironment(registry, {
+          accountId,
+          environmentId: environment.environmentId,
+          linkedAt: environment.linkedAt,
+        }).pipe(
+          Effect.provideService(
+            ManagedRelay.ManagedRelayClient,
+            createClient({ unlinkEnvironment }),
+          ),
+          Effect.flip,
+        );
 
-      const error = yield* deregisterManagedRelayEnvironment(registry, {
-        accountId: "previous-account",
-        environmentId: environment.environmentId,
-        linkedAt: "2026-01-01T00:00:00.000Z",
-      }).pipe(
-        Effect.provideService(ManagedRelay.ManagedRelayClient, createClient({ unlinkEnvironment })),
-        Effect.flip,
-      );
-
-      expect(error).toBeInstanceOf(ManagedRelaySessionError);
+      expect(yield* deregister("previous-account")).toBeInstanceOf(ManagedRelaySessionError);
       expect(unlinkEnvironment).not.toHaveBeenCalled();
+
+      // Linked again while the confirmation was open: the relay keeps the new link.
+      expect(yield* deregister("account-1")).toBeInstanceOf(ManagedRelaySessionError);
+      expect(unlinkEnvironment).toHaveBeenCalledWith(
+        expect.objectContaining({ linkedAt: environment.linkedAt }),
+      );
     }),
   );
 

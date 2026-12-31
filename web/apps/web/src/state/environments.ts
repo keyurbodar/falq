@@ -3,10 +3,10 @@ import {
   connectionCatalogDisplayUrl,
   hasRelayRoute,
   type EnvironmentPresentation as BaseEnvironmentPresentation,
-} from "@falq/client-runtime/connection";
-import { Discovery } from "@falq/client-runtime/relay";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
+} from "@t3tools/client-runtime/connection";
+import { Discovery } from "@t3tools/client-runtime/relay";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import { useState } from "react";

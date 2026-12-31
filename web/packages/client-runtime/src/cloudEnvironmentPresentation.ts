@@ -1,4 +1,4 @@
-import type { RelayEnvironmentStatusResponse } from "@falq/contracts/relay";
+import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
 import { mSource, msg, type M } from "gt-i18n";
 
 import { orchestrationProtocolCompatibilityError } from "./connection/compatibility.ts";

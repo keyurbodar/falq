@@ -1,60 +1,52 @@
-import { workEntryIconName } from "@falq/client-runtime/work-log/entry-icon";
+import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
+import { workEntryIconName } from "@t3tools/client-runtime/work-log/entry-icon";
 import { WorkLogDetails, WorkLogRow } from "./WorkLog";
 import {
   getQuestionAnswerHistory,
   getQuestionTextPreview,
   userInputRequestQuestions,
-} from "@falq/client-runtime/work-log/user-input";
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/client-runtime/work-log/user-input";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type OrchestrationV2ThreadReference,
   type OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import { scopeThreadRef } from "@falq/client-runtime/environment";
-import { splitThreadNames } from "@falq/client-runtime/thread-origin";
+} from "@t3tools/contracts/orchestrationV2";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { splitThreadNames } from "@t3tools/client-runtime/thread-origin";
 import { useSyncLayout } from "@legendapp/list/react";
 import { Link } from "@tanstack/react-router";
-import { notificationChildThreadId } from "@falq/client-runtime/state/thread-execution";
+import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
 import {
   resolveViewedImageAsset,
   resolveWorkEntryToolPresentation,
   toolGroupAction,
   workEntryViewedImageDimensions,
   workEntryViewedImagePath,
-} from "@falq/client-runtime/work-log/presentation";
-import { t3ToolResultIndicatesFailure } from "@falq/client-runtime/t3ToolSummary";
+} from "@t3tools/client-runtime/work-log/presentation";
+import { t3ToolResultIndicatesFailure } from "@t3tools/client-runtime/t3ToolSummary";
 import {
   threadActionReference,
   threadReadTarget,
   turnItemDetailRevision,
   turnItemNeedsDetailFetch,
-} from "@falq/client-runtime/work-log/item-detail";
-import { claudeSkillInvocation, commandNotificationLabel } from "@falq/shared/toolActivity";
+} from "@t3tools/client-runtime/work-log/item-detail";
+import { claudeSkillInvocation, commandNotificationLabel } from "@t3tools/shared/toolActivity";
 import { msg, T, useGT, useMessages, Var, select, part } from "gt-react";
-import { lazy, memo, Suspense, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { memo, use, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   workEntryDisplayIndicatesToolFailure,
   workEntrySignalsSevereFailure,
   workLogEntryIsToolLike,
 } from "../../session-logic";
-const useReasoningText = (..._args: unknown[]): string | undefined => undefined;
 import ChatMarkdown from "../ChatMarkdown";
-import { ToolCardOutlet } from "~/plugins/chatOutlets";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { findRevealRef } from "./markdownFindContext";
 import { workGroupImageGallery } from "./markdownImageGallery";
 import { McpSignInAction } from "./McpSignInAction";
 import { useMcpServerIcon } from "./McpServerIconsContext";
-const LazyMcpSignInCard = lazy(() =>
-  import("./McpSignInCard").then((mod) => ({ default: mod.McpSignInCard })),
-);
-const LazyTimelinePendingApprovalRow = lazy(() =>
-  import("./TimelinePendingApprovalRow").then((mod) => ({
-    default: mod.TimelinePendingApprovalRow,
-  })),
-);
+import { McpSignInCard } from "./McpSignInCard";
 import * as DateTime from "effect/DateTime";
 import {
   ChevronRightIcon,
@@ -63,7 +55,7 @@ import {
   XIcon,
   RotateCcwIcon,
 } from "lucide-react";
-import type { SideThreadOpenIntent } from "@falq/client-runtime/side-thread";
+import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import { Button, InlineButton } from "../ui/button";
 import { SideThreadsOpenContext, useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { useAssetUrls } from "../../assets/assetUrls";
@@ -79,15 +71,7 @@ import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import type { MessageResolver } from "~/i18n/messages";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
-const LazyFetchedToolOutput = lazy(() =>
-  import("./V2ItemInspector").then((mod) => ({ default: mod.FetchedToolOutput })),
-);
-const LazyTurnItemDetailStatus = lazy(() =>
-  import("./V2ItemInspector").then((mod) => ({ default: mod.TurnItemDetailStatus })),
-);
-const LazyV2ItemInspector = lazy(() =>
-  import("./V2ItemInspector").then((mod) => ({ default: mod.V2ItemInspector })),
-);
+import { FetchedToolOutput, TurnItemDetailStatus, V2ItemInspector } from "./V2ItemInspector";
 import { ThreadNameLink } from "./ThreadNameLink";
 import { SubagentNotificationLink } from "./V2LifecycleRow";
 import {
@@ -306,12 +290,7 @@ function ReasoningTraceEntry({
   );
   const fetchedItem = detail.data?.item;
   const fetchedReasoning = fetchedItem?.type === "reasoning" ? fetchedItem : null;
-  const liveReasoningText = useReasoningText(
-    isStreaming ? ctx.threadRef : null,
-    projected?.item.id ?? entry.id,
-  );
-  const text =
-    fetchedReasoning !== null ? fetchedReasoning.text : (liveReasoningText ?? entry.detail ?? "");
+  const text = fetchedReasoning !== null ? fetchedReasoning.text : (entry.detail ?? "");
   const pending = fetches && fetchedReasoning === null && detail.isPending;
   const unavailable = fetches && fetchedReasoning === null && detail.data?.item === null;
   const error = fetches && fetchedReasoning === null && !unavailable ? detail.error : null;
@@ -333,9 +312,7 @@ function ReasoningTraceEntry({
         />
       ) : null}
       {pending || error || unavailable ? (
-        <Suspense fallback={null}>
-          <LazyTurnItemDetailStatus pending={pending} error={error} unavailable={unavailable} />
-        </Suspense>
+        <TurnItemDetailStatus pending={pending} error={error} unavailable={unavailable} />
       ) : null}
     </>
   );
@@ -379,11 +356,7 @@ export const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEn
   const childThreadId =
     item?.type === "notification" ? notificationChildThreadId(item.source) : undefined;
   if (item?.type !== "notification" || childThreadId === undefined) {
-    return (
-      <ToolCardOutlet entry={props.workEntry}>
-        <WorkEntryLogRow {...props} />
-      </ToolCardOutlet>
-    );
+    return <WorkEntryLogRow {...props} />;
   }
   const ctx = use(TimelineRowCtx);
   return (
@@ -515,13 +488,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       : undefined;
   const pendingApproval =
     item?.type === "approval_request" ? ctx.pendingApprovals.get(item.requestId) : undefined;
-  if (pendingApproval) {
-    return (
-      <Suspense fallback={null}>
-        <LazyTimelinePendingApprovalRow approval={pendingApproval} />
-      </Suspense>
-    );
-  }
+  if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
   const notice = workEntry.structuredPayload;
   // The sign-in that finishes a server an agent added for the user; other notices stay rows.
   if (
@@ -530,15 +497,13 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     notice.providerThreadId !== null
   ) {
     return (
-      <Suspense fallback={null}>
-        <LazyMcpSignInCard
-          environmentId={ctx.activeThreadEnvironmentId}
-          threadId={notice.threadId}
-          providerThreadId={notice.providerThreadId}
-          server={notice.mcpSignIn.server}
-          noticeAt={DateTime.toEpochMillis(notice.updatedAt)}
-        />
-      </Suspense>
+      <McpSignInCard
+        environmentId={ctx.activeThreadEnvironmentId}
+        threadId={notice.threadId}
+        providerThreadId={notice.providerThreadId}
+        server={notice.mcpSignIn.server}
+        noticeAt={DateTime.toEpochMillis(notice.updatedAt)}
+      />
     );
   }
   if (item?.type === "error" && item.status === "failed") {
@@ -705,7 +670,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           )
       : null;
   const plainBody = expandedBody ? (
-    <pre className={toolCallExpandedBodyClassName}>{expandedBody}</pre>
+    <pre aria-keyshortcuts="Space Shift+Space" className={toolCallExpandedBodyClassName}>
+      {expandedBody}
+    </pre>
   ) : null;
   const showsPlainToolOutput =
     plainOutput !== undefined &&
@@ -988,32 +955,28 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         (workEntry.projectedItem && plainOutput === undefined)) ? (
         <WorkLogDetails kind={item?.type === "file_change" ? "compact-panel" : "panel"}>
           {workEntry.projectedItem && plainOutput === undefined ? (
-            <Suspense fallback={null}>
-              <LazyV2ItemInspector
-                projectedItem={workEntry.projectedItem}
-                environmentId={ctx.activeThreadEnvironmentId}
-                cwd={ctx.markdownCwd}
-                workspaceRoot={workspaceRoot}
-                onOpenToolDiff={ctx.onOpenToolDiff}
-                onImageExpand={expandImage}
-                source={ctx.turnItemSource}
-                rowLabel={previewText}
-              />
-            </Suspense>
+            <V2ItemInspector
+              projectedItem={workEntry.projectedItem}
+              environmentId={ctx.activeThreadEnvironmentId}
+              cwd={ctx.markdownCwd}
+              workspaceRoot={workspaceRoot}
+              onOpenToolDiff={ctx.onOpenToolDiff}
+              onImageExpand={expandImage}
+              source={ctx.turnItemSource}
+              rowLabel={previewText}
+            />
           ) : showsPlainToolOutput && workEntry.projectedItem ? (
-            <Suspense fallback={null}>
-              <LazyFetchedToolOutput
-                projectedItem={workEntry.projectedItem}
-                environmentId={ctx.activeThreadEnvironmentId}
-                fileRead={fileRead}
-                cwd={ctx.markdownCwd ?? workspaceRoot}
-                workspaceRoot={workspaceRoot}
-                fallbackBody={plainBody}
-                onImageExpand={expandImage}
-                source={ctx.turnItemSource}
-                showsViewedImage={Boolean(viewedImage)}
-              />
-            </Suspense>
+            <FetchedToolOutput
+              projectedItem={workEntry.projectedItem}
+              environmentId={ctx.activeThreadEnvironmentId}
+              fileRead={fileRead}
+              cwd={ctx.markdownCwd ?? workspaceRoot}
+              workspaceRoot={workspaceRoot}
+              fallbackBody={plainBody}
+              onImageExpand={expandImage}
+              source={ctx.turnItemSource}
+              showsViewedImage={Boolean(viewedImage)}
+            />
           ) : (
             plainBody
           )}
@@ -1029,7 +992,7 @@ function QuestionAnswerHistory({
   hidden,
   revealRef,
 }: {
-  answer: import("@falq/contracts/providerPolicy").UserInputAttachmentAnswerPayload;
+  answer: import("@t3tools/contracts/providerPolicy").UserInputAttachmentAnswerPayload;
   questions: ReturnType<typeof userInputRequestQuestions>;
   hidden: boolean;
   revealRef: ReturnType<typeof findRevealRef>;

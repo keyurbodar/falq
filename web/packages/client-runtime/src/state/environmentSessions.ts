@@ -2,10 +2,10 @@ import {
   type AuthSessionState,
   type EnvironmentAuthorizationError,
   sessionGrantsScope,
-} from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { clientRpcRequiredScopes } from "@falq/contracts/clientRpcPermissions";
-import type { ServerConfig } from "@falq/contracts/server";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { clientRpcRequiredScopes } from "@t3tools/contracts/clientRpcPermissions";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -24,7 +24,6 @@ import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import type { PreparedConnection, SupervisorConnectionState } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
-import { falqSessionState } from "../falq/mapping.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { scopeRequiredError } from "../rpc/client.ts";
 import type { RemoteEnvironmentRequestError } from "../rpc/http.ts";
@@ -51,8 +50,6 @@ export const fetchEnvironmentSessionState = Effect.fn(
   >;
   readonly timeoutMs?: number;
 }) {
-  // Falq was asked with the same key when the connection was prepared, and has no roles.
-  if (input.prepared.transport === "falq") return falqSessionState(true);
   const request = (
     timeoutMs: number,
   ): Effect.Effect<AuthSessionState, RemoteEnvironmentRequestError, HttpClient.HttpClient> =>
@@ -229,7 +226,7 @@ export class EnvironmentSessions extends Context.Service<
       input?: unknown,
     ) => Effect.Effect<void, EnvironmentAuthorizationError>;
   }
->()("@falq/client-runtime/state/environmentSessions") {}
+>()("@t3tools/client-runtime/state/environmentSessions") {}
 
 const IDLE_TIME_TO_LIVE = "30 seconds";
 

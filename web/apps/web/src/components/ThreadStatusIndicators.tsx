@@ -3,31 +3,31 @@ import {
   scopeProjectRef,
   scopedThreadKey,
   scopeThreadRef,
-} from "@falq/client-runtime/environment";
+} from "@t3tools/client-runtime/environment";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { readRightPanelSheetLayout } from "~/hooks/useRightPanelSheetLayout";
 
-import { pullRequestDetailToVcsStatus } from "@falq/client-runtime/state/pull-requests";
+import { pullRequestDetailToVcsStatus } from "@t3tools/client-runtime/state/pull-requests";
 import {
   findNamedThreadPullRequest,
   foldSearchQuery,
   referencesNameLink,
-} from "@falq/shared/paletteSearch";
+} from "@t3tools/shared/paletteSearch";
 import {
   threadSearchPullRequests,
   visibleThreadPullRequests,
-} from "@falq/shared/threadPullRequests";
-import type { EnvironmentThreadShell } from "@falq/client-runtime/state/shell";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import type { VcsStatusResult } from "@falq/contracts/git";
-import type { ThreadIssueLink } from "@falq/contracts/issue";
-import type { PullRequestSummary } from "@falq/contracts/pullRequest";
+} from "@t3tools/shared/threadPullRequests";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { VcsStatusResult } from "@t3tools/contracts/git";
+import type { ThreadIssueLink } from "@t3tools/contracts/issue";
+import type { PullRequestSummary } from "@t3tools/contracts/pullRequest";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
-} from "@falq/contracts/threadPullRequest";
+} from "@t3tools/contracts/threadPullRequest";
 import { mSource, msg, T, useGT, useMessages, Var, plural, part, select } from "gt-react";
 import { FolderGit2Icon, TerminalIcon } from "lucide-react";
 import type { MessageResolver } from "../i18n/messages";
@@ -44,7 +44,8 @@ import {
   type PullRequestListLine,
   resolveThreadCurrentPullRequestLink,
   type ThreadPullRequestBadge,
-} from "@falq/client-runtime/thread-pull-requests";
+  threadPullRequestCountLabel,
+} from "@t3tools/client-runtime/thread-pull-requests";
 import { useRender } from "@base-ui/react/use-render";
 import {
   type ComponentType,
@@ -75,7 +76,7 @@ import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useBranchPullRequestLinkedElsewhere } from "../state/threads";
 import { vcsEnvironment } from "../state/vcs";
 import { useUiStateStore } from "../uiStateStore";
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
   pullRequestMatchesSearchQuery,
   resolveThreadLastVisitedAt,
@@ -275,7 +276,7 @@ export interface ThreadPullRequestBadgePresentation {
   readonly more: number;
 }
 
-type PullRequestBadgeState = ThreadPullRequestBadge["state"];
+type PullRequestBadgeState = NonNullable<ThreadPullRequestBadge["state"]>;
 
 function stackBadgeLabel(
   state: PullRequestBadgeState,
@@ -493,18 +494,16 @@ function resolveThreadPullRequestBadgePresentation(
   },
   resolve: MessageResolver = mSource,
 ): ThreadPullRequestBadgePresentation | null {
-  const terminology = changeRequestTerminologyForUrl(url);
+  const term = changeRequestTermKind(changeRequestTerminologyForUrl(url));
+  const aggregate = badge?.state == null ? null : PULL_REQUEST_STATE_PRESENTATION[badge.state];
   if (badge?.kind === "stack") {
-    const aggregate = PULL_REQUEST_STATE_PRESENTATION[badge.state];
     return {
       Icon: PullRequestGlyph.stack,
-      toneClassName: aggregate.toneClassName,
-      label: stackBadgeLabel(
-        badge.state,
-        badge.layers,
-        changeRequestTermKind(terminology),
-        resolve,
-      ),
+      toneClassName: aggregate?.toneClassName ?? "text-muted-foreground",
+      label:
+        badge.state === null
+          ? resolve(threadPullRequestCountLabel(badge, term))
+          : stackBadgeLabel(badge.state, badge.layers, term, resolve),
       text: badge.layers,
       more: badge.layers - 1,
     };
@@ -515,7 +514,7 @@ function resolveThreadPullRequestBadgePresentation(
     status?.tooltip ??
     resolve(
       msg`${select(
-        { term: changeRequestTermKind(terminology) },
+        { term },
         {
           mr: "MR",
           cr: "change request",
@@ -524,11 +523,13 @@ function resolveThreadPullRequestBadgePresentation(
       )} #${{ number }}, status pending`,
     );
   if (badge?.kind === "pull-request" && badge.others > 0) {
-    const aggregate = PULL_REQUEST_STATE_PRESENTATION[badge.state];
     return {
-      Icon: aggregate.Icon,
-      toneClassName: aggregate.toneClassName,
-      label: moreLinkedBadgeLabel(badge.state, tooltip, badge.others, resolve),
+      Icon: aggregate?.Icon ?? PullRequestGlyph.pullRequest,
+      toneClassName: aggregate?.toneClassName ?? "text-muted-foreground",
+      label:
+        badge.state === null
+          ? resolve(threadPullRequestCountLabel(badge, term))
+          : moreLinkedBadgeLabel(badge.state, tooltip, badge.others, resolve),
       text: `+${badge.others + 1}`,
       more: badge.others,
     };
@@ -1405,7 +1406,7 @@ export function ThreadRowTrailingStatus({ thread }: { thread: SidebarThreadSumma
   );
 }
 
-function settledPrHoverColorClass(state: ThreadPullRequestBadge["state"]): string {
+function settledPrHoverColorClass(state: PullRequestBadgeState): string {
   switch (state) {
     case "draft":
       return "group-hover/sidebar-row:text-zinc-500 dark:group-hover/sidebar-row:text-zinc-400/80";

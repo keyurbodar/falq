@@ -1,14 +1,14 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import * as Schema from "effect/Schema";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { DeviceHostSummary, DeviceSummary } from "@falq/contracts/device";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DeviceHostSummary, DeviceSummary } from "@t3tools/contracts/device";
 import { useMessages, useGT } from "gt-react";
 import { useRef, useState } from "react";
 import {
   captureDeviceScreenshot,
   DeviceScreenshotError,
-} from "@falq/client-runtime/device/screenshot";
+} from "@t3tools/client-runtime/device/screenshot";
 import { refreshDeviceHubAccess, useDeviceHubAccess } from "~/state/device";
 import { DeviceControlsRail } from "./DeviceControlsRail";
 import { DeviceStreamView } from "./DeviceStreamView";

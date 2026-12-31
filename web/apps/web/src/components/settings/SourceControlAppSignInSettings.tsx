@@ -1,11 +1,11 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { SourceControlSignInPrompt } from "@falq/contracts/sourceControl";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SourceControlSignInPrompt } from "@t3tools/contracts/sourceControl";
 import {
   readHostCredentialSettings,
   type SourceControlAppSignIn,
   type SourceControlDefinition,
-} from "@falq/client-runtime/source-control-clients";
+} from "@t3tools/client-runtime/source-control-clients";
 import { useAtomValue } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
 import { type M, msg, T, useGT, Var, useMessages } from "gt-react";
@@ -22,7 +22,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { formatShortTimestamp } from "../../timestampFormat";
 import { Button, InlineButton } from "../ui/button";
 import { Spinner } from "../ui/spinner";
-import { RedactedSensitiveText } from "./RedactedSensitiveText";
+import { RedactedSensitiveText, type RevealControl } from "./RedactedSensitiveText";
 
 type SignInState =
   | { readonly status: "idle" }
@@ -86,6 +86,7 @@ export function SourceControlAppSignInSettings({
   definition,
   appSignIn,
   account,
+  accountReveal,
   onChanged,
 }: {
   readonly environmentId: EnvironmentId;
@@ -93,6 +94,7 @@ export function SourceControlAppSignInSettings({
   readonly appSignIn: SourceControlAppSignIn;
   /** The login discovery reports, which is the signed-in account when no token overrides it. */
   readonly account: string | null;
+  readonly accountReveal: RevealControl;
   readonly onChanged: () => void;
 }) {
   const m = useMessages();
@@ -177,6 +179,7 @@ export function SourceControlAppSignInSettings({
               ariaLabel={gt`Signed-in GitHub account`}
               revealTooltip={gt`Show account`}
               hideTooltip={gt`Hide account`}
+              control={accountReveal}
             />
           </T>
         </span>

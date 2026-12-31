@@ -4,18 +4,18 @@ import type {
   AcpRegistryListProvidersResult,
   AcpRegistryOperationError,
   AcpRegistrySetProviderInput,
-} from "@falq/contracts/acpRegistry";
+} from "@t3tools/contracts/acpRegistry";
 import type {
   ProviderDriverKind,
   ResolvedProviderInstanceEnvironment,
   ProviderInstanceId,
-} from "@falq/contracts/providerInstance";
-import type { ProviderConsumeResetCreditOutcome } from "@falq/contracts/providerUsageLimits";
+} from "@t3tools/contracts/providerInstance";
+import type { ProviderConsumeResetCreditOutcome } from "@t3tools/contracts/providerUsageLimits";
 import type {
   ProviderRuntimeModeLimit,
   ServerProvider,
   ServerProviderWorkspaceSnapshot,
-} from "@falq/contracts/server";
+} from "@t3tools/contracts/server";
 import type * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -84,8 +84,21 @@ export interface ProviderInstance {
   /** Its text generation can investigate a checkout read-only, which review guides need. */
   readonly investigatesCheckout?: boolean;
   readonly auth?: ProviderAuthController;
+  /** A credential selected by the checkout can override the instance's allowance. */
+  readonly usageLimitKeyForCwd?: (
+    cwd: string,
+  ) => Effect.Effect<
+    { readonly key: string; readonly usageLimits: ServerProvider["usageLimits"] } | undefined
+  >;
   /** When the login's allowance is narrower than the session credential binding. */
-  readonly usageLimitKey?: string;
+  readonly usageLimitKey?: Effect.Effect<
+    | {
+        readonly key: string;
+        /** The key names the credential itself, so it holds even when the account reports no identity. */
+        readonly isCredential?: boolean;
+      }
+    | undefined
+  >;
   readonly acpSessionManagement?: {
     readonly listSessions: (input: {
       readonly cwd: string;

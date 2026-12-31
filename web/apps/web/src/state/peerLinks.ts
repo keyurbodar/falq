@@ -4,14 +4,14 @@ import {
   linkedEnvironmentName,
   linkedEnvironmentNames,
   offersLinkedEnvironments,
-} from "@falq/client-runtime/link-request";
-import { linkBackOffer, type LinkBackOffer } from "@falq/client-runtime/link-batch";
+} from "@t3tools/client-runtime/link-request";
+import { linkBackOffer, type LinkBackOffer } from "@t3tools/client-runtime/link-batch";
 import {
   createPeerLinkEnvironmentAtoms,
   linkThroughRoutes,
-} from "@falq/client-runtime/state/peerLinks";
-import { AuthAccessReadScope, AuthAccessWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/client-runtime/state/peerLinks";
+import { AuthAccessReadScope, AuthAccessWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Atom from "effect/reactivity/Atom";
 import { useContext, useEffect, useEffectEvent } from "react";

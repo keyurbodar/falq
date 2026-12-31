@@ -6,18 +6,18 @@ import {
   type McpServerTransport,
   mcpServerTransportSummary,
   suggestMcpServerName,
-} from "@falq/contracts/agentTools";
+} from "@t3tools/contracts/agentTools";
 import {
   type AuthSessionState,
   AuthSettingsWriteScope,
   sessionGrantsScope,
-} from "@falq/contracts/auth";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import { type ManagedPolicySummary, isManagedSettingPath } from "@falq/contracts/managedPolicy";
-import type { McpGatewayServer, McpGatewayServers } from "@falq/contracts/provider";
-import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
-import type { ServerSettings } from "@falq/contracts/settings";
-import { isAgentMcpServerOff, isT3McpServer } from "@falq/shared/agentTools";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { type ManagedPolicySummary, isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
+import type { McpGatewayServer, McpGatewayServers } from "@t3tools/contracts/provider";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+import type { ServerSettings } from "@t3tools/contracts/settings";
+import { isAgentMcpServerOff, isT3McpServer } from "@t3tools/shared/agentTools";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -884,7 +884,7 @@ export function toolActionLabel(
     case "recheck":
       return msg("Check again");
     case "add":
-      return msg({ context: "verb, adds an agent's MCP server to Falq" })`Add`;
+      return msg({ context: "verb, adds an agent's MCP server to T3 Code" })`Add`;
     case "add-copy":
       return msg("Add the agents' own copy");
     case "turn-on":
@@ -1064,10 +1064,10 @@ export function toolRemovalCopy(
             environments: labels(cells.map((cell) => cell.environment)),
           }}`,
         ]
-      : [msg("Agents stop getting it from Falq.")]),
+      : [msg("Agents stop getting it from T3 Code.")]),
     ...(kept.length > 0 ? [msg`It stays on: ${{ environments: labels(kept) }}`] : []),
     ...(cells.some((cell) => cell.config?.transport.type === "http")
-      ? [msg("Falq signs out unless another configuration uses this sign-in.")]
+      ? [msg("T3 Code signs out unless another configuration uses this sign-in.")]
       : []),
   ];
 }
@@ -1323,7 +1323,7 @@ export const toolAgentWhere = ({ environments }: ToolAgent): string | Msg =>
 
 /** What the agents section explains: turning a copy off only where the page offers it. */
 export const toolAgentsCopy = (row: ToolRow, projectSelected: boolean): ReadonlyArray<string> => [
-  msg("These are in the agents' own configs, which Falq never changes."),
+  msg("These are in the agents' own configs, which T3 Code never changes."),
   ...(row.cells.some(
     (cell) =>
       cell.config === undefined &&

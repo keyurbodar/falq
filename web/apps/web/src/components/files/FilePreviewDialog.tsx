@@ -1,12 +1,12 @@
-import { scopedThreadKey } from "@falq/client-runtime/environment";
-import type { ProjectId } from "@falq/contracts/baseSchemas";
-import type { EditorId } from "@falq/contracts/editor";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import type { ResolvedKeybindingsConfig } from "@falq/contracts/keybindings";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EditorId } from "@t3tools/contracts/editor";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import * as Schema from "effect/Schema";
 import { T } from "gt-react";
 import { PanelRightIcon } from "lucide-react";
-import { type KeyboardEvent as ReactKeyboardEvent, Suspense, useState } from "react";
+import { type KeyboardEvent as ReactKeyboardEvent, Suspense, useRef, useState } from "react";
 
 import type { DraftId } from "../../composerDraftStore";
 import { readLocalStorageValue, writeLocalStorageValue } from "../../hooks/useLocalStorage";
@@ -182,7 +182,10 @@ export function FilePreviewDialogHost(props: {
   const openPanelFile = (relativePath: string, line?: number) => {
     useRightPanelStore.getState().openFile(threadRef, relativePath, line);
   };
-  const openInPanel = (relativePath: string, line: number | undefined) => {
+  const savePosition = useRef<(() => void) | null>(null);
+  const openInPanel = () => {
+    if (!file) return;
+    const { relativePath, line, revealRequestId } = file;
     // The panel remembers its own Markdown view; keep the one being read.
     if (line === undefined && isMarkdownPreviewFile(relativePath)) {
       writeLocalStorageValue(
@@ -192,7 +195,9 @@ export function FilePreviewDialogHost(props: {
         Schema.Boolean,
       );
     }
-    openPanelFile(relativePath, line);
+    // The panel can mount before the dialog unmounts. Move the same reveal with its position.
+    savePosition.current?.();
+    useRightPanelStore.getState().openFile(threadRef, relativePath, line, "kept", revealRequestId);
   };
   return (
     <Dialog
@@ -201,6 +206,7 @@ export function FilePreviewDialogHost(props: {
         if (nextOpen) return;
         if (eventDetails.reason === "escape-key" && isCodeSearchEscape(eventDetails.event))
           return eventDetails.cancel();
+        savePosition.current?.();
         // A link clicked in the dialog may still be looking up its file; it must not reopen this.
         useRightPanelStore.getState().markUserAction(threadRef);
         closeThreadOverlay(filePreviewDialogAtom);
@@ -219,11 +225,7 @@ export function FilePreviewDialogHost(props: {
               {file.relativePath}
             </DialogTitle>
             <div className="flex shrink-0 justify-end py-2 pe-10">
-              <Button
-                variant="ghost"
-                size="xs"
-                onClick={() => openInPanel(file.relativePath, file.line)}
-              >
+              <Button variant="ghost" size="xs" onClick={openInPanel}>
                 <PanelRightIcon />
                 <T>Open in panel</T>
               </Button>
@@ -232,6 +234,7 @@ export function FilePreviewDialogHost(props: {
               <Suspense fallback={null}>
                 <FilePreviewPanel
                   dialog
+                  savePosition={savePosition}
                   environmentId={threadRef.environmentId}
                   cwd={workspaceRoot}
                   projectName={projectName}
@@ -244,6 +247,9 @@ export function FilePreviewDialogHost(props: {
                   relativePath={file.relativePath}
                   revealLine={file.line ?? null}
                   revealRequestId={file.revealRequestId}
+                  onSettleReveal={(relativePath, revealRequestId) =>
+                    settleDialogFileReveal(threadKey, relativePath, revealRequestId)
+                  }
                   onOpenFile={(path) => openFileLinkFromChat(threadRef, path, undefined)}
                   onNavigateFolder={(path) => openPanelFile(path || ".")}
                   folderTrail={undefined}

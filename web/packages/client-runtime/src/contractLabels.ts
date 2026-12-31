@@ -1,26 +1,26 @@
 /**
- * Translatable copies of the English labels in `@falq/contracts` helpers. Same ids, same
+ * Translatable copies of the English labels in `@t3tools/contracts` helpers. Same ids, same
  * English; apps call these instead of the contracts helpers so the text follows the UI language.
  */
-import type { BrowserImportFailureReason } from "@falq/contracts/browserImport";
+import type { BrowserImportFailureReason } from "@t3tools/contracts/browserImport";
 import {
   managedCapabilityDenial as contractsManagedCapabilityDenial,
   managedUpdatesDenial as contractsManagedUpdatesDenial,
   type ManagedPolicySummary,
-} from "@falq/contracts/managedPolicy";
+} from "@t3tools/contracts/managedPolicy";
 import {
   CHECKPOINT_TOO_LARGE_NOTICE,
   RUN_STOPPED_BY_PROVIDER_REASON,
   RUN_STOPPED_BY_USER_REASON,
-} from "@falq/contracts/orchestrationV2";
-import type { ProjectCloneSnapshot, ProjectCloneStage } from "@falq/contracts/projectClone";
-import { isRuntimeModeAbove, type RuntimeMode } from "@falq/contracts/providerPolicy";
-import type { ProviderRuntimeModeLimit } from "@falq/contracts/server";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProjectCloneSnapshot, ProjectCloneStage } from "@t3tools/contracts/projectClone";
+import { isRuntimeModeAbove, type RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ProviderRuntimeModeLimit } from "@t3tools/contracts/server";
 import {
   type WorktreeSetupStageId,
   worktreeSetupStageLabel as contractsWorktreeSetupStageLabel,
-} from "@falq/contracts/worktreeSetup";
-import type { IdleCompactionMode } from "@falq/contracts/settings";
+} from "@t3tools/contracts/worktreeSetup";
+import type { IdleCompactionMode } from "@t3tools/contracts/settings";
 import { mSource, msg, type Msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
@@ -51,7 +51,7 @@ export function runStopReasonLabel(reason: string, resolve: M = mSource): string
   return label === undefined ? reason : resolve(label);
 }
 
-/** Other notices are the server's or an agent's own words and show as written. */
+/** Notices that are neither known nor a stop reason show as written. */
 export function systemNoticeLabel(message: string, resolve: M = mSource): string {
   return message === CHECKPOINT_TOO_LARGE_NOTICE
     ? resolve(
@@ -59,7 +59,7 @@ export function systemNoticeLabel(message: string, resolve: M = mSource): string
           "Checkpoint skipped: over 256 MB of new data in a project folder. Its changes in this turn can't be shown as a diff, and a rewind may not restore it. To save checkpoints again, add large build or cache folders to .gitignore.",
         ),
       )
-    : message;
+    : runStopReasonLabel(message, resolve);
 }
 
 const PROJECT_CLONE_STAGE_LABELS: Record<ProjectCloneStage, string | Msg> = {
@@ -90,13 +90,13 @@ export function projectCloneProgressSummary(
 
 /** @public */
 export function managedUpdatesMessage(organization: string, resolve: M = mSource): string {
-  return resolve(msg`${{ organization }} manages Falq updates.`);
+  return resolve(msg`${{ organization }} manages T3 Code updates.`);
 }
 
 /** @public */
 export function managedNightlyDeniedMessage(organization: string, resolve: M = mSource): string {
   return resolve(
-    msg`${{ organization }} manages Falq updates. Only stable releases can be installed.`,
+    msg`${{ organization }} manages T3 Code updates. Only stable releases can be installed.`,
   );
 }
 
@@ -208,7 +208,7 @@ export function managedCapabilityDenial(
     : undefined;
 }
 
-export const backgroundCompactionDescription = msg`Prepare context while the agent works with ${{ providers: "Codex, Claude, Pi, OpenCode 1.x" }}. For ${{ openCode: "OpenCode 2.3.1+" }}, changes apply the next time Falq starts the server. In Codex tests, pauses fell from 7–8 seconds to about 20 ms. Codex requires remote compaction v2 and applies changes on the next turn.`;
+export const backgroundCompactionDescription = msg`Compact threads in the background to avoid pauses (${{ providers: "Codex, Claude, Pi, OpenCode" }}).`;
 
 const IDLE_COMPACTION_MODE_LABELS: Record<IdleCompactionMode | "default", string | Msg> = {
   default: msg("Use default"),
@@ -232,7 +232,7 @@ const BROWSER_IMPORT_FAILURE_MESSAGES: Record<BrowserImportFailureReason, string
     "No encryption key in your Keychain. Sign in to that browser once, then retry.",
   ),
   needsFullDiskAccess: msg(
-    "Give Falq Full Disk Access in System Settings → Privacy & Security, then retry.",
+    "Give T3 Code Full Disk Access in System Settings → Privacy & Security, then retry.",
   ),
   browserRunning: msg("Quit the browser first so its cookie database can be read."),
   unsupportedPlatform: msg("Importing from this browser isn't possible on this platform."),

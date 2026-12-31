@@ -1,12 +1,12 @@
-import { trimAsciiWhitespace } from "@falq/contracts/baseSchemas";
+import { trimAsciiWhitespace } from "@t3tools/contracts/baseSchemas";
 import type {
   VcsRef,
   VcsStatusLocalResult,
   VcsStatusRemoteResult,
   VcsStatusResult,
   VcsStatusStreamEvent,
-} from "@falq/contracts/git";
-import type { BranchNamingOptions } from "@falq/contracts/settings";
+} from "@t3tools/contracts/git";
+import type { BranchNamingOptions } from "@t3tools/contracts/settings";
 import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
 
@@ -186,8 +186,14 @@ export function canonicalScpRepositoryPath(host: string, path: string): string {
 /** Git's `<helper>::<address>` remote form, which names a transport helper rather than a host. */
 const GIT_REMOTE_HELPER = /^\s*([a-z][a-z0-9+.-]*)::([\s\S]*)$/i;
 
+// Git decodes %2F before opening an ssh:// or git:// path. SCP-style paths keep it literal.
+export function decodeGitRemotePathSeparators(remote: string): string {
+  const prefix = /^(?:ssh|git):\/\/[^/]+/i.exec(remote)?.[0];
+  return prefix ? prefix + remote.slice(prefix.length).replace(/(?:%2f|\/)+/gi, "/") : remote;
+}
+
 function normalizeRemoteForParsing(value: string): string {
-  const remote = value.trim().replace(/\/+$/g, "").toLowerCase();
+  const remote = decodeGitRemotePathSeparators(value.trim()).replace(/\/+$/g, "").toLowerCase();
   // Git sends a literal # in ssh:// and git:// paths. URL would discard the rest of the name.
   return remote.startsWith("ssh://") || remote.startsWith("git://")
     ? remote.replaceAll("#", "%23")
@@ -511,6 +517,7 @@ function toLocalStatusPart(status: VcsStatusResult): VcsStatusLocalResult {
       ? { sourceControlProvider: status.sourceControlProvider }
       : {}),
     hasPrimaryRemote: status.hasPrimaryRemote,
+    ...(status.hasOnlyOriginRemote ? { hasOnlyOriginRemote: true } : {}),
     isDefaultRef: status.isDefaultRef,
     refName: status.refName,
     ...(status.headSha ? { headSha: status.headSha } : {}),

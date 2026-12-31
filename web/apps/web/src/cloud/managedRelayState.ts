@@ -11,13 +11,13 @@ import {
   managedRelaySessionAtom,
   readManagedRelaySnapshotState,
   unlinkManagedRelayT3Chat,
-} from "@falq/client-runtime/relay";
+} from "@t3tools/client-runtime/relay";
 import {
   createAtomCommandScheduler,
   createRuntimeCommand,
   revalidateOnMount,
   runAtomCommand,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import {
   DEFAULT_MANAGED_TUNNEL_LIMIT,
   T3CHAT_PLAN_TUNNEL_LIMITS,
@@ -25,8 +25,8 @@ import {
   type RelayClientEnvironmentRecord,
   type RelayHostRequest,
   type RelayT3ChatLinkResponse,
-} from "@falq/contracts/relay";
-import { deadlineAfter, secondTick } from "@falq/client-runtime/clock";
+} from "@t3tools/contracts/relay";
+import { deadlineAfter, secondTick } from "@t3tools/client-runtime/clock";
 import * as Schema from "effect/Schema";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

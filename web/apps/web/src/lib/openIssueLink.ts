@@ -1,7 +1,7 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import type { IssueTrackerConnectionList } from "@falq/contracts/issue";
-import { resolveIssueLinkTarget } from "@falq/client-runtime/issue-links";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { IssueTrackerConnectionList } from "@t3tools/contracts/issue";
+import { resolveIssueLinkTarget } from "@t3tools/client-runtime/issue-links";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import type { MouseEvent } from "react";
 

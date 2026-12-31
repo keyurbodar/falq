@@ -1,17 +1,17 @@
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isProviderCheckoutInvestigationCapable,
   isProviderTextGenerationCapable,
   type ServerProvider,
-} from "@falq/contracts/server";
+} from "@t3tools/contracts/server";
 import {
   resolveReportedProviderEnabled,
   textGeneratorForSelection,
   type ServerSettings,
   type SourceControlWritingStyleMode,
   type SourceControlWritingStyleSettings,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import { type M, msg } from "gt-i18n";
 
 export const SOURCE_CONTROL_WRITING_STYLES: Readonly<

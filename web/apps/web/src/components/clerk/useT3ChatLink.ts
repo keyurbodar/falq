@@ -1,8 +1,8 @@
-import { findErrorTraceId, thrownErrorMessage } from "@falq/client-runtime/errors";
+import { findErrorTraceId, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import { type M, msg, useMessages } from "gt-react";
 import { useState } from "react";
 

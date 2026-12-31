@@ -244,24 +244,3 @@ export function useLocalStorage<T, E>(
 
   return [storedValue, setValue];
 }
-
-export const stringCodec: Schema.Codec<string, string> = Schema.String;
-export const booleanCodec: Schema.Codec<boolean, boolean> = Schema.Boolean;
-export const numberCodec: Schema.Codec<number, number> = Schema.Number;
-
-export const nullableCodec = <T, E>(inner: Schema.Codec<T, E>): Schema.Codec<T | null, E | null> =>
-  Schema.NullOr(inner);
-
-export const literalCodec = <const L extends ReadonlyArray<string | number | boolean | bigint>>(
-  values: L,
-): Schema.Codec<L[number], L[number]> => Schema.Literals(values);
-
-export const jsonCodec = <T>(validate: (raw: unknown) => T): Schema.Codec<T, T> =>
-  Schema.declare<T>((u): u is T => {
-    try {
-      validate(u);
-      return true;
-    } catch {
-      return false;
-    }
-  });

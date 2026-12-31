@@ -1,12 +1,12 @@
-import type { ReadAloudHighlight } from "@falq/client-runtime/read-aloud";
-import { fileLinkLabelParts } from "@falq/shared/fileLinks";
+import type { ReadAloudHighlight } from "@t3tools/client-runtime/read-aloud";
+import { fileLinkLabelParts } from "@t3tools/shared/fileLinks";
 import {
   readAloudFileParts,
   readAloudShownText,
   readAloudSourceAtShown,
   spokenWordAt,
   type ReadAloudCue,
-} from "@falq/shared/read-aloud";
+} from "@t3tools/shared/read-aloud";
 import { isElementOfAnyWindow } from "../lib/ownerWindow";
 import { readAloudController } from "./readAloud";
 

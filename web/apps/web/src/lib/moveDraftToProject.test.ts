@@ -2,17 +2,17 @@ import {
   scopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
-} from "@falq/client-runtime/environment";
-import { pastedSecretReference } from "@falq/client-runtime/secret-request";
+} from "@t3tools/client-runtime/environment";
+import { pastedSecretReference } from "@t3tools/client-runtime/secret-request";
 import {
   deriveLogicalProjectKeyFromSettings,
   selectProjectGroupingSettings,
-} from "@falq/client-runtime/state/project-grouping";
-import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
-import { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@falq/contracts/settings";
-import { createModelSelection } from "@falq/shared/model";
+} from "@t3tools/client-runtime/state/project-grouping";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
+import { createModelSelection } from "@t3tools/shared/model";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { draftFanoutSelectionsAtom } from "../components/chat/chatViewSend";

@@ -3,9 +3,9 @@ import {
   AuthOrchestrationReadScope,
   sessionGrantsScope,
   type AuthSessionState,
-} from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { GuestShareListResult } from "@falq/contracts/guestShare";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { GuestShareListResult } from "@t3tools/contracts/guestShare";
 import * as Cause from "effect/Cause";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";

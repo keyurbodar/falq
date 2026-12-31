@@ -1,4 +1,4 @@
-import type { AgentFeedbackMode } from "@falq/contracts/settings";
+import type { AgentFeedbackMode } from "@t3tools/contracts/settings";
 
 import type { ProviderAdapterRuntimePolicy } from "./ProviderAdapter.ts";
 

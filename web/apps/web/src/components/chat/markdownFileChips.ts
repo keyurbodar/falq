@@ -1,8 +1,8 @@
-import { classifyMarkdownImageSource } from "@falq/client-runtime/markdown-images";
-import { chatMarkdownImageSource } from "@falq/shared/markdownHast";
-import { shouldRenderMarkdownImageAsFileLink } from "@falq/shared/markdownLinks";
-import { mediaKindFromPath } from "@falq/shared/mediaPreview";
-import { isWindowsDrivePath } from "@falq/shared/path";
+import { classifyMarkdownImageSource } from "@t3tools/client-runtime/markdown-images";
+import { chatMarkdownImageSource } from "@t3tools/shared/markdownHast";
+import { shouldRenderMarkdownImageAsFileLink } from "@t3tools/shared/markdownLinks";
+import { mediaKindFromPath } from "@t3tools/shared/mediaPreview";
+import { isWindowsDrivePath } from "@t3tools/shared/path";
 import type { Element, Nodes } from "hast";
 
 import {

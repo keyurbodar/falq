@@ -1,15 +1,15 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Pure synchronous hashing keeps page matching bounded without a runtime dependency.
 import * as NodeCrypto from "node:crypto";
-import type { ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ProviderApprovalPushHooks } from "@falq/contracts/providerPolicy";
-import type { McpStartupFailure } from "@falq/contracts/server";
-import type { ServerSettings } from "@falq/contracts/settings";
-import { applyThreadToolOverrides, isAgentMcpServerOff } from "@falq/shared/agentTools";
-import type { HtmlRenderReference } from "@falq/shared/htmlRender";
-import { resolveProjectSettings } from "@falq/shared/projectSettings";
-import { stableStringify } from "@falq/shared/relaySigning";
-import { resolveT3McpToolId } from "@falq/shared/t3McpToolPresentation";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderApprovalPushHooks } from "@t3tools/contracts/providerPolicy";
+import type { McpStartupFailure } from "@t3tools/contracts/server";
+import type { ServerSettings } from "@t3tools/contracts/settings";
+import { applyThreadToolOverrides, isAgentMcpServerOff } from "@t3tools/shared/agentTools";
+import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { stableStringify } from "@t3tools/shared/relaySigning";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -234,7 +234,7 @@ export class McpProviderSessions extends Context.Service<
       id: string,
     ) => Effect.Effect<KeptApprovalRequest | undefined>;
   }
->()("@falq/provider-core/server/McpProviderSessions") {}
+>()("@t3tools/provider-core/server/McpProviderSessions") {}
 
 interface PageInput {
   readonly html?: unknown;

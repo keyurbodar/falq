@@ -1,10 +1,10 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { useGT } from "gt-react";
 import { Volume2Icon } from "lucide-react";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ReadAloudSettings } from "@falq/contracts/readAloud";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ReadAloudSettings } from "@t3tools/contracts/readAloud";
 import { useClientSettings } from "../../hooks/useSettings";
-import { readAloudButtonAction } from "@falq/client-runtime/read-aloud";
+import { readAloudButtonAction } from "@t3tools/client-runtime/read-aloud";
 import { readAloudController, warmReadAloud } from "../../speech/readAloud";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";

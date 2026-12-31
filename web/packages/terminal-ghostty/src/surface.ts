@@ -1,9 +1,9 @@
-import { resolveEventKeys } from "@falq/shared/keybindingMatching";
-import { isMacPlatform } from "@falq/shared/keybindings";
+import { resolveEventKeys } from "@t3tools/shared/keybindingMatching";
+import { isMacPlatform } from "@t3tools/shared/keybindings";
 import {
   countThreadSearchOccurrences,
   findThreadSearchOccurrences,
-} from "@falq/shared/threadSearch";
+} from "@t3tools/shared/threadSearch";
 import { defaultGhosttyHost, type GhosttyHost, resolveGhosttyHost } from "./host";
 import {
   collectWrappedTerminalLinkLine,
@@ -15,10 +15,8 @@ import {
   GhosttyTerminalCore,
   ghosttyColorsEqual,
   type GhosttyCell,
-  type GhosttyProgress,
   type GhosttyScrollbar,
   type GhosttySnapshot,
-  type GhosttyTerminalEvent,
   type GhosttyTheme,
 } from "./core";
 import {
@@ -62,25 +60,23 @@ export interface GhosttyTerminalFont {
   readonly size?: number;
 }
 
-// Powerline / Nerd Font PUA + box-drawing ranges so browsers never download the 1.15 MB
-// SymbolsNerdFontMono-Regular.woff2 unless a Nerd Font glyph actually renders in a terminal.
-const NERD_FONT_UNICODE_RANGE = "U+E000-F8FF, U+F0000-FFFFD, U+23FB-23FE, U+2B58, U+2500-259F";
-
 // A canvas draws with its own document's fonts, and a thread pop-out is another document.
-const symbolsFontRegistered = new WeakSet<Document>();
+const symbolsFontLoads = new WeakMap<Document, Promise<void>>();
 
-function ensureTerminalSymbolsFont(doc: Document): void {
-  if (symbolsFontRegistered.has(doc)) return;
-  symbolsFontRegistered.add(doc);
-  try {
-    const DocumentFontFace = doc.defaultView?.FontFace ?? FontFace;
-    // An empty pop-out document has no URL of its own to resolve the font against.
-    const url = new URL(symbolsFontUrl, document.baseURI).href;
-    const face = new DocumentFontFace("Symbols Nerd Font Mono", `url(${url})`, {
-      unicodeRange: NERD_FONT_UNICODE_RANGE,
-    });
-    doc.fonts.add(face);
-  } catch {}
+function ensureTerminalSymbolsFont(doc: Document): Promise<void> {
+  const loading = symbolsFontLoads.get(doc);
+  if (loading !== undefined) return loading;
+  const load = (async () => {
+    try {
+      const DocumentFontFace = doc.defaultView?.FontFace ?? FontFace;
+      // An empty pop-out document has no URL of its own to resolve the font against.
+      const url = new URL(symbolsFontUrl, document.baseURI).href;
+      const face = new DocumentFontFace("Symbols Nerd Font Mono", `url(${url})`);
+      doc.fonts.add(await face.load());
+    } catch {}
+  })();
+  symbolsFontLoads.set(doc, load);
+  return load;
 }
 
 function quoteTerminalFontFamilies(list: string): string {
@@ -231,8 +227,6 @@ function terminalCellText(cell: GhosttyCell): string {
   return cell.text || " ";
 }
 
-const ASCII = /^[\0-\x7f]*$/;
-
 let accessibleLineIds = 0;
 
 // The core replaces a row object whenever the row changes, so text can be cached by identity.
@@ -241,16 +235,10 @@ const accessibleRows = new WeakMap<GhosttySnapshot["rowData"][number], string>()
 function accessibleRowText(row: GhosttySnapshot["rowData"][number]): string {
   const cached = accessibleRows.get(row);
   if (cached !== undefined) return cached;
-  const text =
-    row.visibleText ??
-    row.cells.map((cell) => (cell.invisible ? " " : terminalCellText(cell))).join("");
+  const text = row.cells.map((cell) => (cell.invisible ? " " : terminalCellText(cell))).join("");
   const line = row.wrapsToNext ? text : text.trimEnd() + "\n";
   accessibleRows.set(row, line);
   return line;
-}
-
-function rowWidth(row: GhosttySnapshot["rowData"][number]): number {
-  return row.width ?? row.cells.length;
 }
 
 /** The cursor's line, joined across soft wraps, and the cursor's offset in it. */
@@ -270,14 +258,8 @@ function terminalCursorLine(
   for (let y = start; y <= end; y += 1) {
     if (y === cursorY) {
       caret = text.length;
-      // ASCII has a character per column, so the cells are not needed.
-      const { visibleText } = cursorRow;
-      if (visibleText !== undefined && ASCII.test(visibleText)) {
-        caret += Math.min(cursorX, visibleText.length);
-      } else {
-        for (const cell of cursorRow.cells.slice(0, cursorX)) {
-          caret += cell.invisible ? 1 : terminalCellText(cell).length;
-        }
+      for (const cell of cursorRow.cells.slice(0, cursorX)) {
+        caret += cell.invisible ? 1 : terminalCellText(cell).length;
       }
     }
     text += accessibleRowText(rows[y]!);
@@ -559,6 +541,17 @@ export function terminalWheelDeltaRows(
   return { rows, remainder: total - rows };
 }
 
+const WHEEL_NOTCH_DELTA = 120;
+
+// Browsers count a mouse wheel notch as 120 in the legacy wheelDelta, whatever its pixel delta.
+// Chromium divides that by page zoom and truncates it (99 for one notch at 120%).
+function terminalWheelNotches(event: WheelEvent, zoomFactor: number): number {
+  const { wheelDeltaY = 0 } = event as WheelEvent & { readonly wheelDeltaY?: number };
+  const notchDelta = WHEEL_NOTCH_DELTA / zoomFactor;
+  const notches = Math.round(wheelDeltaY / notchDelta);
+  return Math.abs(wheelDeltaY - notches * notchDelta) < 1.5 ? -notches : 0;
+}
+
 // Ramp from 1 to 15 rows per autoscroll tick over the first 50px past the edge, as xterm.js does.
 const SELECTION_AUTOSCROLL_RAMP_PX = 50;
 const SELECTION_AUTOSCROLL_MAX_ROWS = 15;
@@ -653,15 +646,6 @@ export interface GhosttyTerminalSurfaceOptions {
   readonly onBinary: (data: string) => void;
   /** The terminal's own answers to queries from the PTY (DA, DSR, DECRQM), never typed input. */
   readonly onReply: (data: string) => void;
-  /**
-   * Text a program copies with OSC 52, at most 12 KiB. Without this the surface copies it itself,
-   * but only while it is visible and focused, so background output cannot replace the clipboard.
-   */
-  readonly onClipboardWrite?: (text: string) => void;
-  /** Shell integration marks (OSC 133) as they arrive, with the exit code of a finished command. */
-  readonly onPromptMark?: (event: Extract<GhosttyTerminalEvent, { type: "prompt" }>) => void;
-  /** A program's progress (OSC 9;4); `null` once it hides it. */
-  readonly onProgress?: (progress: GhosttyProgress | null) => void;
   readonly onResize: (cols: number, rows: number) => void;
   readonly onSelectionChange: () => void;
   readonly beforeKey: (event: KeyboardEvent) => boolean;
@@ -926,54 +910,35 @@ export class GhosttyTerminalSurface {
     context.fillStyle = `rgb(${options.theme.background.r}, ${options.theme.background.g}, ${options.theme.background.b})`;
     context.fillRect(0, 0, canvas.width, canvas.height);
     const stopObservingI18n = host.subscribeLabels(updateAccessibleNames);
-    let surface: GhosttyTerminalSurface | undefined;
     try {
       await updateAccessibleNames();
       const fontSize = terminalFontSize(options.font?.size);
-      // Register Nerd Font face lazily (unicode-range gated) without blocking terminal mount.
-      ensureTerminalSymbolsFont(mount.ownerDocument);
-      const initialFontFamily = terminalFontFamily(host, options.font?.family);
-      const initialMetrics = measureGhosttyCell(context, fontSize, initialFontFamily);
-      const initialGrid = terminalGridSize(
+      try {
+        // Load bundled fonts before measuring; fallback metrics would size the wrong grid.
+        await ensureTerminalSymbolsFont(mount.ownerDocument);
+      } catch {}
+      const fontFamily = await loadTerminalFontFamily(
+        host,
+        mount.ownerDocument.fonts,
+        options.font?.family,
+        fontSize,
+      );
+      const metrics = measureGhosttyCell(context, fontSize, fontFamily);
+      const grid = terminalGridSize(
         mount.clientWidth,
         mount.clientHeight,
-        initialMetrics,
+        metrics,
         CONTENT_PADDING,
       );
-      const [fontFamily, core] = await Promise.all([
-        loadTerminalFontFamily(
-          host,
-          mount.ownerDocument.fonts,
-          options.font?.family,
-          fontSize,
-        ),
-        GhosttyTerminalCore.create(
-          initialGrid.cols,
-          initialGrid.rows,
-          initialMetrics.width,
-          initialMetrics.height,
-          options.theme,
-          options.onReply,
-          (event) => surface?.handleProgramEvent(event),
-        ),
-      ]);
-      const metrics =
-        fontFamily === initialFontFamily
-          ? initialMetrics
-          : measureGhosttyCell(context, fontSize, fontFamily);
-      const grid =
-        metrics === initialMetrics
-          ? initialGrid
-          : terminalGridSize(mount.clientWidth, mount.clientHeight, metrics, CONTENT_PADDING);
-      if (
-        grid.cols !== initialGrid.cols ||
-        grid.rows !== initialGrid.rows ||
-        metrics.width !== initialMetrics.width ||
-        metrics.height !== initialMetrics.height
-      ) {
-        core.resize(grid.cols, grid.rows, metrics.width, metrics.height);
-      }
-      surface = new GhosttyTerminalSurface(
+      const core = await GhosttyTerminalCore.create(
+        grid.cols,
+        grid.rows,
+        metrics.width,
+        metrics.height,
+        options.theme,
+        options.onReply,
+      );
+      const surface = new GhosttyTerminalSurface(
         mount,
         canvas,
         input,
@@ -1016,7 +981,7 @@ export class GhosttyTerminalSurface {
     this.fit();
   }
 
-  write(data: string | Uint8Array): void {
+  write(data: string): void {
     if (this.disposed) return;
     this.findCache = null;
     this.core.write(
@@ -1031,23 +996,7 @@ export class GhosttyTerminalSurface {
     this.requestRender();
   }
 
-  /** Feeds raw PTY bytes directly into `core.feedBytes` without UTF-16 decode/re-encode. */
-  writeBytes(bytes: Uint8Array): void {
-    if (this.disposed) return;
-    this.findCache = null;
-    this.core.feedBytes(
-      bytes,
-      this.synchronizedRenderTimer === null
-        ? undefined
-        : () => this.cancelSynchronizedRenderTimer(),
-    );
-    this.synchronizeMouseTrackingState();
-    this.cursorOn = true;
-    this.scrollbarDirty = true;
-    this.requestRender();
-  }
-
-  resetAndWrite(data: string | Uint8Array): void {
+  resetAndWrite(data: string): void {
     if (this.disposed) return;
     this.cancelSynchronizedRenderTimer();
     this.lastMouseMotionData = null;
@@ -1412,29 +1361,6 @@ export class GhosttyTerminalSurface {
     this.forceFullRender = true;
     this.scrollbarDirty = true;
     this.requestRender();
-  }
-
-  /**
-   * Scrolls the nearest shell prompt above or below the top row to the top. False without shell
-   * integration or when there is none in that direction.
-   */
-  scrollToPrompt(direction: "previous" | "next"): boolean {
-    const state = this.readScrollbarState();
-    const row = state && this.core.promptRow(state.offset, direction);
-    if (state === null || row === null) return false;
-    this.scrollViewport(row - state.offset);
-    return true;
-  }
-
-  private handleProgramEvent(event: GhosttyTerminalEvent): void {
-    if (this.disposed) return;
-    if (event.type === "prompt") this.options.onPromptMark?.(event);
-    else if (event.type === "progress") this.options.onProgress?.(event.progress);
-    else if (this.options.onClipboardWrite) this.options.onClipboardWrite(event.text);
-    else if (this.visible && this.focused) {
-      // Browsers can refuse a copy without a recent gesture; there is nobody to tell.
-      void this.view.navigator.clipboard?.writeText(event.text).catch(() => {});
-    }
   }
 
   isAtBottom(): boolean {
@@ -2211,7 +2137,7 @@ export class GhosttyTerminalSurface {
       if (
         !previous ||
         previous.text !== row.text ||
-        rowWidth(previous) !== rowWidth(row) ||
+        previous.cells.length !== row.cells.length ||
         previous.isWrapContinuation !== row.isWrapContinuation ||
         previous.wrapsToNext !== row.wrapsToNext
       )
@@ -2313,7 +2239,13 @@ export class GhosttyTerminalSurface {
     event.preventDefault();
     const target = this.wheelScrollTarget(event);
     const remainder = target === this.wheelTarget ? this.wheelRemainder : 0;
-    const delta = terminalWheelDeltaRows(event, this.metrics.height, this.rows, remainder);
+    // Programs that track the mouse expect one report per notch, not one per row it would scroll.
+    const notches =
+      target === "mouse" ? terminalWheelNotches(event, this.host.windowZoomFactor()) : 0;
+    const delta =
+      notches === 0
+        ? terminalWheelDeltaRows(event, this.metrics.height, this.rows, remainder)
+        : { rows: notches, remainder };
     this.wheelTarget = target;
     this.wheelRemainder = delta.remainder;
     this.scrollRows(delta.rows, event, target);

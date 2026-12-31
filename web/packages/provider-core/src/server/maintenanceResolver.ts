@@ -3,18 +3,22 @@ import * as NodeCrypto from "node:crypto";
 export type {
   ProviderMaintenanceCapabilities,
   ProviderMaintenanceCommandAction,
-} from "@falq/provider-core/server/maintenance";
+} from "@t3tools/provider-core/server/maintenance";
 import type {
   ProviderMaintenanceCapabilities,
   ProviderMaintenanceCommandAction,
-} from "@falq/provider-core/server/maintenance";
-import { ProviderDriverKind } from "@falq/contracts/providerInstance";
-import type { ServerProvider, ServerProviderVersionAdvisory } from "@falq/contracts/server";
-import { stripAppImageRuntimeEnv } from "@falq/shared/appImageRuntimeEnv";
-import { compareSemverVersions, satisfiesSemverRange } from "@falq/shared/semver";
-import * as HostProcess from "@falq/shared/HostProcess";
-import { causeErrorTag } from "@falq/shared/observability";
-import { resolveCommandPath, resolveSpawnCommand } from "@falq/shared/shell";
+} from "@t3tools/provider-core/server/maintenance";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderVersionAdvisory } from "@t3tools/contracts/server";
+import { stripAppImageRuntimeEnv } from "@t3tools/shared/appImageRuntimeEnv";
+import { compareSemverVersions, satisfiesSemverRange } from "@t3tools/shared/semver";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { causeErrorTag } from "@t3tools/shared/observability";
+import {
+  CommandResolutionCache,
+  resolveCommandPath,
+  resolveSpawnCommand,
+} from "@t3tools/shared/shell";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
@@ -1564,7 +1568,8 @@ export const makeCachedProviderMaintenanceResolution = Effect.fn(
   const cache = yield* Cache.make({
     capacity: 1,
     timeToLive: MAINTENANCE_CAPABILITIES_CACHE_TTL,
-    lookup: () => resolve,
+    // A fresh check must see installers added or removed since the last PATH lookup.
+    lookup: () => resolve.pipe(Effect.provideService(CommandResolutionCache, new Map())),
   });
   const cached = Cache.get(cache, undefined);
   return (options?: { readonly fresh?: boolean }) =>

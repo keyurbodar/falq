@@ -1,5 +1,5 @@
-import { errorDisplayMessage } from "@falq/client-runtime/errors";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   ClientSettingsSchema,
   globalIdleCompaction,
@@ -10,22 +10,22 @@ import {
   type ProjectScopedServerSettingKey,
   type ProjectSettingsOverrides,
   type ServerSettingsPatch,
-} from "@falq/contracts/settings";
-import type { T3ProjectFile } from "@falq/contracts/t3ProjectFile";
-import type { EnvironmentConnectionPhase } from "@falq/client-runtime/connection";
-import { patchProjectOverrides } from "@falq/client-runtime/scoped-settings";
+} from "@t3tools/contracts/settings";
+import type { T3ProjectFile } from "@t3tools/contracts/t3ProjectFile";
+import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import { patchProjectOverrides } from "@t3tools/client-runtime/scoped-settings";
 import {
   createSettingsSaveQueue,
   droppedSettingKeys,
-} from "@falq/client-runtime/settings-save-queue";
-import { isSettingsConfigPending } from "@falq/client-runtime/state/shared-settings";
-import { environmentWorktreeCleanupPatch } from "@falq/client-runtime/worktree-cleanup-settings";
+} from "@t3tools/client-runtime/settings-save-queue";
+import { isSettingsConfigPending } from "@t3tools/client-runtime/state/shared-settings";
+import { environmentWorktreeCleanupPatch } from "@t3tools/client-runtime/worktree-cleanup-settings";
 import {
   clearProjectSettingsOverrides,
   resolveProjectSettings,
   type ProjectSettingSource,
-} from "@falq/shared/projectSettings";
-import { applyServerSettingsPatch } from "@falq/shared/serverSettings";
+} from "@t3tools/shared/projectSettings";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Equal from "effect/Equal";
 import * as Cause from "effect/Cause";
 import * as Atom from "effect/reactivity/Atom";

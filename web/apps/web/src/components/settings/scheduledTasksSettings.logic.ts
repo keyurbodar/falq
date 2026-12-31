@@ -1,8 +1,8 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { EnvironmentId, ScheduledTaskId, type ProjectId } from "@falq/contracts/baseSchemas";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import type { RuntimeMode, ProviderInteractionMode } from "@falq/contracts/providerPolicy";
+import { EnvironmentId, ScheduledTaskId, type ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { RuntimeMode, ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
 import {
   isWebhookDedupeTemplate,
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
@@ -13,7 +13,7 @@ import {
   type ScheduledTaskThreadMode,
   type ScheduledTaskSendMode,
   type ScheduledTaskUpsertSchedule,
-} from "@falq/contracts/scheduledTask";
+} from "@t3tools/contracts/scheduledTask";
 import {
   parseMaxDeliveryAge,
   parseWebhookFilterDrafts,
@@ -23,23 +23,23 @@ import {
   webhookFilterDraftsChanged,
   type WebhookDedupeDraft,
   type WebhookFilterDraft,
-} from "@falq/client-runtime/scheduled-task-webhook";
+} from "@t3tools/client-runtime/scheduled-task-webhook";
 import {
   rebaseScheduledTaskFields,
   rebaseScheduledTaskSchedule,
   type RebasedDraft,
-} from "@falq/client-runtime/scheduled-task-draft-rebase";
+} from "@t3tools/client-runtime/scheduled-task-draft-rebase";
 import {
   scheduledRunAtDraft,
   scheduleTimeZoneLabel,
   toDateTimeLocalValue,
-} from "@falq/client-runtime/scheduled-task-time-zone";
-import { weekdayShortLabel as sharedWeekdayShortLabel } from "@falq/client-runtime/weekday-label";
-import type { TimestampFormat } from "@falq/contracts/settings";
+} from "@t3tools/client-runtime/scheduled-task-time-zone";
+import { weekdayShortLabel as sharedWeekdayShortLabel } from "@t3tools/client-runtime/weekday-label";
+import type { TimestampFormat } from "@t3tools/contracts/settings";
 import { type M, mSource, getLocale, msg, type Msg } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";
-import { formatRelativeTimeLabel } from "@falq/client-runtime/relative-time";
+import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
 import { formatDateTimeTimestamp, formatTimeOfDay } from "../../timestampFormat";
 
 import type { ResolvedSettingsScope } from "./settingsScope";

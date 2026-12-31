@@ -24,12 +24,35 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Searches `PATH` for an executable matching `binary_name`.
+/// Searches `PATH` plus standard user binary directories (`~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`)
+/// for an executable matching `binary_name`.
 #[must_use]
 pub fn find_binary_on_path(binary_name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary_name);
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(binary_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        for rel in [
+            ".local/bin",
+            ".bun/bin",
+            ".cargo/bin",
+            ".npm-global/bin",
+            ".pi/agent/bin",
+        ] {
+            let candidate = home_path.join(rel).join(binary_name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for sys_dir in ["/usr/local/bin", "/opt/homebrew/bin"] {
+        let candidate = Path::new(sys_dir).join(binary_name);
         if is_executable_file(&candidate) {
             return Some(candidate);
         }

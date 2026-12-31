@@ -17,6 +17,7 @@ import {
   RelayExchangeDpopAccessTokenEndpoint,
   RelayGetEnvironmentStatusEndpoint,
   RelayJwtSubjectTokenType,
+  type RelayAgentActivitySnapshotQuery,
   type RelayAgentActivitySnapshotResponse,
   type RelayLiveActivityRegistrationRequest,
   RelayMobileRegistrationScope,
@@ -33,11 +34,11 @@ import {
   RelayUnregisterDeviceEndpoint,
   type RelayHostRequest,
   type RelayHostRequestId,
-} from "@falq/contracts/relay";
-import { encodeOAuthScope, oauthScopeSetEquals } from "@falq/shared/oauthScope";
-import { decodeRelayJwt } from "@falq/shared/relayJwt";
-import { withRelayClientTracing } from "@falq/shared/relayTracing";
-import { normalizeSecureRelayUrl } from "@falq/shared/relayUrl";
+} from "@t3tools/contracts/relay";
+import { encodeOAuthScope, oauthScopeSetEquals } from "@t3tools/shared/oauthScope";
+import { decodeRelayJwt } from "@t3tools/shared/relayJwt";
+import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -368,7 +369,7 @@ export class ManagedRelayDpopSigner extends Context.Service<
       input: ManagedRelayDpopProofInput,
     ) => Effect.Effect<string, ManagedRelayDpopProofCreationError>;
   }
->()("@falq/client-runtime/relay/managedRelay/ManagedRelayDpopSigner") {}
+>()("@t3tools/client-runtime/relay/managedRelay/ManagedRelayDpopSigner") {}
 
 const MANAGED_RELAY_REQUEST_TIMEOUT_MS = 10_000;
 
@@ -470,12 +471,14 @@ export class ManagedRelayClient extends Context.Service<
       readonly clerkToken: string;
       readonly payload: RelayLiveActivityRegistrationRequest;
     }) => Effect.Effect<RelayOkResponse, ManagedRelayClientError>;
-    readonly getAgentActivitySnapshot: (input: {
-      readonly clerkToken: string;
-    }) => Effect.Effect<RelayAgentActivitySnapshotResponse, ManagedRelayClientError>;
+    readonly getAgentActivitySnapshot: (
+      input: RelayAgentActivitySnapshotQuery & {
+        readonly clerkToken: string;
+      },
+    ) => Effect.Effect<RelayAgentActivitySnapshotResponse, ManagedRelayClientError>;
     readonly resetTokenCache: Effect.Effect<void>;
   }
->()("@falq/client-runtime/relay/managedRelay/ManagedRelayClient") {}
+>()("@t3tools/client-runtime/relay/managedRelay/ManagedRelayClient") {}
 
 const isRelayProtectedError = Schema.is(RelayProtectedError);
 const isRequestFailure = Schema.is(ManagedRelayRequestFailedError);
@@ -702,7 +705,7 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
     }),
     getAgentActivitySnapshot: (): DpopProofTarget => ({
       method: RelayAgentActivitySnapshotEndpoint.method,
-      url: urlBuilder.mobile.getAgentActivitySnapshot(),
+      url: urlBuilder.mobile.getAgentActivitySnapshot({ query: {} }),
     }),
     registerLiveActivity: (): DpopProofTarget => ({
       method: RelayRegisterLiveActivityEndpoint.method,
@@ -1237,6 +1240,9 @@ export const make = Effect.fn("ManagedRelayClient.make")(function* (
           (authorization) =>
             client.mobile
               .getAgentActivitySnapshot({
+                query: input.liveActivityEnvironmentId
+                  ? { liveActivityEnvironmentId: input.liveActivityEnvironmentId }
+                  : {},
                 headers: dpopHeaders(authorization),
               })
               .pipe(

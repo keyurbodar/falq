@@ -1,5 +1,5 @@
-import { graphemePrefix } from "@falq/shared/graphemes";
-import type { ThreadId } from "@falq/contracts/baseSchemas";
+import { graphemePrefix } from "@t3tools/shared/graphemes";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2Notification,
@@ -7,7 +7,7 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2ThreadReference,
   OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 
 type NotificationOutcome = OrchestrationV2Notification["outcome"];
 

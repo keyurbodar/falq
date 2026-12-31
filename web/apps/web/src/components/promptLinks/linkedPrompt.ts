@@ -1,4 +1,4 @@
-import type { LinkedPrompt } from "@falq/shared/promptLinks";
+import type { LinkedPrompt } from "@t3tools/shared/promptLinks";
 import { type M, mSource, msg, plural, part } from "gt-react";
 
 import {
@@ -23,8 +23,8 @@ export function warnAboutHiddenCharacters(prompt: LinkedPrompt, m: M): void {
       msg`${plural(
         { count: prompt.hiddenCharacters },
         {
-          one: part`Falq removed ${{ count: prompt.hiddenCharacters }} hidden character. Read the prompt before you send it.`,
-          other: part`Falq removed ${{ count: prompt.hiddenCharacters }} hidden characters. Read the prompt before you send it.`,
+          one: part`T3 Code removed ${{ count: prompt.hiddenCharacters }} hidden character. Read the prompt before you send it.`,
+          other: part`T3 Code removed ${{ count: prompt.hiddenCharacters }} hidden characters. Read the prompt before you send it.`,
         },
       )}`,
     ),
@@ -69,6 +69,11 @@ export function placeLinkedPrompt(
   const id = toastManager.add({
     type: "info",
     title: m(msg("Linked prompt ready")),
+    // A new draft keeps its reserved thread ID when the user changes machines.
+    data:
+      typeof target === "string"
+        ? { threadId: store.getDraftSession(target)?.threadId ?? null }
+        : { threadRef: target },
     description: m(msg("This thread already has a draft. Replace it with the linked prompt?")),
     timeout: 0,
     actionProps: {

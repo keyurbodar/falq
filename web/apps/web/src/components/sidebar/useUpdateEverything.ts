@@ -1,7 +1,7 @@
 import { getMessages, useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
-import { connectionErrorText } from "@falq/client-runtime/connection";
-import { cliReleaseChannelOf, desktopUpdateChannelOf } from "@falq/shared/cliRelease";
+import { connectionErrorText } from "@t3tools/client-runtime/connection";
+import { cliReleaseChannelOf, desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 
@@ -17,7 +17,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import {
   getProviderUpdateRunOutcome,
   type ProviderUpdateRunOutcome,
-} from "@falq/client-runtime/provider-update-all";
+} from "@t3tools/client-runtime/provider-update-all";
 import { useProviderUpdates, useUncheckedProvidersNote } from "../ProviderUpdatesAction";
 import { canUpdateServer, type ServerUpdateOutcome, useServerUpdate } from "../ServerUpdateAction";
 import {
@@ -103,9 +103,13 @@ export function useUpdateEverything(
     localUpdateVersion ?? appVersion,
     AsyncResult.isSuccess(registry) ? (registry.value?.version ?? null) : null,
   );
-  const { targets: servers, skipped, hasRefusal } = channelSwitch
+  const {
+    targets: servers,
+    skipped,
+    hasRefusal,
+  } = channelSwitch
     ? { ...collectChannelSwitchTargets(machines, channelSwitch, resolve), hasRefusal: false }
-    : { ...collectServerUpdateTargets(machines, targetVersion, resolve), hasRefusal: false };
+    : collectServerUpdateTargets(machines, targetVersion, resolve);
   // Track-only hosts save a setting and restart nothing, so they are neither listed nor counted.
   const moving = servers.filter((server) => server.trackOnly !== true);
   const restarts = collectRestartingMachines(machines, moving, localUpdateVersion !== null);

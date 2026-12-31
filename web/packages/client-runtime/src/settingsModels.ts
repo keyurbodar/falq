@@ -1,14 +1,14 @@
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerConfig, ServerProvider } from "@falq/contracts/server";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerConfig, ServerProvider } from "@t3tools/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
   resolveReportedProviderEnabled,
   type ServerSettings,
   textGeneratorForSelection,
-} from "@falq/contracts/settings";
-import { readCustomModelEntries } from "@falq/shared/model";
+} from "@t3tools/contracts/settings";
+import { readCustomModelEntries } from "@t3tools/shared/model";
 import * as Equal from "effect/Equal";
 import { mSource, msg, type M, type Msg } from "gt-i18n";
 

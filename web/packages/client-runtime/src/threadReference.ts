@@ -1,8 +1,8 @@
-import type { ComposerContextClipboardFragment } from "@falq/contracts/composerContextClipboard";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import type { ThreadPullRequestLink } from "@falq/contracts/threadPullRequest";
-import { threadContextRecord } from "@falq/shared/composerContextReferences";
-import { hostedThreadLink } from "@falq/shared/threadLinks";
+import type { ComposerContextClipboardFragment } from "@t3tools/contracts/composerContextClipboard";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
+import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
+import { hostedThreadLink } from "@t3tools/shared/threadLinks";
 
 import { resolveThreadCurrentPullRequestLink } from "./threadPullRequests.ts";
 import { mSource, msg } from "gt-i18n";

@@ -1,10 +1,10 @@
-import { pastedSecretReferenceFiles } from "@falq/client-runtime/secret-request";
-import { scopeProjectRef } from "@falq/client-runtime/environment";
+import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
   deriveLogicalProjectKeyFromSettings,
   selectProjectGroupingSettings,
-} from "@falq/client-runtime/state/project-grouping";
-import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
+} from "@t3tools/client-runtime/state/project-grouping";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 
 import { hasPendingKeys } from "../components/chat/pendingKeys";
 import { countPreparingComposerImages } from "../components/chat/preparingComposerImages";

@@ -1,10 +1,11 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ServerSelfUpdateCapability } from "@falq/contracts/environment";
-import { ProviderDriverKind } from "@falq/contracts/providerInstance";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerSelfUpdateCapability } from "@t3tools/contracts/environment";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   collectChannelSwitchTargets,
+  localSwitchBlockReason,
   collectServerUpdateTargets,
   describeUpdateCapsule,
   finishMachineProviders,
@@ -64,6 +65,22 @@ function withoutDesktopControl(base: UpdateEverythingMachine): UpdateEverythingM
   };
 }
 
+function refusing(
+  base: UpdateEverythingMachine,
+  ...targetVersions: string[]
+): UpdateEverythingMachine {
+  return {
+    ...base,
+    serverConfig: {
+      ...base.serverConfig!,
+      refusedUpdates: targetVersions.map((targetVersion) => ({
+        targetVersion,
+        reason: "old launcher",
+      })),
+    },
+  };
+}
+
 describe("resolveFleetTargetVersion", () => {
   it("moves servers to a newer release on this app's track only", () => {
     const offered = "0.1.14-nightly.20261201.5550";
@@ -99,6 +116,8 @@ describe("collectServerUpdateTargets", () => {
         machine("current-offline", "0.0.50", "boot-service", { connected: false }),
         machine("manual", "0.0.40", undefined),
         withoutDesktopControl(machine("wsl-backend", "0.0.40", "desktop-managed")),
+        refusing(machine("refused", "0.0.40", "boot-service"), "0.0.50", "0.0.51"),
+        refusing(machine("refused-other-release", "0.0.40", "boot-service"), "0.0.49"),
       ],
       "0.0.50",
     );
@@ -106,6 +125,7 @@ describe("collectServerUpdateTargets", () => {
     expect(targets.map((target) => [target.serverLabel, target.targetVersion])).toEqual([
       ["service", "0.0.50"],
       ["other-desktop", "0.0.50"],
+      ["refused-other-release", "0.0.50"],
     ]);
     expect(skipped.map((entry) => [entry.label, entry.reason])).toEqual([
       ["nightly-service", "on the nightly channel"],
@@ -114,7 +134,8 @@ describe("collectServerUpdateTargets", () => {
       ["no-scope", "no permission"],
       ["busy", "already updating"],
       ["manual", "needs a manual update"],
-      ["wsl-backend", "update Falq on that machine"],
+      ["wsl-backend", "update T3 Code on that machine"],
+      ["refused", "old launcher"],
     ]);
   });
 });
@@ -225,12 +246,54 @@ describe("collectChannelSwitchTargets", () => {
         `its database has changes ${NIGHTLY} does not support yet; stay on Stable until Nightly has them`,
       ],
       ["old-desktop", "change the update track on that machine"],
-      ["behind-desktop", "update Falq on that machine"],
+      ["behind-desktop", "update T3 Code on that machine"],
       [
         "no-nightly",
-        "Example Corp manages Falq updates. Only stable releases can be installed.",
+        "Example Corp manages T3 Code updates. Only stable releases can be installed.",
       ],
     ]);
+  });
+});
+
+describe("localSwitchBlockReason", () => {
+  it("checks every server this app hosts, and only while connected", () => {
+    const stable = { channel: "latest" as const, version: "0.1.3", databaseMigration: 69 };
+    const nightly = "0.1.4-nightly.20261027.3796";
+
+    const windows = { connected: true, databaseMigration: 69 };
+    expect(localSwitchBlockReason(nightly, stable, [windows], 1, true)).toBeNull();
+    // A WSL server's newer migration blocks the reinstall that would restart it.
+    expect(
+      localSwitchBlockReason(
+        nightly,
+        stable,
+        [windows, { connected: true, databaseMigration: 72 }],
+        2,
+        true,
+      ),
+    ).toContain("does not support yet");
+    // A WSL backend still starting has no client entry, so its database is unchecked.
+    expect(localSwitchBlockReason(nightly, stable, [windows], 2, true)).toBe(
+      "This app cannot switch: its server is not connected, so its database cannot be checked.",
+    );
+    // A cached head from a disconnected server proves nothing.
+    expect(
+      localSwitchBlockReason(
+        nightly,
+        stable,
+        [{ connected: false, databaseMigration: 69 }],
+        1,
+        true,
+      ),
+    ).toBe(
+      "This app cannot switch: its server is not connected, so its database cannot be checked.",
+    );
+    expect(localSwitchBlockReason("0.1.3", stable, [], 1, true)).toBeNull();
+    // A primary backend still starting has no entry or bootstrap yet, unless Local environment is off.
+    expect(localSwitchBlockReason(nightly, stable, [], 0, true)).toBe(
+      "This app cannot switch: its server is not connected, so its database cannot be checked.",
+    );
+    expect(localSwitchBlockReason(nightly, stable, [], 0, false)).toBeNull();
   });
 });
 

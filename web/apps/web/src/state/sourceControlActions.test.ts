@@ -1,9 +1,9 @@
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
-} from "@falq/contracts/auth";
-import { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
+} from "@t3tools/contracts/auth";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import * as Cause from "effect/Cause";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";

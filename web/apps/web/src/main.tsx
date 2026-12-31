@@ -1,3 +1,4 @@
+import "./browserPolyfills";
 import "./i18n/initializeI18n";
 import React from "react";
 import ReactDOM from "react-dom/client";
@@ -5,82 +6,64 @@ import ReactDOM from "react-dom/client";
 import "@fontsource-variable/inter";
 import "./index.css";
 
-import { trackKeyboardLayout } from "@falq/shared/keyboardLayout";
+import { trackKeyboardLayout } from "@t3tools/shared/keyboardLayout";
+import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./cloud/publicConfig";
+import { isElectron } from "./env";
 import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
-import { toastManager } from "./components/ui/toast";
-import { isElectron } from "./env";
-import { isLocaleReady, whenLocaleReady } from "./i18n/runtime";
-import {
-  chunkLoadState,
-  markAppBooted,
-  registerChunkUpdateAvailableHandler,
-} from "./lib/chunkReloadGuard";
-import { scheduleFalqComputeWarmup } from "./lib/falqCompute";
-import { registerFalqComputeLoaders } from "./lib/falqComputeLoader";
-import { installGlobalDropGuard } from "./lib/globalDropGuard";
-import { whenInitialExtensionSyncSettled } from "./plugins/hostShell";
+import { preloadConnectOnboardingDialog } from "./components/cloud/ConnectOnboardingDialogHost";
+import { whenLocaleReady } from "./i18n/runtime";
+import { chunkLoadState } from "./lib/chunkReloadGuard";
 
 const stopTrackingKeyboardLayout = trackKeyboardLayout();
-const stopGlobalDropGuard = installGlobalDropGuard();
-import.meta.hot?.dispose(() => {
-  stopTrackingKeyboardLayout();
-  stopGlobalDropGuard();
-});
-
-registerChunkUpdateAvailableHandler(() => {
-  toastManager.add({
-    type: "info",
-    title: "A newer version of Falq is available — reload when ready",
-    timeout: 0,
-    actionProps: {
-      children: "Reload",
-      onClick: () => window.location.reload(),
-    },
-  });
-});
-
-registerFalqComputeLoaders();
-scheduleFalqComputeWarmup(1500);
+import.meta.hot?.dispose(stopTrackingKeyboardLayout);
 
 const router = startAppServices();
 
-const initialRouteLoad = router.load();
-// Run extension sync in parallel so first paint is never delayed waiting for plugins.
-void whenInitialExtensionSyncSettled(120);
+const cloudConfig = resolveCloudPublicConfig();
+const { clerkPublishableKey } = cloudConfig;
 
-function renderApp(): void {
-  // Route chunk failures resolve router.load() and surface later through the error boundary.
-  if (chunkLoadState.reloadScheduled) return;
-  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-    <React.StrictMode>
-      <AppRoot router={router} />
-    </React.StrictMode>,
-  );
-  markAppBooted();
+const app = <AppRoot router={router} />;
+
+// Split by runtime to keep Clerk out of local startup and clerk-js out of browser builds.
+const managedAuthShellModule = hasCloudPublicConfig(cloudConfig)
+  ? isElectron
+    ? import("./components/clerk/ElectronManagedAuthShell")
+    : import("./components/clerk/BrowserManagedAuthShell")
+  : null;
+
+const initialRouteLoad = router.load();
+if (isElectron) {
+  // Preload the /_chat route chunk while Electron's root auth check waits on the local server.
+  const chatRoute = router.routesById["/_chat"];
+  const { matchedRoutes } = router.getMatchedRoutes(router.state.location.pathname);
+  if (matchedRoutes.includes(chatRoute)) {
+    void router.loadRouteChunk(chatRoute)?.catch(() => undefined);
+  }
 }
 
-export const startup = initialRouteLoad
-  // Only wait for async translation catalogs when a non-default locale is loading.
-  .then(() => (isLocaleReady() ? undefined : whenLocaleReady()))
-  .then(renderApp)
+export const startup = Promise.all([
+  managedAuthShellModule?.then((module) => module.default) ?? null,
+  hasCloudPublicConfig(cloudConfig)
+    ? preloadConnectOnboardingDialog().catch(() => undefined)
+    : null,
+  // Chained so settings have usually hydrated; English resolves without a chunk load.
+  initialRouteLoad.then(whenLocaleReady),
+])
+  .then(([ManagedAuthShell]) => {
+    // Route chunk failures resolve router.load() and surface later through the error boundary.
+    if (chunkLoadState.reloadScheduled) return;
+    ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+      <React.StrictMode>
+        {ManagedAuthShell && clerkPublishableKey ? (
+          <ManagedAuthShell publishableKey={clerkPublishableKey}>{app}</ManagedAuthShell>
+        ) : (
+          app
+        )}
+      </React.StrictMode>,
+    );
+  })
   .catch((error: unknown) => {
     if (chunkLoadState.reloadScheduled) return;
     throw error;
   });
-
-if (
-  import.meta.env.PROD &&
-  !isElectron &&
-  "serviceWorker" in navigator &&
-  new URLSearchParams(window.location.search).get("safe") !== "1"
-) {
-  const registerServiceWorker = () => {
-    void navigator.serviceWorker.register("/sw.js").catch(() => undefined);
-  };
-  if (document.readyState === "complete") {
-    registerServiceWorker();
-  } else {
-    window.addEventListener("load", registerServiceWorker, { once: true });
-  }
-}

@@ -1,4 +1,4 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import {
   ClipboardApiUnavailableError,
@@ -7,22 +7,20 @@ import {
 } from "../hooks/useCopyToClipboard";
 import * as Schema from "effect/Schema";
 import * as Atom from "effect/reactivity/Atom";
-import { formatFilePathForClipboard } from "@falq/client-runtime/media-actions";
+import { formatFilePathForClipboard } from "@t3tools/client-runtime/media-actions";
 import { readLocalApi } from "../localApi";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { ComposerContextLabel } from "./ComposerContextLabel";
-import { scopeProjectRef, scopeThreadRef } from "@falq/client-runtime/environment";
-import type { EnvironmentId, ProjectId, ThreadId } from "@falq/contracts/baseSchemas";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { type M, msg, T, useGT, useMessages } from "gt-react";
 import { FolderGit2Icon, FolderGitIcon, FolderIcon, PlusIcon, ScaleIcon } from "lucide-react";
 import {
   Fragment,
-  lazy,
   type Ref,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   memo,
-  Suspense,
   useImperativeHandle,
   useRef,
   useState,
@@ -42,7 +40,6 @@ import {
 } from "../hooks/useEnvironmentPin";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { shortcutLabelForCommand } from "../keybindings";
-import { useSelectedFalqMachineEnvironmentId } from "../state/falqMachines";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { ProjectPinButton } from "./ProjectPinButton";
@@ -70,11 +67,7 @@ import { openAddProjectToMachine } from "./AddProjectToMachineDialog";
 import { type AddProjectTarget, useAddProjectTargets } from "../hooks/useAddProjectTargets";
 import { BranchToolbarEnvModeSelector } from "./BranchToolbarEnvModeSelector";
 import { PreviousWorktreeItemContent } from "./PreviousWorktreeItemContent";
-const LazyWorktreeRepositoriesControl = lazy(() =>
-  import("./WorktreeRepositoriesControl").then((mod) => ({
-    default: mod.WorktreeRepositoriesControl,
-  })),
-);
+import { WorktreeRepositoriesControl } from "./WorktreeRepositoriesControl";
 import { useWorktreeBaseBranch } from "../worktreeRepositoryChoiceStore";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import {
@@ -825,8 +818,6 @@ export const BranchToolbar = memo(function BranchToolbar({
     ],
   );
 
-  const selectedFalqMachineEnvId = useSelectedFalqMachineEnvironmentId(draftId ?? null);
-  const displayedEnvironmentId = selectedFalqMachineEnvId ?? environmentId;
   const cloneTargets = useAddProjectTargets(activeProject, availableEnvironments);
   const addTargets = machineLocked ? [] : cloneTargets;
   const onAddToMachine = (targetEnvironmentId: EnvironmentId | null) =>
@@ -836,7 +827,7 @@ export const BranchToolbar = memo(function BranchToolbar({
   const showEnvironmentPicker =
     !machineLocked && hasMultipleEnvironments && onEnvironmentChange !== undefined;
   const activeEnvironmentOption =
-    availableEnvironments?.find((env) => env.environmentId === displayedEnvironmentId) ?? null;
+    availableEnvironments?.find((env) => env.environmentId === environmentId) ?? null;
   // Started threads get no handler but still show which machine they run on,
   // matching the strip visibility ChatView computes from the same inputs.
   const showEnvironmentIndicator = shouldShowEnvironmentIndicator({
@@ -864,7 +855,7 @@ export const BranchToolbar = memo(function BranchToolbar({
     onAutoEnvironment,
     envLocked,
     envModeLocked,
-    environmentId: displayedEnvironmentId,
+    environmentId,
     availableEnvironments,
     showEnvironmentPicker,
     showEnvironmentIndicator,
@@ -950,7 +941,7 @@ export const BranchToolbar = memo(function BranchToolbar({
                 autoEnvironmentLabel={autoEnvironmentLabel}
                 onAutoEnvironment={onAutoEnvironment}
                 envLocked={machineLocked}
-                environmentId={displayedEnvironmentId}
+                environmentId={environmentId}
                 availableEnvironments={availableEnvironments}
                 {...(showEnvironmentPicker ? { onEnvironmentChange } : {})}
                 {...(addTargets.length > 0 ? { onAddToMachine: () => onAddToMachine(null) } : {})}
@@ -980,13 +971,11 @@ export const BranchToolbar = memo(function BranchToolbar({
       ) : null}
 
       {offersRepositoryChoice ? (
-        <Suspense fallback={null}>
-          <LazyWorktreeRepositoriesControl
-            project={activeProject}
-            draftTarget={draftId ?? threadRef}
-            offersBaseBranch={!showBranchControls}
-          />
-        </Suspense>
+        <WorktreeRepositoriesControl
+          project={activeProject}
+          draftTarget={draftId ?? threadRef}
+          offersBaseBranch={!showBranchControls}
+        />
       ) : null}
       {!showGitControls ? null : !showBranchControls ? (
         startsNewWorktree ? (

@@ -1,6 +1,6 @@
-import { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import { DEFAULT_READ_ALOUD_SETTINGS } from "@falq/contracts/readAloud";
-import { readAloudText } from "@falq/shared/read-aloud";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_READ_ALOUD_SETTINGS } from "@t3tools/contracts/readAloud";
+import { readAloudText } from "@t3tools/shared/read-aloud";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { type ReactElement } from "react";
 import { createPortal } from "react-dom";
@@ -12,7 +12,7 @@ import "../index.css";
 
 import { filesystemEnvironment } from "../state/filesystem";
 import { hostRightPanel, useRightPanelStore } from "../rightPanelStore";
-import { setMarkdownTaskChecked } from "@falq/shared/markdownTaskEdits";
+import { setMarkdownTaskChecked } from "@t3tools/shared/markdownTaskEdits";
 import { HostImageUrlContext } from "./chat/hostImageUrl";
 import { markdownTree } from "../markdown/wordsHast";
 
@@ -23,7 +23,7 @@ const { workspaceSearch, filesystemMetadata } = vi.hoisted(() => ({
 const parsedSources = vi.hoisted(() => [] as string[]);
 const resolvedFaviconUrls = vi.hoisted(() => new Set<string>());
 const nativeFileDrag = vi.hoisted(() => ({ enabled: false }));
-vi.mock(import("@falq/shared/favicon"), async (original) => {
+vi.mock(import("@t3tools/shared/favicon"), async (original) => {
   const actual = await original();
   return {
     ...actual,
@@ -57,7 +57,7 @@ vi.mock(import("../markdown/wordsHast"), async (original) => {
 });
 
 const modelMentionScans = vi.hoisted(() => ({ count: 0 }));
-vi.mock(import("@falq/client-runtime/composer-model-mentions"), async (original) => {
+vi.mock(import("@t3tools/client-runtime/composer-model-mentions"), async (original) => {
   const actual = await original();
   return {
     ...actual,
@@ -115,7 +115,7 @@ vi.mock(import("../state/server"), async (original) => {
   };
 });
 vi.mock(import("../state/session"), async (original) => {
-  const { AuthStandardClientScopes } = await import("@falq/contracts/auth");
+  const { AuthStandardClientScopes } = await import("@t3tools/contracts/auth");
   const granted = new Set<string>(AuthStandardClientScopes);
   const hasScope = (environmentId: unknown, scope: string) =>
     environmentId !== null && granted.has(scope);
@@ -215,7 +215,7 @@ const readAloudMath = vi.hoisted(() => ({
   words: undefined as ((tex: string) => string | undefined) | undefined,
 }));
 vi.mock(import("../speech/readAloud"), async () => {
-  const { createReadAloudController } = await import("@falq/client-runtime/read-aloud");
+  const { createReadAloudController } = await import("@t3tools/client-runtime/read-aloud");
   return {
     warmReadAloud: () => {},
     readAloudController: createReadAloudController(
@@ -249,7 +249,7 @@ import {
   serializeTableElementForChat,
   serializeTableElementToCsv,
   serializeTableElementToHtml,
-} from "@falq/shared/markdownClipboard";
+} from "@t3tools/shared/markdownClipboard";
 import { readAloudController } from "../speech/readAloud";
 import {
   jumpReadAloudOnClick,
@@ -964,7 +964,7 @@ describe("ChatMarkdown workspace file opens", () => {
     await using screen = await renderText("`./src/newFile.ts:12` and `././src/newFile.ts`", {
       cwd: "/repo",
       threadRef,
-      agentDirectories: () => [() => ["/child"]],
+      agentDirectories: () => ({ worked: [() => ["/child"]] }),
     });
     const opened = [];
     for (const link of screen.container.querySelectorAll("a")) {
@@ -996,7 +996,7 @@ describe("ChatMarkdown workspace file opens", () => {
     await using screen = await renderText("`src/utils.ts`", {
       cwd: "C:\\chat",
       threadRef,
-      agentDirectories: () => [() => ["C:\\other"]],
+      agentDirectories: () => ({ worked: [], git: () => ["C:\\other"] }),
     });
     await act(async () => screen.container.querySelector("a")!.click());
 
@@ -1017,7 +1017,7 @@ describe("ChatMarkdown media previews", () => {
     await using screen = await renderText("[Shot](shot.png)", {
       cwd: "/repo",
       threadRef,
-      agentDirectories: () => [() => ["/agent"]],
+      agentDirectories: () => ({ worked: [() => ["/agent"]] }),
     });
     contextMenuChoice.value = "preview-media";
     await act(async () =>
@@ -1764,6 +1764,25 @@ describe("ChatMarkdown copy", () => {
       expect(pasted.querySelectorAll("table th, table td")).toHaveLength(cells);
     },
   );
+
+  it.each([
+    {
+      label: "a raw HTML image and the paragraph after it",
+      source: '<img alt="Shot" src="https://example.com/shot.png">\n\nText after',
+      text: "![Shot](https://example.com/shot.png)\n\nText after",
+    },
+    {
+      label: "a raw HTML image and the rule after it",
+      source: '<img alt="Shot" src="https://example.com/shot.png">\n\n---\n\nText after',
+      text: "![Shot](https://example.com/shot.png)\n\n---\n\nText after",
+    },
+  ])("keeps $label apart when copied", async ({ source, text }) => {
+    setup();
+    await using screen = await renderText(source);
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(screen.container);
+    expect(chatMarkdownClipboardPayload(selection)?.text).toBe(text);
+  });
 
   it("keeps a checkbox cell the selection ends at", async () => {
     setup();

@@ -7,6 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::net::SocketAddr;

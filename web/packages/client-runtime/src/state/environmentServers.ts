@@ -1,6 +1,6 @@
-import { type EnvironmentId, TrimmedNonEmptyString } from "@falq/contracts/baseSchemas";
-import { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import { WS_METHODS } from "@falq/contracts/rpc";
+import { type EnvironmentId, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import {
   isProviderWorkspaceSnapshotPending,
   type ServerConfig,
@@ -10,9 +10,9 @@ import {
   type ServerLifecycleWelcomePayload,
   type ServerSelfUpdateOutcome,
   type ServerProviderWorkspaceSnapshot,
-} from "@falq/contracts/server";
-import { SERVER_SETTINGS_DEFAULTS_DIGEST } from "@falq/contracts/settings";
-import { KEYBINDINGS_DEFAULTS_DIGEST } from "@falq/shared/keybindings";
+} from "@t3tools/contracts/server";
+import { SERVER_SETTINGS_DEFAULTS_DIGEST } from "@t3tools/contracts/settings";
+import { KEYBINDINGS_DEFAULTS_DIGEST } from "@t3tools/shared/keybindings";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -677,7 +677,7 @@ export class EnvironmentServers extends Context.Service<
       reply: ProviderRefreshReply,
     ) => Effect.Effect<void>;
   }
->()("@falq/client-runtime/state/environmentServers") {}
+>()("@t3tools/client-runtime/state/environmentServers") {}
 
 // Matches the idle TTL the config and welcome atoms had.
 const IDLE_TIME_TO_LIVE = "5 minutes";

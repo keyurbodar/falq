@@ -12,10 +12,10 @@ import {
   remainingPercent,
   usageLimitDisplayPercent,
   type ResetCreditChoice,
-} from "@falq/shared/usageLimits";
+} from "@t3tools/shared/usageLimits";
 import { T, Var, useGT, useMessages, plural, part } from "gt-react";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
-import { normalizeProviderAccentColor } from "@falq/client-runtime/state/provider-instance-display";
+import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import { AlertTriangleIcon, ExternalLinkIcon, InfoIcon, TicketIcon } from "lucide-react";
 import {
   createContext,
@@ -52,7 +52,7 @@ import {
   formatDuration,
   formatResetsIn,
   resetCreditChoices,
-} from "@falq/shared/usageLimitsCopy";
+} from "@t3tools/shared/usageLimitsCopy";
 
 export function accountInitials(email: string): string {
   const [local = "", domain = ""] = email.split("@");

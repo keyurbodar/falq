@@ -13,7 +13,7 @@ import {
   threadErrorText,
   type ThreadSyncError,
   type ThreadSyncPhase,
-} from "@falq/client-runtime/state/threads";
+} from "@t3tools/client-runtime/state/threads";
 
 import { observeResize } from "~/lib/observeResize";
 import { threadSyncLabel } from "../../threadSync";

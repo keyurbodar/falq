@@ -1,4 +1,4 @@
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
 import { nextTextGeneratorId } from "./textGenerators.ts";

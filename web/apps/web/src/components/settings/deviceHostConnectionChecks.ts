@@ -1,10 +1,10 @@
-import { translatableError, thrownErrorMessage } from "@falq/client-runtime/errors";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { translatableError, thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type DeviceHostSummary,
   type DevicePlatformAvailability,
   SshDeviceHostConfig,
-} from "@falq/contracts/device";
+} from "@t3tools/contracts/device";
 import * as Schema from "effect/Schema";
 import { getMessages, msg } from "gt-react";
 

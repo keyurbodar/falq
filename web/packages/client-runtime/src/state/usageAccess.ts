@@ -2,16 +2,16 @@ import {
   AuthDiagnosticsReadScope,
   sessionGrantsScope,
   type SessionGrantInput,
-} from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type ProviderDriverKind,
   type ProviderInstanceConfig,
   type ProviderInstanceId,
   withProviderUsageAccess,
-} from "@falq/contracts/providerInstance";
-import type { ServerConfig, ServerProvider } from "@falq/contracts/server";
-import type { UsageAccessRequest, UsageSummary } from "@falq/contracts/usage";
+} from "@t3tools/contracts/providerInstance";
+import type { ServerConfig, ServerProvider } from "@t3tools/contracts/server";
+import type { UsageAccessRequest, UsageSummary } from "@t3tools/contracts/usage";
 
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import { mSource, msg } from "gt-i18n";
@@ -98,7 +98,7 @@ export const mayAskForUsageAccess = (
       config.settings.providerInstances[instanceId]?.usageAccess === undefined,
   ) ?? false;
 
-/** What usage access lets Falq read for an agent, as the short note beside its switch. */
+/** What usage access lets T3 Code read for an agent, as the short note beside its switch. */
 export function usageAccessReadsLabel(driver: string, resolve: M = mSource): string {
   switch (driver) {
     case "claudeAgent":

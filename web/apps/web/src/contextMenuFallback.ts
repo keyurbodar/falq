@@ -1,4 +1,4 @@
-import type { ContextMenuItem, ContextMenuSource } from "@falq/contracts/ipc";
+import type { ContextMenuItem, ContextMenuSource } from "@t3tools/contracts/ipc";
 import { type M, mSource, msg } from "gt-react";
 
 import { watchBack } from "./components/ui/open-popups";

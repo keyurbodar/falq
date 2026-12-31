@@ -4,9 +4,9 @@ import {
   NonNegativeInt,
   PositiveInt,
   TrimmedNonEmptyString,
-} from "@falq/contracts/baseSchemas";
-import { OrchestrationV2DynamicToolInput } from "@falq/contracts/orchestrationV2";
-import { ProviderDriverKind, isProviderDriverKind } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/baseSchemas";
+import { OrchestrationV2DynamicToolInput } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, isProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import type * as SchemaAST from "effect/SchemaAST";

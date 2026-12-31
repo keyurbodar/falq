@@ -1,5 +1,5 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { RelayWebClientId } from "@falq/contracts/relay";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { RelayWebClientId } from "@t3tools/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { mSource } from "gt-i18n";
@@ -66,9 +66,9 @@ function layerRegistry() {
         client,
         initialConfig: Effect.never,
         subscribeServerConfig: (input = {}) => client.subscribeServerConfig(input),
-        socketOpened: Effect.void,
         ready: Effect.void,
         probe: Effect.void,
+        socketOpened: Effect.void,
         inboundFrames: Effect.succeed(0),
         awaitingReply: Effect.succeed(false),
         closed: Effect.never,

@@ -3,26 +3,26 @@ import { useMessages, msg } from "gt-react";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
-} from "@falq/client-runtime/connection";
-import { EnvironmentRpcUnavailableError } from "@falq/client-runtime/rpc";
-import { scopeThreadRef } from "@falq/client-runtime/environment";
+} from "@t3tools/client-runtime/connection";
+import { EnvironmentRpcUnavailableError } from "@t3tools/client-runtime/rpc";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   type AttachmentAddition,
   beginAttachmentAddition,
   endAttachmentAddition,
   isSameAttachmentFile,
-} from "@falq/client-runtime/state/attachments";
+} from "@t3tools/client-runtime/state/attachments";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import type { RefObject } from "react";
 import type { ChatComposerProps } from "./ChatComposer";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-} from "@falq/contracts/chatAttachment";
-import type { ComposerContextRecord } from "@falq/contracts/composerContext";
-import type { ComposerContextClipboardFragment } from "@falq/contracts/composerContextClipboard";
+} from "@t3tools/contracts/chatAttachment";
+import type { ComposerContextRecord } from "@t3tools/contracts/composerContext";
+import type { ComposerContextClipboardFragment } from "@t3tools/contracts/composerContextClipboard";
 import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
@@ -58,7 +58,7 @@ import {
 import {
   collectInlineContextIds,
   formatInlineContextReference,
-} from "@falq/client-runtime/composer-editor/inline-context-references";
+} from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import { elementContextToPreviewAnnotation } from "../../lib/elementContext";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { pendingDraftWork } from "./pendingDraftWork";
@@ -74,7 +74,7 @@ import { resolveAssetUrl } from "~/assets/assetUrls";
 import {
   replaceComposerContextReferences,
   toKindScopedComposerContextId,
-} from "@falq/shared/composerContextReferences";
+} from "@t3tools/shared/composerContextReferences";
 import { toastManager } from "../ui/toast";
 import {
   type ComposerDraftContextRecords,

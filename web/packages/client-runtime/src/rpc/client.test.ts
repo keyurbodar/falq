@@ -1,7 +1,7 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { RelayClientInstallProgressEvent } from "@falq/contracts/relayClient";
-import { WS_METHODS } from "@falq/contracts/rpc";
-import type { ServerConfig, ServerLifecycleStreamEvent } from "@falq/contracts/server";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { RelayClientInstallProgressEvent } from "@t3tools/contracts/relayClient";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerConfig, ServerLifecycleStreamEvent } from "@t3tools/contracts/server";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -51,9 +51,9 @@ function session(client: WsRpcProtocolClient): RpcSession.RpcSession {
     client,
     initialConfig: Effect.never,
     subscribeServerConfig: (input = {}) => client.subscribeServerConfig(input),
-    socketOpened: Effect.void,
     ready: Effect.void,
     probe: Effect.void,
+    socketOpened: Effect.void,
     inboundFrames: Effect.succeed(0),
     awaitingReply: Effect.succeed(false),
     closed: Effect.never,

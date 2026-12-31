@@ -1,7 +1,7 @@
 import {
   backgroundWorkHoldsCompletion,
   backgroundWorkNeedsUserAction,
-} from "@falq/shared/orchestrationV2PendingBackgroundWork";
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { isThreadPullRequestDismissed, threadPullRequestsOf } from "../threadPullRequests.ts";
 import type {
   EnvironmentId,
@@ -10,17 +10,17 @@ import type {
   ProjectId,
   RunId,
   ThreadId,
-} from "@falq/contracts/baseSchemas";
-import type { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type {
   OrchestrationV2ProviderGoal,
   OrchestrationV2RunStatus,
   OrchestrationV2ProviderFailureClass,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
-} from "@falq/contracts/orchestrationV2";
-import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ThreadLinkedPullRequest } from "@falq/contracts/threadPullRequest";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
 import * as DateTime from "effect/DateTime";
 import { mSource, msg, type Msg } from "gt-i18n";
 import type { M } from "gt-i18n";
@@ -260,7 +260,7 @@ export interface EnvironmentThreadShell {
   readonly snoozedUntil: string | null;
   readonly snoozedAt: string | null;
   readonly limitRecovery?:
-    | import("@falq/contracts/orchestrationV2").OrchestrationV2LimitRecovery
+    | import("@t3tools/contracts/orchestrationV2").OrchestrationV2LimitRecovery
     | null;
   readonly pinnedAt: string | null;
   readonly autoSettleDisabledAt?: string | null;
@@ -269,12 +269,12 @@ export interface EnvironmentThreadShell {
   readonly activeOrderAt?: string | null;
   readonly group?: OrchestrationV2ThreadShell["group"];
   readonly pullRequests: ReadonlyArray<
-    import("@falq/contracts/threadPullRequest").ThreadPullRequestLink
+    import("@t3tools/contracts/threadPullRequest").ThreadPullRequestLink
   >;
   readonly linkedPullRequest?: ThreadLinkedPullRequest | null;
   readonly branchPullRequest?: ThreadLinkedPullRequest | null;
   /** Absent from rows built before issue linking; the server sends an empty list. */
-  readonly issues?: ReadonlyArray<import("@falq/contracts/issue").ThreadIssueLink>;
+  readonly issues?: ReadonlyArray<import("@t3tools/contracts/issue").ThreadIssueLink>;
   /**
    * Server-tracked visited watermark. `undefined` means the environment's
    * server predates visited tracking and clients should fall back to any
@@ -282,7 +282,7 @@ export interface EnvironmentThreadShell {
    */
   readonly lastVisitedAt?: string | null;
   /** Server-tracked open history for search ranking. */
-  readonly opens?: import("@falq/contracts/orchestrationV2").OrchestrationV2ThreadOpens | null;
+  readonly opens?: import("@t3tools/contracts/orchestrationV2").OrchestrationV2ThreadOpens | null;
   readonly titleRegeneration?: { readonly requestId: string; readonly startedAt: string } | null;
   readonly deletedAt: string | null;
   readonly source: OrchestrationV2ThreadShell;

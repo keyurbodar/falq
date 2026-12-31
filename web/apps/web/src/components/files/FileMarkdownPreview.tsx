@@ -1,10 +1,10 @@
 import { use, useState } from "react";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 import ChatMarkdown from "~/components/ChatMarkdown";
 import { MarkdownFindContext } from "~/components/chat/markdownFindContext";
-import { resolvePathLinkTarget } from "@falq/shared/fileLinks";
-import { isWindowsAbsolutePath } from "@falq/shared/path";
+import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
+import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 import type { MarkdownPiece } from "./markdownPieces";
 
 /** The folder a Markdown file's relative links and images resolve from. */
@@ -39,6 +39,7 @@ export function FileMarkdownPreview(props: {
   return (
     <ChatMarkdown
       text={piece.source}
+      tree={tree}
       cwd={props.cwd}
       imageBaseDir={fileMarkdownBaseDir(props.cwd, props.relativePath)}
       threadRef={props.threadRef}

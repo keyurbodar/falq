@@ -2,7 +2,7 @@ import type * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import { msg } from "gt-react";
-import { delegatedChildIsWorking } from "@falq/client-runtime/state/models";
+import { delegatedChildIsWorking } from "@t3tools/client-runtime/state/models";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import type {
   EnvironmentProject,
@@ -12,28 +12,28 @@ import type {
   EnvironmentThreadStructure,
   ThreadStructure,
   ThreadStructureVisibleTurnItem,
-} from "@falq/client-runtime/state/shell";
+} from "@t3tools/client-runtime/state/shell";
 import {
   EMPTY_THREAD_HISTORY_META,
   type EnvironmentThreadStatus,
   type ThreadHistoryMeta,
   type ThreadSyncError,
-} from "@falq/client-runtime/state/threads";
+} from "@t3tools/client-runtime/state/threads";
 import {
   arrayElementsEqual,
   parseThreadKey,
   threadKey,
-} from "@falq/client-runtime/state/entities";
-import type { EnvironmentId, NodeId, ThreadId, TurnItemId } from "@falq/contracts/baseSchemas";
-import type { ScopedProjectRef, ScopedThreadRef } from "@falq/contracts/environment";
-import type { ThreadIssueLink } from "@falq/contracts/issue";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+} from "@t3tools/client-runtime/state/entities";
+import type { EnvironmentId, NodeId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { ThreadIssueLink } from "@t3tools/contracts/issue";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2ThreadShell,
-} from "@falq/contracts/orchestrationV2";
-import type { ThreadCheckpointSummary } from "@falq/client-runtime/state/thread-checkpoints";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
 import * as Atom from "effect/reactivity/Atom";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentProjects } from "./projects";
@@ -46,12 +46,12 @@ import {
 } from "./shell";
 import { environmentThreadDetails, environmentThreadShells, threadFamilies } from "./threads";
 import { waitForAtomValue } from "./waitForAtomValue";
-import { translatableError } from "@falq/client-runtime/errors";
+import { translatableError } from "@t3tools/client-runtime/errors";
 import {
   hasAnyThreadSubagents,
   hasSettledDelegatedChild,
-} from "@falq/client-runtime/state/thread-subagents";
-import { quietThreadShellList, threadFamilyRead } from "@falq/client-runtime/state/threads";
+} from "@t3tools/client-runtime/state/thread-subagents";
+import { quietThreadShellList } from "@t3tools/client-runtime/state/threads";
 
 const EMPTY_THREAD_REFS: ReadonlyArray<ScopedThreadRef> = Object.freeze([]);
 const EMPTY_VISIBLE_TURN_ITEMS: ReadonlyArray<OrchestrationV2ProjectedTurnItem> = Object.freeze([]);
@@ -739,21 +739,9 @@ const threadNeedsFamilyAtomFamily = Atom.family((key: string) => {
   ).pipe(Atom.withLabel(`web-thread-subagents-needs-family:${key}`));
 });
 
-const threadSubagentFamilySettledAtomFamily = Atom.family((key: string) => {
-  const ref = parseThreadKey(key);
-  return Atom.make(
-    (get) =>
-      get(threadNeedsFamilyAtomFamily(key)) &&
-      threadFamilyRead(get(threadFamilies.familyAtom(ref.environmentId, ref.threadId))) ===
-        "settled",
-  ).pipe(Atom.withLabel(`web-thread-subagents-family-settled:${key}`));
-});
+const NO_EXCLUDED_CHILDREN = Atom.make(null);
 
-/**
- * Whether `ref`'s descendant shells are backed by a settled family read, so a settled delegated
- * child missing from them was archived or deleted. Mounts the family only while such a child exists.
- */
-export function useSubagentChildShellsComplete(ref: ScopedThreadRef | null): boolean {
+export function useExcludedSubagentIds(ref: ScopedThreadRef | null) {
   const key = ref === null ? null : threadKey(ref);
   const needsFamily = useAtomValue(
     key === null ? NO_SUBAGENTS_ATOM : threadNeedsFamilyAtomFamily(key),
@@ -764,7 +752,9 @@ export function useSubagentChildShellsComplete(ref: ScopedThreadRef | null): boo
       : threadFamilies.mountAtom(ref.environmentId, ref.threadId, "subagents"),
   );
   return useAtomValue(
-    key === null ? NO_SUBAGENTS_ATOM : threadSubagentFamilySettledAtomFamily(key),
+    ref === null || !needsFamily
+      ? NO_EXCLUDED_CHILDREN
+      : environmentThreadShells.excludedSubagentIdsAtom(ref),
   );
 }
 
@@ -775,14 +765,16 @@ const threadHasSubagentsAtomFamily = Atom.family((key: string) => {
       currentThreadId: ref.threadId,
       projection: get(environmentThreadDetails.threadOutlineAtom(ref))?.projection ?? null,
       shells: get(environmentThreadShells.descendantSubagentsAtom(ref)),
-      childShellsComplete: get(threadSubagentFamilySettledAtomFamily(key)),
+      excludedChildIds: get(threadNeedsFamilyAtomFamily(key))
+        ? get(environmentThreadShells.excludedSubagentIdsAtom(ref))
+        : null,
     }),
   ).pipe(Atom.withLabel(`web-thread-has-subagents:${key}`));
 });
 
 /** Whether the thread's projection or child shells show a subagent; holds while that answer does. */
 export function useThreadHasSubagents(ref: ScopedThreadRef | null): boolean {
-  useSubagentChildShellsComplete(ref);
+  useExcludedSubagentIds(ref);
   return useAtomValue(
     ref === null ? NO_SUBAGENTS_ATOM : threadHasSubagentsAtomFamily(threadKey(ref)),
   );

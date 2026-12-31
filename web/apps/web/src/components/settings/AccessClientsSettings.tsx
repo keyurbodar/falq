@@ -22,22 +22,22 @@ import {
   otherClientsTargets,
   sessionRevocationCopy,
   withUnansweredPlaces,
-} from "@falq/client-runtime/access-matrix";
-import { toServerClock } from "@falq/client-runtime/clock";
+} from "@t3tools/client-runtime/access-matrix";
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import {
   isConnectClientSession,
   revokesConnectDevices,
-} from "@falq/client-runtime/environment-access";
+} from "@t3tools/client-runtime/environment-access";
 import {
   isAtomCommandInterrupted,
   runAtomCommand,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
-import { AuthAccessWriteScope, type AuthEnvironmentScope } from "@falq/contracts/auth";
-import type { AdvertisedEndpoint } from "@falq/contracts/remoteAccess";
-import { matrixState, matrixStateLabel } from "@falq/client-runtime/environment-matrix";
-import { errorDisplayMessage } from "@falq/client-runtime/errors";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/client-runtime/state/runtime";
+import { AuthAccessWriteScope, type AuthEnvironmentScope } from "@t3tools/contracts/auth";
+import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
+import { matrixState, matrixStateLabel } from "@t3tools/client-runtime/environment-matrix";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { T, useGT, useMessages } from "gt-react";
 import {
   BotIcon,

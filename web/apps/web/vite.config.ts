@@ -11,24 +11,82 @@ import * as Hash from "effect/Hash";
 import pkg from "./package.json" with { type: "json" };
 import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 
-import { precompressPlugin } from "./vite/precompress";
-import { serviceWorkerPlugin } from "./vite/service-worker";
+import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
+
+import { cliTestFiles } from "../../scripts/lib/cli-test-files";
+import { loadRepoEnv } from "../../scripts/lib/public-config";
+import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
+import { testWorkerLimit } from "../../packages/shared/src/testing/workerLimit";
+import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
+import { desktopFrontendPlugin } from "./vite/desktopFrontend";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
 import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
 
+const repoEnv = loadRepoEnv();
+Object.assign(process.env, repoEnv);
+
+// Signal single-origin dev explicitly; loadRepoEnv can restore deleted URL keys from .env.
+const isSingleOriginDev = process.env.T3CODE_SINGLE_ORIGIN_DEV === "1";
+
 const port = Number(process.env.PORT ?? 5733);
-const host = process.env.HOST?.trim() || "127.0.0.1";
-// Where Falq listens; `vp dev` proxies the API and WebSocket there.
-const falqApiUrl = process.env.FALQ_API_URL?.trim() || "http://127.0.0.1:8787";
+// The dev runner names the address its announced URL uses; a HOST from .env must not move the
+// bind elsewhere, where another account could serve that URL.
+const runnerHost = process.env.T3CODE_DEV_WEB_HOST?.trim();
+const inheritedHost = process.env.HOST?.trim();
+// Desktop dev pins HMR with HOST equal to the runner's host; any other HOST is ignored then.
+const explicitHost = runnerHost && inheritedHost !== runnerHost ? undefined : inheritedHost;
+// Numeric, so the dev server and the URL the runner announces name the same socket.
+const host = runnerHost || explicitHost || "127.0.0.1";
+const configuredWsUrl = isSingleOriginDev ? undefined : process.env.VITE_WS_URL?.trim();
+const configuredHttpUrl = isSingleOriginDev ? undefined : process.env.VITE_HTTP_URL?.trim();
+const configuredRelayUrl = repoEnv.VITE_T3CODE_RELAY_URL?.trim() || "";
+const configuredClerkPublishableKey = repoEnv.VITE_CLERK_PUBLISHABLE_KEY?.trim() || "";
+const configuredClerkJwtTemplate = repoEnv.VITE_CLERK_JWT_TEMPLATE?.trim() || "";
+const configuredClerkCliOAuthClientId = repoEnv.VITE_CLERK_CLI_OAUTH_CLIENT_ID?.trim() || "";
+const configuredRelayTracingUrl = repoEnv.VITE_RELAY_OTLP_TRACES_URL?.trim() || "";
+const configuredRelayTracingDataset = repoEnv.VITE_RELAY_OTLP_TRACES_DATASET?.trim() || "";
+const configuredRelayTracingToken = repoEnv.VITE_RELAY_OTLP_TRACES_TOKEN?.trim() || "";
 const configuredHostedAppChannel = process.env.VITE_HOSTED_APP_CHANNEL?.trim() || "";
-const configuredReleaseChannel = process.env.VITE_RELEASE_CHANNEL?.trim() || "";
+const configuredReleaseChannel =
+  process.env.T3CODE_BUILT_DEV === "1" ? "dev" : process.env.VITE_RELEASE_CHANNEL?.trim() || "";
+const configuredDesktopUpdateRepository =
+  process.env.T3CODE_DESKTOP_UPDATE_REPOSITORY?.trim() ||
+  process.env.GITHUB_REPOSITORY?.trim() ||
+  "";
+const configuredHostedAppUrl = (() => {
+  const explicitHostedAppUrl = process.env.VITE_HOSTED_APP_URL?.trim();
+  if (explicitHostedAppUrl) {
+    return explicitHostedAppUrl;
+  }
+  if (process.env.VERCEL_ENV === "production" && process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
+  }
+  if (process.env.VERCEL_URL) {
+    return `https://${process.env.VERCEL_URL}`;
+  }
+  return undefined;
+})();
+const sourcemapEnv = process.env.T3CODE_WEB_SOURCEMAP?.trim().toLowerCase();
+
+// `vp run dev --share --built` rebuilds on every change. The license manifest
+// is about 2 s of each build, and nothing in that mode reads it.
+const builtDev = process.env.T3CODE_BUILT_DEV === "1";
 
 const bundledDevEnv = process.env.T3CODE_BUNDLED_DEV?.trim().toLowerCase();
 const bundledDev = bundledDevEnv === "1" || bundledDevEnv === "true";
 
-// Bundled dev passes Rolldown `exclude` but not Vite's default `ignored`, so it would watch node_modules.
+// Bundled dev and `build --watch` pass Rolldown `exclude` but not Vite's default `ignored`, so
+// they watch node_modules. Those files are pnpm-store hardlinks shared by every worktree, so each
+// `vp i` or worktree removal elsewhere rebuilds every long-running server and leaks native memory.
 const rolldownWatchExclude = [/[\\/]node_modules[\\/]/];
+
+const buildSourcemap: boolean | "hidden" =
+  sourcemapEnv === "0" || sourcemapEnv === "false"
+    ? false
+    : sourcemapEnv === "hidden"
+      ? "hidden"
+      : true;
 
 const unitTestProject = {
   extends: true,
@@ -47,6 +105,12 @@ const unitTestProject = {
     ],
   },
 } satisfies TestProjectInlineConfiguration;
+
+// Starting the browser project costs several seconds; skip whichever project
+// a run of named test files does not need.
+const namedTestFiles = await cliTestFiles();
+const namesBrowserTest = namedTestFiles?.some((file) => /\.browser\.test\.tsx?$/.test(file));
+const namesUnitTest = namedTestFiles?.some((file) => !/\.browser\.test\.tsx?$/.test(file));
 
 // Hash checkout paths to ports 20000-23999; Vitest's fixed port collides under inherited strictPort.
 // Stay below ephemeral ranges: Windows reserves Hyper-V/WSL blocks there and EACCES is not skipped.
@@ -74,17 +138,28 @@ const browserTestProject = {
       "@effect/vitest",
       "@pierre/diffs/ssr",
       "effect/testing",
+      "saxes",
       "@noble/ciphers/aes.js",
       "@noble/hashes/hmac.js",
       "@noble/hashes/legacy.js",
       "@noble/hashes/pbkdf2.js",
       "@noble/hashes/sha2.js",
       "@noble/hashes/utils.js",
+      "@betteroffice/docx/editor",
+      "@betteroffice/docx/layout",
+      "@betteroffice/docx/layout/render",
+      "@betteroffice/docx/yrs",
+      "@betteroffice/fonts",
+      "@betteroffice/pptx",
+      "@betteroffice/xlsx",
+      "@betteroffice/xlsx/headless",
       "fast-xml-parser",
       "parse5",
       "entities",
       "dompurify",
+      "jszip",
       "pdfjs-dist",
+      "sql.js",
       "tiff",
     ],
   },
@@ -118,6 +193,47 @@ const browserTestProject = {
     },
   },
 } satisfies TestProjectInlineConfiguration;
+
+function resolveDevProxyTarget(
+  backendPort: string | undefined,
+  backendHost: string | undefined,
+  wsUrl: string | undefined,
+): string | undefined {
+  const port = Number(backendPort?.trim());
+  if (Number.isInteger(port) && port > 0) {
+    // Numeric: a `localhost` target can reach another account's listener on the other family.
+    const normalized = backendHost?.trim().replace(/^\[|\]$/gu, "");
+    // A `::` wildcard can be IPv6-only (bindv6only), but it always answers on ::1.
+    const loopback = normalized === "::1" || normalized === "::" ? "[::1]" : "127.0.0.1";
+    return `http://${loopback}:${port}/`;
+  }
+
+  // dev:desktop connects directly to the backend; derive its target from the explicit WebSocket URL.
+  if (!wsUrl) {
+    return undefined;
+  }
+
+  try {
+    const url = new URL(wsUrl);
+    if (url.protocol === "ws:") {
+      url.protocol = "http:";
+    } else if (url.protocol === "wss:") {
+      url.protocol = "https:";
+    }
+    url.pathname = "";
+    url.search = "";
+    url.hash = "";
+    return url.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+const devProxyTarget = resolveDevProxyTarget(
+  process.env.T3CODE_PORT,
+  process.env.T3CODE_HOST,
+  configuredWsUrl,
+);
 
 // Brotli quality 5 encodes in hundreds of ms; default quality 11 would replace transfer stalls with encode stalls.
 function devCompressionPlugin(): Plugin {
@@ -233,6 +349,22 @@ function dropUnreferencedAssetsPlugin(): Plugin {
   };
 }
 
+// @betteroffice/fonts-cjk lists each CJK face twice: whole (`<Face>.otf.zst`) and as progressive
+// slices (`<Face>/...`), 27 MB each. Our Office previews hand the engines whole faces through
+// `loadBundledFontBytes` and never a sliced provider, so only the whole files are ever fetched.
+const CJK_SLICE_ENTRY = /^[ \t]*"[^"\n/]+\/[^"\n]*": \(\) => new URL\([^\n]*\),?[ \t]*$/gm;
+function wholeCjkFontsOnlyPlugin(): Plugin {
+  return {
+    name: "t3code:whole-cjk-fonts-only",
+    transform(code, id) {
+      if (!/[/\\]@betteroffice[/\\]fonts-cjk[/\\]dist[/\\]index\.js$/.test(id)) return;
+      const stripped = code.replace(CJK_SLICE_ENTRY, "");
+      if (stripped === code) this.warn("found no CJK font slice entries to drop");
+      return { code: stripped, map: null };
+    },
+  };
+}
+
 // Bundled dev never evicts emitted files from memory (vitejs/vite#23781), so hashed names keep
 // a copy of every changed chunk from every rebuild. Fixed names overwrite the previous copy.
 function bundledDevStableNamesPlugin(): Plugin {
@@ -247,179 +379,9 @@ function bundledDevStableNamesPlugin(): Plugin {
   };
 }
 
-// Every call site uses @pierre/highlights (PREFERRED_HIGHLIGHTER = "highlights") with only
-// `pierre-dark` and `pierre-light` (which `t3-light` derives from), so @pierre/diffs' Shiki
-// fallback, @pierre/theming/themes (65 @shikijs/themes + 10 @pierre/theme TextMate JSONs +
-// shiki/core), and @pierre/highlights' 65 unused theme loaders are unreachable dead code.
-function dropUnusedShikiPlugin(): Plugin {
-  const virtualId = "\0falq:shiki-disabled";
-  const emptyThemingShikiId = "\0falq:pierre-theming-shiki-disabled";
-  const highlightsThemesLoaderRe = /[/\\]@pierre[/\\]highlights[/\\]dist[/\\]themes[/\\]loader\.js$/;
-  return {
-    name: "falq:drop-unused-shiki",
-    enforce: "pre",
-    resolveId(source, importer) {
-      if (
-        (importer?.includes("@pierre/theming") || importer?.includes("@pierre+theming")) &&
-        (source === "./collections/shiki.js" ||
-          source === "./collections/pierre.js" ||
-          source === "shiki/core" ||
-          source.startsWith("@shikijs/themes/") ||
-          source.startsWith("@pierre/theme/"))
-      ) {
-        return source === "shiki/core" ? virtualId : emptyThemingShikiId;
-      }
-      if (
-        (importer?.includes("@pierre/diffs") || importer?.includes("@pierre+diffs")) &&
-        (source === "@pierre/theming/themes" ||
-          source === "./backends/shiki.js" ||
-          /^\.\/shiki-[\w-]+\.js$/.test(source) ||
-          source === "shiki/langs" ||
-          source === "shiki/themes" ||
-          source === "shiki/core" ||
-          source === "shiki/wasm" ||
-          source === "shiki/engine/oniguruma" ||
-          source === "shiki/engine/javascript")
-      ) {
-        return source === "@pierre/theming/themes" ? emptyThemingShikiId : virtualId;
-      }
-      return null;
-    },
-    load(id) {
-      if (highlightsThemesLoaderRe.test(id)) {
-        return `export const themes = {
-  "pierre-dark": () => import("@pierre/highlights/themes/pierre-dark"),
-  "pierre-light": () => import("@pierre/highlights/themes/pierre-light"),
-};
-`;
-      }
-      if (id === emptyThemingShikiId) {
-        return `const emptyCollection = {
-  getTheme() { return undefined; },
-  getThemes() { return []; },
-  getThemeNames() { return []; },
-  hasTheme() { return false; },
-  orderBy() { return emptyCollection; },
-  pick() { return emptyCollection; },
-  registerInto() {},
-};
-export const shikiThemes = emptyCollection;
-export const pierreThemes = emptyCollection;
-export const themes = emptyCollection;
-export function createTheme(config) { return config; }
-export default {};
-`;
-      }
-      if (id !== virtualId) return null;
-      return `export class ShikiHighlighter { static async create() { throw new Error("Shiki disabled; use @pierre/highlights."); } }
-export const bundledLanguages = {};
-export const bundledThemes = {};
-export function normalizeTheme(theme) { return theme; }
-export function createHighlighterCore() { throw new Error("Shiki disabled; use @pierre/highlights."); }
-export function createCssVariablesTheme() { return {}; }
-export function createOnigurumaEngine() { throw new Error("Shiki disabled; use @pierre/highlights."); }
-export function createJavaScriptRegexEngine() { throw new Error("Shiki disabled; use @pierre/highlights."); }
-export default {};
-`;
-    },
-  };
-}
-
-// @pierre/highlights/dist/default.js imports a 404 KB base64-inlined highlights.wasm.mjs,
-// which gets duplicated in both the main bundle and the diff worker bundle.
-// Replace default.js in production builds so both main and worker fetch + stream-compile the single
-// shared content-hashed /assets/highlights-<hash>.wasm asset (precompressed and cached once).
-function extractHighlightsWasmPlugin(): Plugin {
-  const highlightsDefaultRe = /[/\\]@pierre[/\\]highlights[/\\]dist[/\\]default\.js$/;
-  return {
-    name: "falq:extract-highlights-wasm",
-    apply: "build",
-    enforce: "pre",
-    load(id) {
-      if (!highlightsDefaultRe.test(id)) return null;
-      return `import { StreamTokenizer, codeToHtml, codeToTokens, createHighlighter, init, isSupportedLanguage } from "./highlighter.js";
-import { LiveTokenizer, tokenNames } from "./live.js";
-import "./index.js";
-import wasmUrl from "./highlights.wasm?url";
-
-const response = await fetch(wasmUrl);
-if (!response.ok) {
-  throw new Error(\`Failed to load highlights.wasm: \${response.status} \${response.statusText}\`);
-}
-const isWasm = response.headers.get("content-type")?.startsWith("application/wasm") ?? false;
-const wasmModule = isWasm
-  ? await WebAssembly.compileStreaming(response)
-  : await WebAssembly.compile(await response.arrayBuffer());
-init(wasmModule);
-
-export { LiveTokenizer, StreamTokenizer, codeToHtml, codeToTokens, createHighlighter, init, isSupportedLanguage, tokenNames };
-`;
-    },
-  };
-}
-
-// @pierre/words/dist/words.wasm.mjs base64-inlines the 106.8 KB words.wasm binary as 142 KB of JS.
-// Replace it in production builds so both wordsHast and MermaidDiagram fetch the single
-// content-hashed /assets/words-<hash>.wasm asset (precompressed and cached once).
-function extractWordsWasmPlugin(): Plugin {
-  const wordsWasmRe = /[/\\]@pierre[/\\]words[/\\]dist[/\\]words\.wasm\.mjs$/;
-  return {
-    name: "falq:extract-words-wasm",
-    apply: "build",
-    enforce: "pre",
-    load(id) {
-      if (!wordsWasmRe.test(id)) return null;
-      return `import wasmUrl from "./words.wasm?url";
-
-const response = await fetch(wasmUrl);
-if (!response.ok) {
-  throw new Error(\`Failed to load words.wasm: \${response.status} \${response.statusText}\`);
-}
-const bytes = new Uint8Array(await response.arrayBuffer());
-export default bytes;
-`;
-    },
-  };
-}
-
-// Emits <link rel="modulepreload"> hints for core boot chunks (main, vendor-react, vendor-base-ui,
-// runtime, ChatView) so the browser downloads the critical graph in 1 round-trip instead of waiting
-// for bootstrap.ts -> import("./main") serially.
-function modulePreloadBootChunksPlugin(): Plugin {
-  const CORE_BOOT_CHUNK_RE =
-    /(?:^|\/)(?:main|vendor-react|vendor-base-ui|runtime|ChatView)(?:-[^/]+)?\.js$/;
-  return {
-    name: "falq:modulepreload-boot-chunks",
-    apply: "build",
-    transformIndexHtml: {
-      order: "post",
-      handler(html, ctx) {
-        if (!ctx.bundle || !ctx.path.endsWith("index.html")) return html;
-        const hrefs: string[] = [];
-        for (const item of Object.values(ctx.bundle)) {
-          if (item.type !== "chunk") continue;
-          if (!CORE_BOOT_CHUNK_RE.test(item.fileName)) continue;
-          const href = `/${item.fileName.replace(/^\/+/, "")}`;
-          if (!html.includes(`href="${href}"`) && !hrefs.includes(href)) {
-            hrefs.push(href);
-          }
-        }
-        if (hrefs.length === 0) return html;
-        return {
-          html,
-          tags: hrefs.map((href) => ({
-            tag: "link",
-            attrs: { rel: "modulepreload", crossorigin: "", href },
-            injectTo: "head" as const,
-          })),
-        };
-      },
-    },
-  };
-}
-
 // Stamps index.html's title with the name branding.ts resolves once the app
 // loads, so a tab opens on the right channel instead of flashing another's.
+// Desktop swaps in its injected branding from an inline script in index.html.
 function bootstrapTitlePlugin(): Plugin {
   let development = false;
   return {
@@ -433,13 +395,27 @@ function bootstrapTitlePlugin(): Plugin {
         hostedAppChannel: configuredHostedAppChannel,
         development,
       });
-      const title = formatAppDisplayName({ baseName: "Falq", stageLabel });
+      const title = formatAppDisplayName({ baseName: "T3 Code", stageLabel });
       return html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
     },
   };
 }
 
+// Allow Tailnet hosts for sharing; Tailscale-controlled DNS prevents attacker rebinding.
+const configuredAllowedHosts = (process.env.T3CODE_DEV_ALLOWED_HOSTS ?? "")
+  .split(",")
+  .map((entry) => entry.trim())
+  .filter((entry) => entry.length > 0);
+const allowedHosts = [".ts.net", ...configuredAllowedHosts];
+
 export default defineConfig(({ command, mode }) => {
+  // `vp dev` and `--built` dev pair this client with a server run from source, which reports the
+  // manifest version. Only a production build is paired with a packed server.
+  const configuredAppVersion =
+    process.env.APP_VERSION?.trim() ||
+    (command === "build" && !builtDev
+      ? resolveTaggedSourceVersion(`${import.meta.dirname}/../..`, pkg.version)
+      : pkg.version);
   return {
     run: {
       tasks: {
@@ -460,14 +436,23 @@ export default defineConfig(({ command, mode }) => {
     },
     assetsInclude: ["**/*.wasm"],
     plugins: [
-      dropUnusedShikiPlugin(),
-      extractHighlightsWasmPlugin(),
-      extractWordsWasmPlugin(),
       bootstrapTitlePlugin(),
-      modulePreloadBootChunksPlugin(),
       devCompressionPlugin(),
+      desktopFrontendPlugin(),
       chunkCycleGuardPlugin(),
       dropUnreferencedAssetsPlugin(),
+      wholeCjkFontsOnlyPlugin(),
+      builtDev
+        ? undefined
+        : thirdPartyLicensesPlugin({
+            bundleName: "web",
+            configFile: new URL("../../third-party-licenses.config.json", import.meta.url),
+            packageManifests: [
+              { bundle: "web", path: new URL("./package.json", import.meta.url) },
+              { bundle: "server", path: new URL("../server/package.json", import.meta.url) },
+              { bundle: "desktop", path: new URL("../desktop/package.json", import.meta.url) },
+            ],
+          }),
       tanstackRouter({ autoCodeSplitting: true }),
       // Precompute before React Compiler, without loading GT's compiler in dev or tests (generaltranslation/gt#3093).
       command === "build"
@@ -477,27 +462,43 @@ export default defineConfig(({ command, mode }) => {
       tailwindPlugins(bundledDev),
       warmBundledDevPlugin(),
       bundledDev ? bundledDevStableNamesPlugin() : undefined,
-      serviceWorkerPlugin(),
-      precompressPlugin(),
     ],
     optimizeDeps: {
       include: [
+        "@clerk/clerk-js",
+        "@clerk/react/internal",
         "@pierre/diffs",
         "@pierre/diffs/edit",
         "@pierre/diffs/react",
         "@pierre/diffs/worker/worker.js",
-        "@falq/client-runtime > @zip.js/zip.js/index-native.cjs",
+        "@t3tools/client-runtime > @zip.js/zip.js/index-native.cjs",
         "effect/Array",
         "effect/Order",
         "react-dom/client",
       ],
     },
     define: {
-      "import.meta.env.VITE_WS_URL": JSON.stringify(process.env.VITE_WS_URL?.trim() ?? ""),
-      "import.meta.env.VITE_HTTP_URL": JSON.stringify(process.env.VITE_HTTP_URL?.trim() ?? ""),
+      "import.meta.env.VITE_WS_URL": JSON.stringify(configuredWsUrl ?? ""),
+      // Override .env URLs with empty values in single-origin dev so clients use window.location.origin.
+      "import.meta.env.VITE_HTTP_URL": JSON.stringify(configuredHttpUrl ?? ""),
+      "import.meta.env.VITE_T3CODE_RELAY_URL": JSON.stringify(configuredRelayUrl),
+      "import.meta.env.VITE_CLERK_PUBLISHABLE_KEY": JSON.stringify(configuredClerkPublishableKey),
+      "import.meta.env.VITE_CLERK_JWT_TEMPLATE": JSON.stringify(configuredClerkJwtTemplate),
+      "import.meta.env.VITE_CLERK_CLI_OAUTH_CLIENT_ID": JSON.stringify(
+        configuredClerkCliOAuthClientId,
+      ),
+      "import.meta.env.VITE_RELAY_OTLP_TRACES_URL": JSON.stringify(configuredRelayTracingUrl),
+      "import.meta.env.VITE_RELAY_OTLP_TRACES_DATASET": JSON.stringify(
+        configuredRelayTracingDataset,
+      ),
+      "import.meta.env.VITE_RELAY_OTLP_TRACES_TOKEN": JSON.stringify(configuredRelayTracingToken),
+      "import.meta.env.VITE_HOSTED_APP_URL": JSON.stringify(configuredHostedAppUrl ?? ""),
       "import.meta.env.VITE_HOSTED_APP_CHANNEL": JSON.stringify(configuredHostedAppChannel),
+      "import.meta.env.T3CODE_DESKTOP_UPDATE_REPOSITORY": JSON.stringify(
+        configuredDesktopUpdateRepository,
+      ),
       "import.meta.env.VITE_RELEASE_CHANNEL": JSON.stringify(configuredReleaseChannel),
-      "import.meta.env.APP_VERSION": JSON.stringify(process.env.APP_VERSION?.trim() || pkg.version),
+      "import.meta.env.APP_VERSION": JSON.stringify(configuredAppVersion),
     },
     resolve: {
       tsconfigPaths: true,
@@ -516,56 +517,55 @@ export default defineConfig(({ command, mode }) => {
       host,
       port,
       strictPort: true,
-      // Tailscale-controlled DNS prevents attacker rebinding.
-      allowedHosts: [".ts.net"],
-      // Warm the module graph before first request to avoid serial import transforms.
+      allowedHosts,
+      // Warm the module graph before first request to avoid serial import transforms over tailnet.
       // Bundled dev ignores this; warmBundledDevPlugin handles it there.
       warmup: {
         clientFiles: ["./src/main.tsx"],
       },
       watch: { exclude: rolldownWatchExclude },
-      // Tests render against an in-process fake environment; a proxy would route them to a live server.
-      ...(mode === "test"
-        ? {}
-        : {
-            proxy: {
-              "^/api(?:/|$)": { target: falqApiUrl, changeOrigin: false, ws: true },
-              // Extensions' bundles and stylesheets, which the page loads by address.
-              "^/extensions/ui(?:/|$)": { target: falqApiUrl, changeOrigin: false },
-              "^/ws(?:/|\\?|$)": { target: falqApiUrl, changeOrigin: false, ws: true },
+      // Tests render against an in-process fake environment; a session's T3CODE_PORT would route them to a live server.
+      ...(devProxyTarget && mode !== "test"
+        ? {
+            // Share prefixes with the backend catch-all so the proxy and 404 lists cannot drift.
+            proxy: Object.fromEntries(
+              DEV_PROXIED_PATH_PREFIXES.map((prefix) => [
+                prefix,
+                {
+                  target: devProxyTarget,
+                  // Keep the client's Host: OAuth metadata, cookie Origin checks and DPoP proofs
+                  // all compare against the URL the client used.
+                  changeOrigin: false,
+                  ...(prefix === "/ws" || prefix === "/api" ? { ws: true } : {}),
+                },
+              ]),
+            ),
+          }
+        : {}),
+      // Electron needs an explicit HMR host; elsewhere derive it from page origin for Tailscale/LAN.
+      ...(explicitHost
+        ? {
+            hmr: {
+              protocol: "ws",
+              host: explicitHost,
+              clientPort: port,
             },
-          }),
+          }
+        : {}),
+    },
+    // Tailwind needs devSourcemap to avoid Rolldown SOURCEMAP_BROKEN on sourcemapped builds.
+    css: {
+      devSourcemap: buildSourcemap !== false,
     },
     build: {
       outDir: "dist",
       emptyOutDir: true,
       manifest: true,
-      sourcemap: false,
+      sourcemap: buildSourcemap,
+      ...(builtDev ? { watch: { exclude: rolldownWatchExclude } } : {}),
       rolldownOptions: {
         input: ["index.html", "epub-preview.html"],
         output: {
-          codeSplitting: {
-            minSize: 20_000,
-            groups: [
-              {
-                name: "vendor-react",
-                test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
-                priority: 30,
-              },
-              {
-                name: "vendor-effect",
-                test: /[\\/]node_modules[\\/]effect[\\/](?!.*(?:observability[\\/]Otlp|testing))/,
-                minShareCount: 2,
-                priority: 20,
-              },
-              {
-                name: "vendor-base-ui",
-                test: /[\\/]node_modules[\\/]@base-ui[\\/]/,
-                minShareCount: 2,
-                priority: 10,
-              },
-            ],
-          },
           // PDF.js resolves decoder modules and ICC data relative to wasmUrl.
           assetFileNames: (asset) =>
             asset.originalFileNames.some((path) => /[/\\]pdfjs-dist[/\\]wasm[/\\]/.test(path))
@@ -574,16 +574,13 @@ export default defineConfig(({ command, mode }) => {
         },
       },
     },
-    worker: {
-      format: "es",
-      plugins: () => [
-        dropUnusedShikiPlugin(),
-        extractHighlightsWasmPlugin(),
-        extractWordsWasmPlugin(),
-      ],
-    },
+    worker: { format: "es", plugins: () => [wholeCjkFontsOnlyPlugin()] },
     test: {
-      projects: [defineProject(unitTestProject), defineProject(browserTestProject)],
+      ...testWorkerLimit(),
+      projects: [
+        ...(namesUnitTest === false ? [] : [defineProject(unitTestProject)]),
+        ...(namesBrowserTest === false ? [] : [defineProject(browserTestProject)]),
+      ],
     },
   };
 });

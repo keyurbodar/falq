@@ -1,5 +1,5 @@
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProvider } from "@falq/contracts/server";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { expect, it } from "vite-plus/test";
 
 import { providerVersionRow } from "./providerPageText.ts";
@@ -89,7 +89,7 @@ it("shows compatibility in the version popover even when the installed version i
   });
 });
 
-it("gives a phone one row: update it, or copy the command where Falq can't", () => {
+it("gives a phone one row: update it, or copy the command where T3 Code can't", () => {
   const behind = {
     ...provider,
     versionAdvisory: {

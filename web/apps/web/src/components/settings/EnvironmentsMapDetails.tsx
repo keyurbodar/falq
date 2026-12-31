@@ -1,10 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
-import { connectionStatusTitle } from "@falq/client-runtime/connection";
-import type { PeerLinkHealth } from "@falq/client-runtime/state/peerLinks";
-import { peerLinkStatusText } from "@falq/client-runtime/link-form";
-import { AuthMcpClientAccess } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
+import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
+import type { PeerLinkHealth } from "@t3tools/client-runtime/state/peerLinks";
+import { peerLinkStatusText } from "@t3tools/client-runtime/link-form";
+import { AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 import { T, useGT, useMessages, plural, part, n } from "gt-react";
 import { ArrowRightIcon, ClockAlertIcon, PlusIcon, TriangleAlertIcon, XIcon } from "lucide-react";
@@ -39,7 +39,7 @@ import {
   isLinkEdge,
   linkNeedsAttention,
   linkTroubleRank,
-} from "@falq/client-runtime/environments-map";
+} from "@t3tools/client-runtime/environments-map";
 import { useForgetPeerLink } from "./LinkedEnvironmentsSettings";
 import { savedBackendStatus } from "./SavedEnvironmentRows";
 

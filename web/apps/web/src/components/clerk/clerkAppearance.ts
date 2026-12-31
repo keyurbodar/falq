@@ -1,4 +1,4 @@
-import type { ClerkProviderProps } from "~/cloud/clerkStub";
+import type { ClerkProviderProps } from "@clerk/react";
 
 // Scoped to auth flows: UserProfile reuses formButtonPrimary for destructive confirmations.
 const authFlowElements = {

@@ -1,6 +1,6 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { T3_PROJECT_FILE_NAME, type T3ProjectFile } from "@falq/contracts/t3ProjectFile";
-import { parseT3ProjectFile } from "@falq/shared/t3ProjectFile";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { T3_PROJECT_FILE_NAME, type T3ProjectFile } from "@t3tools/contracts/t3ProjectFile";
+import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";

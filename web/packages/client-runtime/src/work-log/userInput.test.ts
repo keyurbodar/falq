@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { getQuestionAnswerText } from "@falq/shared/questionAnswers";
+import { getQuestionAnswerText } from "@t3tools/shared/questionAnswers";
 
 import { getQuestionAnswerHistory } from "./userInput.js";
 

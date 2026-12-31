@@ -1,39 +1,39 @@
-import { useAuth } from "~/cloud/clerkStub";
+import { useAuth } from "@clerk/react";
 import { useAtomValue } from "@effect/atom-react";
 import {
   type AgentSessionProjectCandidate,
   AgentSessionSource,
-} from "@falq/contracts/agentSessions";
+} from "@t3tools/contracts/agentSessions";
 import {
   AuthProvidersManageScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
   AuthTerminalOperateScope,
   AuthOrchestrationOperateScope,
-} from "@falq/contracts/auth";
+} from "@t3tools/contracts/auth";
 import {
   type EnvironmentId,
   type ProjectId,
   CommandId,
   ThreadId,
-} from "@falq/contracts/baseSchemas";
-import type { ScopedProjectRef } from "@falq/contracts/environment";
-import { isManagedDriverAllowed } from "@falq/contracts/managedPolicy";
+} from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
 import {
   type ProviderInstanceConfig,
   type ProviderInstanceId,
   ProviderDriverKind,
   withProviderUsageAccess,
-} from "@falq/contracts/providerInstance";
-import type { ServerConfig, ServerProvider } from "@falq/contracts/server";
-import { vendorCliInstallCommand } from "@falq/shared/vendorCliInstall";
-import { codexCliSwitch } from "@falq/client-runtime/codex-cli-switch";
-import { scopeProjectRef, scopeThreadRef } from "@falq/client-runtime/environment";
-import { resolveProviderInstanceDisplayName as agentName } from "@falq/client-runtime/state/provider-instance-display";
+} from "@t3tools/contracts/providerInstance";
+import type { ServerConfig, ServerProvider } from "@t3tools/contracts/server";
+import { vendorCliInstallCommand } from "@t3tools/shared/vendorCliInstall";
+import { codexCliSwitch } from "@t3tools/client-runtime/codex-cli-switch";
+import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { resolveProviderInstanceDisplayName as agentName } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import { Link, useBlocker } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -104,8 +104,8 @@ import {
 import { terminalEnvironment } from "../../state/terminal";
 import { useThreadRunningTerminalIds } from "../../state/terminalSessions";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { withProviderEnabled } from "@falq/client-runtime/provider-instance-settings";
-import { getProviderSummary } from "@falq/client-runtime/provider-status";
+import { withProviderEnabled } from "@t3tools/client-runtime/provider-instance-settings";
+import { getProviderSummary } from "@t3tools/client-runtime/provider-status";
 import { AddProviderInstanceDialog } from "../settings/AddProviderInstanceDialog";
 import { useDesktopCliCommand } from "../settings/CliCommandSettingsRow";
 import { useTelemetryLockedOffMessage } from "../settings/TelemetrySettings";
@@ -128,7 +128,7 @@ import { SidebarInset } from "../ui/sidebar";
 import { toastManager } from "../ui/toast";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { cn } from "../../lib/utils";
-import { formatCompactRelativeTime } from "@falq/client-runtime/relative-time";
+import { formatCompactRelativeTime } from "@t3tools/client-runtime/relative-time";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const AGENT_ONBOARDING_THREAD_ID = ThreadId.make("onboarding-agent-setup");

@@ -1,32 +1,35 @@
+import { htmlRenderCitation } from "@t3tools/client-runtime/html-render-citation";
 import { ReadAloudButton, toastReadAloudError } from "./ReadAloudButton";
-import { getLoadedReadAloud, loadReadAloud } from "./ReadAloudLazy";
-import { shouldPreserveAssistantLineBreaks } from "@falq/shared/assistantInsights";
-import { MessageId, type TurnItemId } from "@falq/contracts/baseSchemas";
-import { canForkProjectedAssistantItem } from "@falq/client-runtime/state/thread-workflows";
+import {
+  clearReadAloudHover,
+  hoverReadAloudWord,
+  jumpReadAloudOnClick,
+  readAloudHighlightRoot,
+} from "../../speech/readAloudHighlight";
+import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
+import { MessageId, type TurnItemId } from "@t3tools/contracts/baseSchemas";
+import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import {
   agentDelegateWorktrees,
+  agentGitDirectories,
   agentWorkingDirectories,
-} from "@falq/client-runtime/workspace-basename-lookup";
+} from "@t3tools/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
-import { use, useCallback, useState } from "react";
+import { use, useState } from "react";
 import { type ChatMessage } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
 import { GitForkIcon, LayoutGridIcon, ReplyIcon } from "lucide-react";
-import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
+import {
+  captureAssistantMessageOpening,
+  type AssistantCitationSourceAnchor,
+} from "~/lib/assistantTextSelection";
 import { responseContextRecord } from "~/lib/composerContextRecords";
 import { Button } from "../ui/button";
-import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { ProposedPlanCard } from "./ProposedPlanCard";
+import { ThreadFindTimelineContext } from "./ThreadFindProvider";
 import { HtmlRenderFrame } from "./HtmlRenderFrame";
 import { McpAppFrame } from "./McpAppFrame";
 import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
-import {
-  AnswerFootOutlet,
-  ChatMessageFooterOutlet,
-  MessageActionsSlot,
-  MessagePartOutlet,
-  RunHeadOutlet,
-} from "~/plugins/chatOutlets";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { AssistantCitationSource } from "./AssistantCitationSource";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
@@ -38,69 +41,30 @@ import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./time
 import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
-export function AssistantTimelineRow({
-  row,
-  replacedText = false,
-}: {
-  row: Extract<TimelineRow, { kind: "message" }>;
-  /** Whether an extension gave the row its text, which streamed text must not replace. */
-  replacedText?: boolean;
-}) {
+export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
   // The timeline holds a streaming message's row while only its text grows.
   const liveText = useAssistantMessageText(
-    row.message.streaming && !replacedText ? ctx.threadRef : null,
+    row.message.streaming ? ctx.threadRef : null,
     row.projectedItem?.item.id,
   );
   const text = liveText ?? row.message.text;
   const readAloudId = `${ctx.routeThreadKey}:${row.message.id}`;
-  const readAloudRef = useCallback(
-    (element: HTMLDivElement | null) => {
-      if (!ctx.readAloudEnabled) return;
-      const loaded = getLoadedReadAloud();
-      if (loaded) return loaded.highlight.readAloudHighlightRoot(readAloudId)(element);
-      if (!element) return;
-      let detach: (() => void) | undefined;
-      let cancelled = false;
-      void loadReadAloud()
-        .then(({ highlight }) => {
-          if (cancelled) return;
-          detach = highlight.readAloudHighlightRoot(readAloudId)(element) ?? undefined;
-        })
-        .catch(() => {});
-      return () => {
-        cancelled = true;
-        detach?.();
-      };
-    },
-    [ctx.readAloudEnabled, readAloudId],
-  );
   const emptyResponse = !row.message.streaming && text.trim().length === 0;
   const messageText = emptyResponse && !row.suppressEmptyResponse ? gt`(empty response)` : text;
 
   return (
     <>
       <div className="relative min-w-0 px-1 py-0.5">
-        <RunHeadOutlet
-          runId={row.projectedItem?.item.runId ?? row.message.id}
-          status={row.message.streaming ? "running" : "idle"}
-        >
-          <MessageAuthorHeading>Falq</MessageAuthorHeading>
-        </RunHeadOutlet>
+        <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
         <div
           data-thread-find-text="true"
-          ref={readAloudRef}
-          onMouseMove={(event) =>
-            getLoadedReadAloud()?.highlight.hoverReadAloudWord(readAloudId, event.nativeEvent)
-          }
-          onMouseLeave={() => getLoadedReadAloud()?.highlight.clearReadAloudHover(readAloudId)}
+          ref={readAloudHighlightRoot(readAloudId)}
+          onMouseMove={(event) => hoverReadAloudWord(readAloudId, event.nativeEvent)}
+          onMouseLeave={() => clearReadAloudHover(readAloudId)}
           onClick={(event) => {
-            const reading = getLoadedReadAloud()?.highlight.jumpReadAloudOnClick(
-              readAloudId,
-              text,
-              event.nativeEvent,
-            );
+            const reading = jumpReadAloudOnClick(readAloudId, text, event.nativeEvent);
             if (reading)
               void reading.then(() => toastReadAloudError(readAloudId, gt`Could not read aloud`));
           }}
@@ -112,25 +76,23 @@ export function AssistantTimelineRow({
             request={ctx.citationRequest}
             listRef={ctx.listRef}
           >
-            <MessagePartOutlet
-              type="text"
-              messageId={row.message.id}
-              data={() => ({ text: messageText })}
-            >
-              <ChatMarkdown
-                text={messageText}
-                // Adding offsets only at completion replaces static list HTML and clears selections.
-                speechOffsets={ctx.readAloudEnabled && !emptyResponse}
-                renderInsights
-                previewMarkdownFences
-                cwd={ctx.markdownCwd}
-                agentDirectories={() => {
-                  const { threadRef, markdownCwd } = ctx;
-                  const reply = row.projectedItem;
-                  if (!threadRef || !reply || !markdownCwd) return [];
-                  const items = readThreadTurnItems(threadRef);
-                  const visited = agentWorkingDirectories(items, reply, markdownCwd);
-                  return [
+            <ChatMarkdown
+              text={messageText}
+              // Adding offsets only at completion replaces static list HTML and clears selections.
+              speechOffsets={ctx.readAloudEnabled && !emptyResponse}
+              renderInsights
+              previewMarkdownFences
+              cwd={ctx.markdownCwd}
+              agentDirectories={() => {
+                const { threadRef, markdownCwd } = ctx;
+                const reply = row.projectedItem;
+                if (!threadRef || !reply || !markdownCwd) return { worked: [] };
+                const items = readThreadTurnItems(threadRef);
+                const visited = agentWorkingDirectories(items, reply, markdownCwd);
+                return {
+                  git: () =>
+                    agentGitDirectories(items, reply, markdownCwd, [markdownCwd, ...visited]),
+                  worked: [
                     () => visited,
                     async () =>
                       agentDelegateWorktrees(
@@ -142,20 +104,20 @@ export function AssistantTimelineRow({
                           reply.sourceThreadId,
                         ),
                       ),
-                  ];
-                }}
-                threadRef={ctx.threadRef ?? undefined}
-                isStreaming={Boolean(row.message.streaming)}
-                streamingId={row.message.id}
-                lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
-                skills={ctx.skills}
-                headingLevelOffset={MESSAGE_HEADING_LEVEL}
-                onUseArtifactTemplate={ctx.onUseArtifactTemplate}
-                onRunShellCommand={ctx.onRunShellCommand}
-                onImageExpand={ctx.onImageExpand}
-                mediaSizes={row.message.mediaSizes}
-              />
-            </MessagePartOutlet>
+                  ],
+                };
+              }}
+              threadRef={ctx.threadRef ?? undefined}
+              isStreaming={Boolean(row.message.streaming)}
+              streamingId={row.message.id}
+              lineBreaks={shouldPreserveAssistantLineBreaks(messageText)}
+              skills={ctx.skills}
+              headingLevelOffset={MESSAGE_HEADING_LEVEL}
+              onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+              onRunShellCommand={ctx.onRunShellCommand}
+              onImageExpand={ctx.onImageExpand}
+              mediaSizes={row.message.mediaSizes}
+            />
           </AssistantCitationSource>
         </div>
         {!row.showAssistantMeta &&
@@ -190,7 +152,7 @@ export function HomeWidgetTimelineRow() {
         </p>
         <p className="text-muted-foreground text-xs">
           <T>
-            Home Screen widgets aren't supported on this platform. The next version of the Falq
+            Home Screen widgets aren't supported on this platform. The next version of the T3 Code
             phone app can add this widget.
           </T>
         </p>
@@ -209,7 +171,7 @@ export function SentMessageTimelineRow({
 
   return (
     <div className="min-w-0 px-1 py-0.5">
-      <MessageAuthorHeading>Falq</MessageAuthorHeading>
+      <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
       {/* Sent messages have no message id; citations name their turn item instead. */}
       <AssistantCitationSource
         messageId={MessageId.make(row.id)}
@@ -323,57 +285,46 @@ function AssistantMessageMeta({
   const m = useMessages();
 
   return (
-    <ChatMessageFooterOutlet message={message}>
-      <AnswerFootOutlet message={message}>
-        <div
-        className={cn(
-          "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
-          alwaysVisible
-            ? "opacity-100"
-            : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100 has-[[aria-describedby]]:opacity-100",
-          className,
-        )}
-      >
-        {projectedItem && projectedItem.item.status !== "completed" ? (
-          <AssistantStatusBadge status={projectedItem.item.status} />
-        ) : null}
-        <AssistantCopyButton
-          message={message}
-          showCopyButton={showCopyButton}
-          streaming={copyStreaming}
+    <div
+      className={cn(
+        "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
+        alwaysVisible
+          ? "opacity-100"
+          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100 has-[[aria-describedby]]:opacity-100",
+        className,
+      )}
+    >
+      {projectedItem && projectedItem.item.status !== "completed" ? (
+        <AssistantStatusBadge status={projectedItem.item.status} />
+      ) : null}
+      <AssistantCopyButton
+        message={message}
+        showCopyButton={showCopyButton}
+        streaming={copyStreaming}
+      />
+      {projectedItem?.item.type === "assistant_message" ? (
+        <AssistantForkButton projectedItem={projectedItem} />
+      ) : null}
+      {!message.streaming && projectedItem ? (
+        <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+      ) : null}
+      {!copyStreaming && message.text?.trim() && (
+        <ReadAloudButton
+          id={`${ctx.routeThreadKey}:${message.id}`}
+          text={message.text}
+          environmentId={ctx.activeThreadEnvironmentId}
+          windowsDrivePaths={ctx.windowsDrivePaths}
         />
-        {projectedItem?.item.type === "assistant_message" ? (
-          <AssistantForkButton projectedItem={projectedItem} />
-        ) : null}
-        {!message.streaming && projectedItem ? (
-          <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
-        ) : null}
-        {!copyStreaming && message.text?.trim() && (
-          <ReadAloudButton
-            id={`${ctx.routeThreadKey}:${message.id}`}
-            text={message.text}
-            environmentId={ctx.activeThreadEnvironmentId}
-            windowsDrivePaths={ctx.windowsDrivePaths}
-          />
-        )}
-        <MessageActionsSlot message={message} />
-        {!message.streaming && (
-          <SharedTooltipTrigger
-            render={<p className="text-muted-foreground text-xs tabular-nums" />}
-            label={formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m)}
-          >
-            {formatDayAwareTimestamp(
-              message.updatedAt,
-              ctx.timestampFormat,
-              undefined,
-              undefined,
-              m,
-            )}
-          </SharedTooltipTrigger>
-        )}
-        </div>
-      </AnswerFootOutlet>
-    </ChatMessageFooterOutlet>
+      )}
+      {!message.streaming && (
+        <SharedTooltipTrigger
+          render={<p className="text-muted-foreground text-xs tabular-nums" />}
+          label={formatChatTimestampTooltip(message.updatedAt, ctx.timestampFormat, m)}
+        >
+          {formatDayAwareTimestamp(message.updatedAt, ctx.timestampFormat, undefined, undefined, m)}
+        </SharedTooltipTrigger>
+      )}
+    </div>
   );
 }
 
@@ -493,19 +444,36 @@ export function HtmlRenderTimelineRow({
   const active = use(ThreadFindTimelineContext)?.activeFindMatch?.entryId === row.id;
   const { onAppFullscreenChange } = ctx;
   const onFullscreenChange = (fullscreen: boolean) => onAppFullscreenChange(row.id, fullscreen);
+  const { threadRef } = ctx;
+  const selectionAction = (action: typeof ctx.onCiteAssistantText) =>
+    threadRef && action
+      ? (text: string, sourceAnchor?: AssistantCitationSourceAnchor) =>
+          action(htmlRenderCitation(threadRef, row.id, text), sourceAnchor)
+      : undefined;
 
   if (ctx.renderHtmlRender) {
     return <div className="min-w-0 px-1">{ctx.renderHtmlRender(row)}</div>;
   }
   return (
     <div className="html-preview-lane relative min-w-0 px-1">
-      <HtmlRenderFrame
-        key={row.htmlRender.attachmentId}
-        environmentId={ctx.activeThreadEnvironmentId}
-        htmlRender={row.htmlRender}
-        threadRef={ctx.threadRef ?? undefined}
-        onFullscreenChange={onFullscreenChange}
-      />
+      <AssistantCitationSource
+        messageId={MessageId.make(row.id)}
+        itemKey={row.id}
+        {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+        request={ctx.citationRequest}
+        listRef={ctx.listRef}
+        textInFrame
+      >
+        <HtmlRenderFrame
+          onCite={selectionAction(ctx.onCiteAssistantText)}
+          onAskInSideChat={selectionAction(ctx.onAskAssistantTextInSideChat)}
+          key={row.htmlRender.attachmentId}
+          environmentId={ctx.activeThreadEnvironmentId}
+          htmlRender={row.htmlRender}
+          threadRef={ctx.threadRef ?? undefined}
+          onFullscreenChange={onFullscreenChange}
+        />
+      </AssistantCitationSource>
       {/* The highlight observer needs a data-thread-find-text node to notice this row mounting. */}
       <span
         aria-hidden

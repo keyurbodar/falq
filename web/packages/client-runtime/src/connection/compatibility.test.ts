@@ -1,8 +1,8 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_PROTOCOL_VERSION,
   type ExecutionEnvironmentDescriptor,
-} from "@falq/contracts/environment";
+} from "@t3tools/contracts/environment";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

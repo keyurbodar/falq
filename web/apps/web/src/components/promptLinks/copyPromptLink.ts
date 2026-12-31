@@ -1,18 +1,19 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import type { EnvironmentProject } from "@falq/client-runtime/state/shell";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { promptLinkRepositoryOf } from "@t3tools/client-runtime/prompt-links";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import {
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
-} from "@falq/shared/composerContextReferences";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import type { ServerProvider } from "@falq/contracts/server";
-import { trimMessageText } from "@falq/shared/model";
+} from "@t3tools/shared/composerContextReferences";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { trimMessageText } from "@t3tools/shared/model";
 import {
   buildNewThreadLink,
   PROMPT_LINK_MAX_PROMPT_LENGTH,
   type PromptLinkRepository,
   sanitizeLinkedPrompt,
-} from "@falq/shared/promptLinks";
+} from "@t3tools/shared/promptLinks";
 
 import { type ComposerThreadTarget, useComposerDraftStore } from "~/composerDraftStore";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
@@ -23,12 +24,6 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { getMessages, msg } from "gt-react";
 
 /** A shareable link to a prompt on the hosted app, or null when the prompt cannot fit in one. */
-export function promptLinkRepositoryOf(
-  _identity: unknown,
-): PromptLinkRepository | null {
-  return null;
-}
-
 export function promptLinkFor(
   prompt: string,
   context?: {

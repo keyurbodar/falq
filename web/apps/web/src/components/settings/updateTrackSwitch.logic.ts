@@ -1,10 +1,10 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type {
   DesktopBridge,
   DesktopUpdateChannel,
   DesktopUpdateState,
-} from "@falq/contracts/ipc";
-import { acceptsTrackSwitchRelease } from "@falq/shared/cliRelease";
+} from "@t3tools/contracts/ipc";
+import { acceptsTrackSwitchRelease } from "@t3tools/shared/cliRelease";
 import { mSource, getMessages, msg } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";

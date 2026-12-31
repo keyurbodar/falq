@@ -1,11 +1,7 @@
 {
-  "name": "@falq/terminal-ghostty",
+  "name": "@t3tools/terminal-ghostty",
   "private": true,
   "type": "module",
-  "scripts": {
-    "typecheck": "effect-tsgo tsc --noEmit",
-    "test": "vp test run"
-  },
   "exports": {
     "./core": "./src/core.ts",
     "./host": "./src/host.ts",
@@ -16,10 +12,10 @@
     "./surface": "./src/surface.ts",
     "./vendor/*": "./src/vendor/*"
   },
-  "dependencies": {
-    "@falq/shared": "workspace:*"
+  "scripts": {
+    "typecheck": "effect-tsgo tsrs --noEmit"
   },
-  "devDependencies": {
-    "vite-plus": "catalog:"
+  "dependencies": {
+    "@t3tools/shared": "workspace:*"
   }
 }

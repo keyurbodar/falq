@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   USAGE_CONTRACT_VERSION,
   USAGE_MERGE_COMPATIBLE_SINCE,
@@ -6,7 +6,7 @@ import {
   type UsageBucket,
   type UsageDay,
   type UsageProviderKind,
-} from "@falq/contracts/usage";
+} from "@t3tools/contracts/usage";
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 

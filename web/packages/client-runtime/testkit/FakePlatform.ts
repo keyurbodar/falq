@@ -1,11 +1,11 @@
-import type { EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
-import type { VcsListRefsResult } from "@falq/contracts/git";
-import type { DesktopSshEnvironmentTarget } from "@falq/contracts/ipc";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { VcsListRefsResult } from "@t3tools/contracts/git";
+import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
 import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadDetailSnapshot,
-} from "@falq/contracts/orchestrationV2";
-import type { ServerConfig } from "@falq/contracts/server";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -30,7 +30,11 @@ import {
 } from "../src/connection/model.ts";
 import * as ConnectionProfileStore from "../src/connection/profileStore.ts";
 import { connectionRouteId } from "../src/connection/routes.ts";
-import { routesWithoutConnect } from "../src/platform/storageDocument.ts";
+import {
+  EMPTY_CONNECTION_CATALOG_DOCUMENT,
+  markDpopTunnelFailedInCatalog,
+  routesWithoutConnect,
+} from "../src/platform/storageDocument.ts";
 import {
   makePullRequestRoutingPermissions,
   PullRequestRoutingPermissions,
@@ -403,6 +407,17 @@ export const makeInMemoryStorage = (): InMemoryStorage => {
           put: (token) =>
             Effect.sync(() => {
               dpopTokens.set(token.environmentId, token);
+            }),
+          markTunnelFailed: (environmentId, tunnelUrl) =>
+            Effect.sync(() => {
+              const document = {
+                ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+                remoteDpopTokens: [...dpopTokens.values()],
+              };
+              for (const token of markDpopTunnelFailedInCatalog(document, environmentId, tunnelUrl)
+                .remoteDpopTokens) {
+                dpopTokens.set(token.environmentId, token);
+              }
             }),
           remove: (environmentId) =>
             Effect.sync(() => {

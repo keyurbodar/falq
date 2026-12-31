@@ -1,14 +1,14 @@
-import { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   isListedThreadLineage,
   type OrchestrationV2SearchThreadsInput,
   type OrchestrationV2SearchThreadsResult,
   type OrchestrationV2ThreadFamily,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestrationSearchThreadsInput,
   type OrchestrationThreadSearchMatch,
-} from "@falq/contracts/threadSearch";
+} from "@t3tools/contracts/threadSearch";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -21,9 +21,9 @@ import {
   messageSearchTokens,
   THREAD_OPEN_DEDUPE_MS,
   type ThreadSearchSubject,
-} from "@falq/shared/paletteSearch";
-import { foldLatinDiacritics } from "@falq/shared/path";
-import { threadSearchPullRequests } from "@falq/shared/threadPullRequests";
+} from "@t3tools/shared/paletteSearch";
+import { foldLatinDiacritics } from "@t3tools/shared/path";
+import { threadSearchPullRequests } from "@t3tools/shared/threadPullRequests";
 
 import { threadKey } from "./entities.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -129,7 +129,7 @@ export const claimThreadOpen = appThreadOpens.claim;
 
 /** The client's open ledger, for clients that read client-runtime without atoms. */
 export class ThreadOpens extends Context.Service<ThreadOpens, ThreadOpenLedger>()(
-  "@falq/client-runtime/state/threadSearch/ThreadOpens",
+  "@t3tools/client-runtime/state/threadSearch/ThreadOpens",
 ) {
   static readonly layer = Layer.sync(ThreadOpens, makeThreadOpenLedger);
 }
@@ -476,10 +476,11 @@ export interface ShownOrder {
 const LATE_ROOM = 3;
 
 /**
- * How long multi-environment message results may freely re-rank after the first
- * environment responds (until the user navigates/hovers into results).
+ * How long multi-environment message results may freely re-rank after the first environment
+ * responds, unless the user touches the results first. A server with a large history takes about
+ * a second to answer.
  */
-export const THREAD_SEARCH_SETTLE_MS = 250;
+export const THREAD_SEARCH_SETTLE_MS = 2_000;
 
 /**
  * The message match to list above threads matched only by project or environment name, or null

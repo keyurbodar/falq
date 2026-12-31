@@ -1,19 +1,16 @@
-import { SecretProviderId } from "@falq/contracts/secretReference";
+import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import {
   SecretProviderKind,
   SecretProviderLabel,
   type SecretProviderConfig,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
+import {
+  OnePasswordSecretProviderConfig,
+  type OnePasswordAccount,
+} from "@t3tools/secret-provider-onepassword/shared/definition";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-
-const OnePasswordAccount = Schema.String;
-export type OnePasswordAccount = Schema.Schema.Type<typeof OnePasswordAccount>;
-const OnePasswordSecretProviderConfig = Schema.Struct({
-  kind: Schema.Literal("one_password"),
-  account: OnePasswordAccount,
-});
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";

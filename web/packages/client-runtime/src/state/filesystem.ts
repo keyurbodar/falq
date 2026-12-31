@@ -2,13 +2,13 @@ import {
   AuthFilesystemReadScope,
   sessionGrantsScope,
   type SessionGrantInput,
-} from "@falq/contracts/auth";
-import type { FilesystemBrowseEntry } from "@falq/contracts/filesystem";
-import { WS_METHODS } from "@falq/contracts/rpc";
+} from "@t3tools/contracts/auth";
+import type { FilesystemBrowseEntry } from "@t3tools/contracts/filesystem";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { request } from "../rpc/client.ts";
-import { foldSearchText } from "@falq/shared/path";
-import { scoreQueryMatch } from "@falq/shared/searchRanking";
-import { graphemeCutIndex } from "@falq/shared/String";
+import { foldSearchText } from "@t3tools/shared/path";
+import { scoreQueryMatch } from "@t3tools/shared/searchRanking";
+import { graphemeCutIndex } from "@t3tools/shared/String";
 import * as Atom from "effect/reactivity/Atom";
 
 import { mSource, msg } from "gt-i18n";

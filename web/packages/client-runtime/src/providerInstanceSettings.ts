@@ -2,13 +2,13 @@ import {
   AuthProvidersManageScope,
   sessionGrantsScope,
   type SessionGrantInput,
-} from "@falq/contracts/auth";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   isManagedDriverAllowed,
   isManagedSettingPath,
   type ManagedPolicySummary,
-} from "@falq/contracts/managedPolicy";
+} from "@t3tools/contracts/managedPolicy";
 import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
@@ -16,20 +16,21 @@ import {
   type ProviderInstanceConfig,
   type ProviderInstanceEnvironmentVariable,
   type ProviderInstanceMutation,
-} from "@falq/contracts/providerInstance";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import type { ServerConfig, ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/contracts/providerInstance";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ServerConfig, ServerProvider } from "@t3tools/contracts/server";
 import {
   DEFAULT_SERVER_SETTINGS,
   disallowedProviderMessage,
   requiredScopesForServerSettingsPatch,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
+  textGeneratorForSelection,
   type ProjectSettingsOverrides,
   type ServerSettings,
   type ServerSettingsPatch,
-} from "@falq/contracts/settings";
-import type { ProviderSignInKey } from "@falq/provider-core/client";
+} from "@t3tools/contracts/settings";
+import type { ProviderSignInKey } from "@t3tools/provider-core/client";
 import { mSource, msg, type M } from "gt-i18n";
 
 import {
@@ -511,7 +512,7 @@ type ProviderInstanceUpsert = Extract<ProviderInstanceMutation, { readonly opera
 
 /** The write that saves `next`. Turning off the text generation provider also resets that choice. */
 export function planProviderInstanceUpdate(input: {
-  readonly settings: Pick<ServerSettings, "textGenerationModelSelection">;
+  readonly settings: Pick<ServerSettings, "textGenerators" | "textGenerationModelSelection">;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly instanceId: ProviderInstanceId;
   readonly previous: ProviderInstanceConfig;
@@ -522,12 +523,13 @@ export function planProviderInstanceUpdate(input: {
   readonly providerInstanceMutation: ProviderInstanceUpsert;
 } {
   const { settings, providers, instanceId, previous, next } = input;
+  const selectedId = settings.textGenerationModelSelection.instanceId;
   const resetsTextGeneration =
     input.canWriteSettings &&
     next.enabled === false &&
     resolveProviderInstanceEnabled(previous) &&
-    resolveTextGenerationProvider(settings.textGenerationModelSelection.instanceId, providers)
-      ?.instanceId === instanceId;
+    textGeneratorForSelection(settings, selectedId) === undefined &&
+    resolveTextGenerationProvider(selectedId, providers)?.instanceId === instanceId;
   return {
     patch: resetsTextGeneration
       ? { textGenerationModelSelection: DEFAULT_SERVER_SETTINGS.textGenerationModelSelection }
@@ -555,7 +557,7 @@ export function settleProviderInstanceSave(
     ? {
         saved: false,
         error: resolve(
-          msg("This environment does not support this setting. Update Falq on it."),
+          msg("This environment does not support this setting. Update T3 Code on it."),
         ),
       }
     : { saved: true, instance };
@@ -693,7 +695,7 @@ export function describeProviderInstance(
             msg`The selected project has no checkout on ${{ environment: config.environment.label }}.`,
           )
         : enablement.projectDenial === "unsupported"
-          ? resolve(msg("This environment does not support this setting. Update Falq on it."))
+          ? resolve(msg("This environment does not support this setting. Update T3 Code on it."))
           : enablement.mixed
             ? resolve(msg("On in some of this project's checkouts, off in others."))
             : enablement.overridden
@@ -709,7 +711,7 @@ export function describeProviderInstance(
       isManagedSettingPath(managedPolicy, `providerInstances.${instanceId}`)
         ? resolve(msg`Managed by ${{ organization: managedPolicy.organization }}.`)
         : undefined,
-    /** A managed Codex runtime takes its path and home from Falq, so it has no fields. */
+    /** A managed Codex runtime takes its path and home from T3 Code, so it has no fields. */
     configFields:
       definition === undefined ||
       (driver === "codex" && readCodexSetupMode(instance.config) === "managed")

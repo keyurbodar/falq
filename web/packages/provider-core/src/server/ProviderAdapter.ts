@@ -14,9 +14,9 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
-import { ChatAttachment } from "@falq/contracts/chatAttachment";
-import { ModelSelection } from "@falq/contracts/modelSelection";
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   type OrchestrationV2HistoricalMessage,
   OrchestrationV2AppThread,
@@ -33,17 +33,17 @@ import {
   OrchestrationV2RuntimeRequest,
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import { ProviderMcpSignInError } from "@falq/contracts/provider";
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderMcpSignInError } from "@t3tools/contracts/provider";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   ProviderApprovalDecision,
   ProviderInteractionMode,
   ProviderUserInputAnswers,
   RuntimeMode,
-} from "@falq/contracts/providerPolicy";
-import type { ServerProviderAuth } from "@falq/contracts/server";
-import type { AgentFeedbackMode } from "@falq/contracts/settings";
+} from "@t3tools/contracts/providerPolicy";
+import type { ServerProviderAuth } from "@t3tools/contracts/server";
+import type { AgentFeedbackMode } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -925,6 +925,10 @@ export interface ProviderAdapterSessionRuntime {
   readonly canResumeAfterRestart?: boolean;
   /** How long an idle session stays open, when the provider does useful work while idle. */
   readonly idleTimeoutMs?: number;
+  /** A live process can retain its launch token after the instance settings change. */
+  readonly usageLoginForEvent?: (
+    event: ProviderAdapterEvent,
+  ) => ((workspaceKey?: string) => Effect.Effect<boolean>) | undefined;
   /** A running session may outlive the login whose allowance it reports. */
   readonly isUsageLoginCurrent?: (retryLogin?: ServerProviderAuth) => boolean;
   readonly events: Stream.Stream<ProviderAdapterEvent, ProviderAdapterError>;
@@ -1248,4 +1252,4 @@ export class ProviderAdapter extends Context.Service<
       input: ProviderAdapterOpenSessionInput,
     ) => Effect.Effect<ProviderAdapterSessionRuntime, ProviderAdapterError, Scope.Scope>;
   }
->()("@falq/provider-core/server/ProviderAdapter") {}
+>()("@t3tools/provider-core/server/ProviderAdapter") {}

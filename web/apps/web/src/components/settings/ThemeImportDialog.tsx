@@ -1,8 +1,8 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import { copyOfInstalledTheme, MAX_THEME_FILE_BYTES } from "@falq/client-runtime/theme-editor";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { copyOfInstalledTheme, MAX_THEME_FILE_BYTES } from "@t3tools/client-runtime/theme-editor";
 import { DownloadIcon, PlusIcon } from "lucide-react";
 import type { ChangeEvent, DragEvent, UIEvent } from "react";
-import { settlePromise } from "@falq/client-runtime/state/runtime";
+import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { useEffect, useRef, useState } from "react";
 import { formatBytes } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
@@ -18,7 +18,7 @@ import {
   pairVsCodeThemes,
   parseThemeImport,
   resolveThemeLabelCollisions,
-} from "@falq/shared/vscodeThemeImport";
+} from "@t3tools/shared/vscodeThemeImport";
 import { Alert } from "../ui/alert";
 import { Button } from "../ui/button";
 import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "../ui/dialog";

@@ -1,10 +1,10 @@
-import { managedCapabilityDenial } from "@falq/client-runtime/contract-labels";
-import { squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
-import { AuthTerminalOperateScope } from "@falq/contracts/auth";
+import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { AuthTerminalOperateScope } from "@t3tools/contracts/auth";
 import type {
   WorktreeLayoutCommand,
   WorktreeLayoutCommandKind,
-} from "@falq/contracts/workspaceFolders";
+} from "@t3tools/contracts/workspaceFolders";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 

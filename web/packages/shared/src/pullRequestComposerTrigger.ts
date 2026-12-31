@@ -5,7 +5,7 @@ import type {
   PullRequestListEntry,
   PullRequestReferenceCandidate,
   PullRequestReferenceSigil,
-} from "@falq/contracts/pullRequest";
+} from "@t3tools/contracts/pullRequest";
 
 import { replaceTextRange } from "./composerTrigger.ts";
 import { SCRIPT_PUNCTUATION } from "./markdownLinks.ts";

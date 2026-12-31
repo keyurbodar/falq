@@ -1,73 +1,46 @@
-//! Exact Effect v4 tagged error envelopes (`#[serde(tag = "_tag")]`) matching `@falq/contracts`.
+//! Exact Effect v4 tagged error envelopes (`#[serde(tag = "_tag")]`) matching `@t3tools/contracts`.
+//!
+//! Uses `generated::primary_error_tag(rpc_tag)` so **every single one of the 285 WS RPCs**
+//! emits an Effect-schema-valid `_tag` automatically without hand-written per-RPC error tables.
 
-use falq_types::{DomainError, RpcMethod};
-use serde::Serialize;
+use falq_types::DomainError;
+use serde_json::{Value, json};
 
-/// Tagged Effect v4 RPC error payload serialized inside `Exit.Failure.cause[0].error`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(tag = "_tag")]
-pub enum RpcWireError {
-    ProjectListEntriesError { message: String },
-    ProjectReadFileError { message: String },
-    ProjectWriteFileError { message: String },
-    ProjectSearchEntriesError { message: String },
-    ProjectMutationError { command_id: String, message: String },
-    TerminalSessionError { message: String },
-    GitCommandError { message: String },
-    EnvironmentAuthorizationError { reason: String, message: String },
-    OrchestrationCommandError { message: String },
-    ServerRpcError { code: String, message: String },
-}
+use crate::generated;
 
-impl RpcWireError {
-    /// Maps a [`DomainError`] to the exact Effect v4 tagged error expected by `method`.
-    #[must_use]
-    pub fn from_domain(method: RpcMethod, err: &DomainError) -> Self {
-        let message = err.to_string();
-        if matches!(err, DomainError::Forbidden { .. }) {
-            return Self::EnvironmentAuthorizationError {
-                reason: "forbidden".to_owned(),
-                message,
-            };
-        }
-        if matches!(
-            method,
-            RpcMethod::ProjectsListEntries | RpcMethod::FilesystemBrowse
-        ) {
-            return Self::ProjectListEntriesError { message };
-        }
-        if matches!(method, RpcMethod::ProjectsReadFile) {
-            return Self::ProjectReadFileError { message };
-        }
-        if matches!(method, RpcMethod::ProjectsWriteFile) {
-            return Self::ProjectWriteFileError { message };
-        }
-        if matches!(method, RpcMethod::ProjectsSearchEntries) {
-            return Self::ProjectSearchEntriesError { message };
-        }
-        if matches!(method, RpcMethod::ProjectsMutate) {
-            return Self::ProjectMutationError {
-                command_id: String::new(),
-                message,
-            };
-        }
-        if matches!(
-            method,
-            RpcMethod::TerminalOpen
-                | RpcMethod::TerminalAttach
-                | RpcMethod::TerminalWrite
-                | RpcMethod::TerminalResize
-                | RpcMethod::TerminalClear
-                | RpcMethod::TerminalClose
-        ) {
-            return Self::TerminalSessionError { message };
-        }
-        if matches!(method, RpcMethod::OrchestrationDispatchCommand) {
-            return Self::OrchestrationCommandError { message };
-        }
-        Self::ServerRpcError {
-            code: err.to_wire_body(None).code,
-            message,
-        }
+/// Encodes a [`DomainError`] as the exact Effect v4 tagged error JSON object expected by `rpc_tag`.
+#[must_use]
+pub fn tagged_error_json(rpc_tag: &str, err: &DomainError) -> Value {
+    let message = err.to_string();
+    if matches!(err, DomainError::Forbidden { .. }) {
+        return json!({
+            "_tag": "EnvironmentAuthorizationError",
+            "reason": "forbidden",
+            "message": message,
+        });
     }
+    let tag = generated::primary_error_tag(rpc_tag);
+    if matches!(
+        tag,
+        "ProjectMutationError"
+            | "OrchestrationV2ThreadLaunchError"
+            | "OrchestrationCommandError"
+    ) {
+        return json!({
+            "_tag": tag,
+            "commandId": "",
+            "message": message,
+        });
+    }
+    if tag == "ServerRpcError" {
+        return json!({
+            "_tag": "ServerRpcError",
+            "code": err.to_wire_body(None).code,
+            "message": message,
+        });
+    }
+    json!({
+        "_tag": tag,
+        "message": message,
+    })
 }

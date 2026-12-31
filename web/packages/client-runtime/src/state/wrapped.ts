@@ -3,22 +3,22 @@ import {
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   sessionGrantsScope,
-} from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { RelayClientEnvironmentRecord } from "@falq/contracts/relay";
-import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
-import { UsageDay, type UsageSummary } from "@falq/contracts/usage";
-import { WRAPPED_UNTIL } from "@falq/shared/wrappedEveryone";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { RelayClientEnvironmentRecord } from "@t3tools/contracts/relay";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+import { UsageDay, type UsageSummary } from "@t3tools/contracts/usage";
+import { WRAPPED_UNTIL } from "@t3tools/shared/wrappedEveryone";
 import {
   type WrappedMachineSource,
   wrappedMachines,
   wrappedSpendSince,
-} from "@falq/shared/wrappedMachines";
+} from "@t3tools/shared/wrappedMachines";
 import {
   buildWrappedReport,
   WRAPPED_MIN_PROMPTS,
   type WrappedReport,
-} from "@falq/shared/wrappedReport";
+} from "@t3tools/shared/wrappedReport";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -46,7 +46,7 @@ const canReadWrapped = (session: Extract<SessionState, { readonly _tag: "Success
   sessionGrantsScope(session.value, AuthOrchestrationReadScope);
 
 /**
- * What a machine can add to Wrapped. `outdated` runs a Falq from before Wrapped, and `denied`
+ * What a machine can add to Wrapped. `outdated` runs a T3 Code from before Wrapped, and `denied`
  * is connected without permission to read its history.
  */
 export type WrappedMachineStatus =
@@ -170,7 +170,7 @@ export interface WrappedView {
   readonly isLoading: boolean;
   /** Everything the ready machines know, as one year. Null while `isPending`. */
   readonly report: WrappedReport | null;
-  /** Agents that wait for permission before their spend outside Falq can count. */
+  /** Agents that wait for permission before their spend outside T3 Code can count. */
   readonly accessPrompts: ReadonlyArray<UsageAccessPrompt>;
 }
 
@@ -273,7 +273,7 @@ export function createWrappedViewAtom(options: WrappedAtomOptions) {
         const result = get(
           options.server.usageSummary({
             environmentId,
-            // Falq's own spend starts and ends on UTC days, so the rest has to as well.
+            // T3 Code's own spend starts and ends on UTC days, so the rest has to as well.
             input: { sinceDay: utcDay(sinceAt), untilDay: utcDay(LAST_AT), timeZone: "UTC" },
           }),
         );
@@ -292,7 +292,7 @@ export function createWrappedViewAtom(options: WrappedAtomOptions) {
         })) {
           accessPrompts.push({ environmentId, environmentLabel: label, instanceId, driver });
         }
-        // Half a scan would make Falq's share look too large.
+        // Half a scan would make T3 Code's share look too large.
         return isScanning ? null : result.value;
       };
       const counted =

@@ -3,9 +3,9 @@ import {
   ComposerContextId,
   type PullRequestContextMetadata,
   type ReviewCommentContextRecord,
-} from "@falq/contracts/composerContext";
-import type { PullRequestLinkedThreadsResult } from "@falq/contracts/pullRequest";
-import { sanitizeComposerContextLabel } from "@falq/shared/composerContextReferences";
+} from "@t3tools/contracts/composerContext";
+import type { PullRequestLinkedThreadsResult } from "@t3tools/contracts/pullRequest";
+import { sanitizeComposerContextLabel } from "@t3tools/shared/composerContextReferences";
 
 import { sourceControlClients, type ChangeRequestTerminology } from "./sourceControlClients.ts";
 

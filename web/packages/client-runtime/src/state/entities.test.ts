@@ -6,8 +6,8 @@ import {
   RunId,
   RuntimeRequestId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
-import { ProviderDriverKind } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 

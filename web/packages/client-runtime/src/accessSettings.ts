@@ -2,20 +2,20 @@ import {
   AuthRelayConfigureScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
-} from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   connectReachabilityHelpUrl,
   type EnvironmentCloudLinkStateResult,
-} from "@falq/contracts/environmentHttp";
+} from "@t3tools/contracts/environmentHttp";
 import {
   allowsPreviewTunnel,
   isManagedSettingPath,
   managedCapabilityDenial,
   type ManagedPolicySummary,
-} from "@falq/contracts/managedPolicy";
-import type { RelayManagedEndpointProviderKind } from "@falq/contracts/relay";
-import type { ServerSettingsPatch } from "@falq/contracts/settings";
+} from "@t3tools/contracts/managedPolicy";
+import type { RelayManagedEndpointProviderKind } from "@t3tools/contracts/relay";
+import type { ServerSettingsPatch } from "@t3tools/contracts/settings";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

@@ -1,5 +1,5 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { ExternalLinkIcon, PackagePlusIcon, PaletteIcon, SearchIcon } from "lucide-react";
 import { type ReactNode, useState } from "react";
@@ -8,7 +8,7 @@ import {
   searchOpenVsxThemes,
   type OpenVsxThemeExtension,
   type OpenVsxThemeSort,
-} from "@falq/shared/openVsxThemes";
+} from "@t3tools/shared/openVsxThemes";
 import {
   getCustomThemes,
   getStoredCustomThemeCollection,

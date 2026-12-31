@@ -2,7 +2,7 @@ import { type ChatFileAttachment, type ChatImageAttachment } from "../../types";
 import type {
   ComposerContextRecord,
   KnownComposerContextRecord,
-} from "@falq/contracts/composerContext";
+} from "@t3tools/contracts/composerContext";
 import * as Schema from "effect/Schema";
 import { mSource, msg } from "gt-react";
 import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorage";

@@ -1,11 +1,11 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@falq/client-runtime/state/runtime";
-import { signInChoices } from "@falq/client-runtime/chatgpt-accounts";
+} from "@t3tools/client-runtime/state/runtime";
+import { signInChoices } from "@t3tools/client-runtime/chatgpt-accounts";
 import {
   isDiscoveringSignInMethods,
   isProviderSignedIn,
@@ -18,24 +18,24 @@ import {
   providerSignOutNote,
   providerUsesCredentials,
   signsInOutsideApp,
-} from "@falq/client-runtime/provider-sign-in";
-import { isProviderSnapshotHealthy } from "@falq/client-runtime/state/provider-instance-display";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+} from "@t3tools/client-runtime/provider-sign-in";
+import { isProviderSnapshotHealthy } from "@t3tools/client-runtime/state/provider-instance-display";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   ProviderAuthInteraction,
   ProviderAuthMethod,
   ProviderAuthRespondInput,
   ProviderAuthResponse,
-} from "@falq/contracts/providerSetup";
-import type { ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/contracts/providerSetup";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { lazy, Suspense, useRef, useState, type ReactNode } from "react";
 import { CheckIcon, ChevronDownIcon, CopyIcon, ExternalLinkIcon } from "lucide-react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useFinishedToast } from "../../hooks/useFinishedToast";
-import { isWebUrl } from "@falq/shared/url";
+import { isWebUrl } from "@t3tools/shared/url";
 import { ensureLocalApi } from "../../localApi";
 import { useEnvironments } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";

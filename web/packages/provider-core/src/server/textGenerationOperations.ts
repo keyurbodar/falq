@@ -2,11 +2,11 @@ import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import type { ChatAttachment } from "@falq/contracts/chatAttachment";
-import { TextGenerationError } from "@falq/contracts/git";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import { formatGeneratedBranchName, sanitizeFeatureBranchName } from "@falq/shared/git";
-import { extractJsonObject } from "@falq/shared/schemaJson";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import { TextGenerationError } from "@t3tools/contracts/git";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { formatGeneratedBranchName, sanitizeFeatureBranchName } from "@t3tools/shared/git";
+import { extractJsonObject } from "@t3tools/shared/schemaJson";
 
 import type { ProviderTextGeneration } from "./textGeneration.ts";
 import {

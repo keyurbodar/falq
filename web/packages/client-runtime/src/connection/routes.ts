@@ -4,9 +4,9 @@ import {
   isSharedAddressSpaceHost,
   isTailnetHost,
   normalizeHostname,
-} from "@falq/shared/hostClassification";
-import { parseUrl } from "@falq/shared/url";
-import type { DesktopSshEnvironmentTarget } from "@falq/contracts/ipc";
+} from "@t3tools/shared/hostClassification";
+import { parseUrl } from "@t3tools/shared/url";
+import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts/ipc";
 import * as Option from "effect/Option";
 
 import {
@@ -282,10 +282,11 @@ export function addressLabelText(
         : "Tailscale";
     case "vpn":
       return "VPN";
-    case "public": {
-      if (httpBaseUrl === null) return resolve(msg("Remote link"));
-      return parseUrl(httpBaseUrl)?.hostname ?? resolve(msg("Remote link"));
-    }
+    case "public":
+      return (
+        (httpBaseUrl === null ? null : (parseUrl(httpBaseUrl)?.hostname ?? null)) ??
+        resolve(msg("Remote link"))
+      );
   }
 }
 

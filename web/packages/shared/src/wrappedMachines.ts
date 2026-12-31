@@ -1,11 +1,11 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { EnvironmentMachineKind } from "@falq/contracts/environment";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
 import {
   USAGE_CONTRACT_VERSION,
   UsageProviderKind,
   type UsageSummary,
-} from "@falq/contracts/usage";
-import type { WrappedHistory } from "@falq/contracts/wrapped";
+} from "@t3tools/contracts/usage";
+import type { WrappedHistory } from "@t3tools/contracts/wrapped";
 import * as Schema from "effect/Schema";
 
 import { type ComputerUsage, usageByComputer } from "./usageMerge.ts";
@@ -14,9 +14,9 @@ export interface WrappedMachine {
   readonly id: string;
   readonly label: string;
   readonly kind: EnvironmentMachineKind;
-  /** API-price USD of what Falq ran. */
+  /** API-price USD of what T3 Code ran. */
   readonly t3Usd: number;
-  /** API-price USD in every tool, or Falq's alone when nothing else could be read. */
+  /** API-price USD in every tool, or T3 Code's alone when nothing else could be read. */
   readonly usd: number;
   readonly countsOtherTools: boolean;
   /** False when more was spent there than could be counted, which also makes the share wrong. */
@@ -44,7 +44,7 @@ export interface WrappedMachineSource {
   readonly hasUnreadAgents: boolean;
 }
 
-/** What Falq ran as the history shows it, or all of it for a provider whose sessions have no known id. */
+/** What T3 Code ran as the history shows it, or all of it for a provider whose sessions have no known id. */
 const knownUsd = (spend: { readonly usd: number; readonly t3Usd: number } | undefined) =>
   spend === undefined ? 0 : spend.t3Usd > 0 ? spend.t3Usd : spend.usd;
 
@@ -61,16 +61,16 @@ function usageProviderOf(driver: string): UsageProviderKind | null {
   return isUsageProvider(provider) ? provider : null;
 }
 
-/** When Falq first stored what a turn cost. Earlier spend has no Falq side to compare. */
+/** When T3 Code first stored what a turn cost. Earlier spend has no T3 Code side to compare. */
 export const wrappedSpendSince = (histories: ReadonlyArray<WrappedHistory>): number | null => {
   const starts = histories.flatMap(({ spend }) => (spend && spend.since > 0 ? [spend.since] : []));
   return starts.length === 0 ? null : Math.min(...starts);
 };
 
 /**
- * What each computer spent. A provider's history on disk includes the sessions Falq ran, so the
+ * What each computer spent. A provider's history on disk includes the sessions T3 Code ran, so the
  * larger of the two counts, never their sum. It also has the subagents those sessions started,
- * which Falq's own turns lack, while the turns have sessions since deleted from disk.
+ * which T3 Code's own turns lack, while the turns have sessions since deleted from disk.
  */
 export function wrappedMachines(
   sources: ReadonlyArray<WrappedMachineSource>,
@@ -134,7 +134,7 @@ export function wrappedMachines(
             ({ environmentId, hasUnreadAgents }) =>
               hasUnreadAgents && environmentIds.includes(environmentId),
           ) &&
-          // History that lacks what Falq itself ran was deleted or not read, and so may be the rest.
+          // History that lacks what T3 Code itself ran was deleted or not read, and so may be the rest.
           Array.from(inT3).every(
             ([provider, ran]) =>
               provider === null ||
@@ -151,7 +151,7 @@ export function wrappedMachines(
     t3Usd: list.reduce((total, { t3Usd }) => total + t3Usd, 0),
     usd: list.reduce((total, { usd }) => total + usd, 0),
     countsOtherTools: list.some(({ countsOtherTools }) => countsOtherTools),
-    // An older Falq cannot say what its turns cost.
+    // An older T3 Code cannot say what its turns cost.
     isComplete:
       list.every(({ isComplete }) => isComplete) &&
       sources.every(({ history }) => history.spend !== undefined),

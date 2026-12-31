@@ -1,6 +1,6 @@
-import { EnvironmentId, RunId, ThreadId, TurnItemId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
-import { scopedThreadKey } from "@falq/client-runtime/environment";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -191,6 +191,27 @@ describe("diffPanelStore", () => {
     store.selectGitRepository(other, "/work/api");
     store.removeThread(other);
     expect(repository(other)).toBeNull();
+  });
+
+  it("opens a repository's changes without carrying a commit or base across checkouts", () => {
+    const ref = { environmentId: EnvironmentId.make("env"), threadId: ThreadId.make("thread") };
+    const store = useDiffPanelStore.getState();
+    const selection = () => selectThreadDiffPanelSelection(useDiffPanelStore.getState(), ref);
+    store.setDefaultScope("latest-turn");
+    store.selectBranchBaseRef(ref, "release");
+    store.selectCommit(ref, "abc123", null);
+    store.selectGitScope(ref, "unstaged", "/work/tracks");
+    expect(selection()).toEqual({ kind: "unstaged" });
+    expect(selectThreadGitRepositoryPath(useDiffPanelStore.getState(), ref)).toBe("/work/tracks");
+    store.selectGitScope(ref, "branch");
+    expect(selection()).toEqual({ kind: "branch", baseRef: null });
+    store.selectBranchBaseRef(ref, "dev");
+    store.selectGitScope(ref, "branch", "/work/tracks");
+    expect(selection()).toEqual({ kind: "branch", baseRef: "dev" });
+    store.selectGitScope(ref, "branch", null);
+    expect(selection()).toEqual({ kind: "branch", baseRef: null });
+    expect(selectThreadGitRepositoryPath(useDiffPanelStore.getState(), ref)).toBeNull();
+    expect(useDiffPanelStore.getState().defaultScope).toBe("latest-turn");
   });
 
   it("keeps the picks another browser tab saved or removed after this tab loaded", async () => {

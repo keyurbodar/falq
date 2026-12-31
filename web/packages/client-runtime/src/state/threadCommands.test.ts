@@ -6,14 +6,14 @@ import {
   RunId,
   ProjectId,
   ThreadId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2Command,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadFamily,
-} from "@falq/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -564,7 +564,7 @@ describe("remote thread lifecycle commands", () => {
     }),
   );
 
-  it.effect.each(["resume"])("shows restored placement after %s", (when) =>
+  it.effect("shows restored placement after resume", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const h = yield* makeHarness();
@@ -579,13 +579,12 @@ describe("remote thread lifecycle commands", () => {
         );
         const request = yield* Queue.take(h.requests);
         expect(h.registry.get(h.visibleAtom)?.threads[0]?.settledOverride).toBe("settled");
-        if (when === "late") h.registry.set(source, SNAPSHOT);
+
         yield* Deferred.succeed(request.reply, { sequence: 11 });
         yield* Fiber.join(settle);
 
         h.registry.set(h.statusAtom(ENVIRONMENT_ID), "synchronizing");
-        if (when !== "resume") h.registry.set(source, SNAPSHOT);
-        else h.registry.set(h.history(ENVIRONMENT_ID), { synchronizedSession: {} as RpcSession });
+        h.registry.set(h.history(ENVIRONMENT_ID), { synchronizedSession: {} as RpcSession });
         h.registry.set(h.statusAtom(ENVIRONMENT_ID), "live");
 
         // The queue drops the rewound update once it reads the shell change.

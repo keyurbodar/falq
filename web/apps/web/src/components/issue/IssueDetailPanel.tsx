@@ -1,7 +1,7 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import { issueEventSentence, issueWriteAccess } from "@falq/client-runtime/issue-presentation";
-import { createIssueCommentPager } from "@falq/client-runtime/state/issues";
-import { workflowRunsAboutIssue } from "@falq/client-runtime/workflows";
+import { issueEventSentence, issueWriteAccess } from "@t3tools/client-runtime/issue-presentation";
+import { createIssueCommentPager } from "@t3tools/client-runtime/state/issues";
+import { workflowRunsAboutIssue } from "@t3tools/client-runtime/workflows";
 import {
   issueAssigneeSelection,
   issueAssigneeSearchView,
@@ -12,12 +12,12 @@ import {
   issueWriteAfterPicks,
   matchingIssueLabels,
   noIssuePicks,
-} from "@falq/client-runtime/issue-selection";
-import { isSelected, toggleSelection } from "@falq/client-runtime/pull-request-selection";
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
-import { executeAtomQuery, squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+} from "@t3tools/client-runtime/issue-selection";
+import { isSelected, toggleSelection } from "@t3tools/client-runtime/pull-request-selection";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { executeAtomQuery, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   IssueAssigneeCandidate,
   IssueComment,
@@ -29,9 +29,9 @@ import type {
   IssueListEntry,
   IssueReaction,
   IssueRef,
-} from "@falq/contracts/issue";
-import type { PullRequestRef } from "@falq/contracts/pullRequest";
-import { formatCount } from "@falq/shared/usageFormat";
+} from "@t3tools/contracts/issue";
+import type { PullRequestRef } from "@t3tools/contracts/pullRequest";
+import { formatCount } from "@t3tools/shared/usageFormat";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -365,11 +365,13 @@ function LinkedPullRequestRow({
   link,
   scope,
   onSelect,
+  openLink,
 }: {
   link: IssueLinkedPullRequest;
   /** The issue's own repository, left off a pull request that lives in it. */
   scope: string;
   onSelect: (() => void) | null;
+  openLink: ReturnType<typeof useOpenLink>;
 }) {
   const body = (
     <>
@@ -403,7 +405,16 @@ function LinkedPullRequestRow({
       {body}
     </button>
   ) : (
-    <a href={link.url} target="_blank" rel="noopener noreferrer" className={className}>
+    <a
+      href={link.url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={className}
+      onClick={(event) => {
+        event.preventDefault();
+        void openLink(link.url, { event }).catch(console.error);
+      }}
+    >
       {body}
     </a>
   );
@@ -414,11 +425,13 @@ function IssueEventText({
   event,
   sentence,
   onOpen,
+  openLink,
 }: {
   event: IssueEvent;
   sentence: string;
-  /** Opens the source beside this issue, and says whether it did; if not, the link goes to the host. */
+  /** Opens the source beside this issue, and says whether it did; if not, `openLink` takes it. */
   onOpen: (source: IssueEventReference) => boolean;
+  openLink: ReturnType<typeof useOpenLink>;
 }) {
   const source = event.reference;
   const at = event.detail === null ? -1 : sentence.indexOf(event.detail);
@@ -432,7 +445,10 @@ function IssueEventText({
         onPointerEnter={source.kind === "pull-request" ? preloadPullRequestDetailPanel : undefined}
         onFocus={source.kind === "pull-request" ? preloadPullRequestDetailPanel : undefined}
         onClick={(click) => {
-          if (!click.metaKey && !click.ctrlKey && onOpen(source)) click.preventDefault();
+          click.preventDefault();
+          const modified = click.metaKey || click.ctrlKey || click.shiftKey || click.altKey;
+          if (!modified && onOpen(source)) return;
+          void openLink(source.url, { event: click }).catch(console.error);
         }}
       >
         {event.detail}
@@ -538,7 +554,7 @@ export function IssueDetailPanel({
         />
       );
     }
-    return <IssueDetailGhost seed={listEntry} />;
+    return <IssueDetailGhost seed={listEntry} openLink={openLink} />;
   }
 
   const markdownContext = {
@@ -992,6 +1008,7 @@ export function IssueDetailPanel({
                   key={`${link.repository}#${link.number}`}
                   link={link}
                   scope={detail.scope}
+                  openLink={openLink}
                   onSelect={
                     // Only a git host's tracker shares its host with the change request it links.
                     onSelectPullRequest && sourceControlClients.find(reference.tracker)
@@ -1106,6 +1123,7 @@ export function IssueDetailPanel({
                     event={item.event}
                     sentence={issueEventSentence(item.event, messages)}
                     onOpen={openEventSource}
+                    openLink={openLink}
                   />
                   <span>
                     <RelativeTime timestamp={item.event.createdAt} />

@@ -1,13 +1,13 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import type { VcsStatusResult } from "@falq/contracts/git";
-import type { ThreadLinkedPullRequest } from "@falq/contracts/threadPullRequest";
-import { scopedThreadKey } from "@falq/client-runtime/environment";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { VcsStatusResult } from "@t3tools/contracts/git";
+import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import { useMessages, msg } from "gt-react";
 import { useEffectEvent, useEffect, useRef } from "react";
 

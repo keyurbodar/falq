@@ -1,4 +1,4 @@
-import type { GuestMessageId } from "@falq/contracts/baseSchemas";
+import type { GuestMessageId } from "@t3tools/contracts/baseSchemas";
 import {
   GUEST_ATTACHMENT_ROUTE,
   GUEST_MEDIA_ROUTE,
@@ -6,15 +6,15 @@ import {
   GUEST_MESSAGE_MAX_ATTACHMENTS,
   GUEST_SHARE_PARAM,
   type ThreadGuestMessage,
-} from "@falq/contracts/guestShare";
-import { GuestStreamEvent, type GuestShareView } from "@falq/contracts/guestStream";
+} from "@t3tools/contracts/guestShare";
+import { GuestStreamEvent, type GuestShareView } from "@t3tools/contracts/guestStream";
 import type {
   OrchestrationV2ProjectedTurnItem,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import { imageMimeType } from "@falq/shared/image";
+} from "@t3tools/contracts/orchestrationV2";
+import { imageMimeType } from "@t3tools/shared/image";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "~/i18n/messages";
@@ -23,7 +23,7 @@ import {
   applyThreadStreamItem,
   initialThreadStreamState,
   type ThreadStreamState,
-} from "@falq/client-runtime/state/thread-stream";
+} from "@t3tools/client-runtime/state/thread-stream";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 

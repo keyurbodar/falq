@@ -2,12 +2,12 @@ import { decodeHTMLStrict } from "entities";
 import {
   codexArtifactTemplatePresentationLabel,
   resolveCodexArtifactTemplate,
-} from "@falq/shared/codexArtifactTemplates";
+} from "@t3tools/shared/codexArtifactTemplates";
 import {
   codexFileCitationMarkdown,
   resolveCodexFileCitationLink,
-} from "@falq/shared/codexFileCitations";
-import { isWindowsAbsolutePath } from "@falq/shared/path";
+} from "@t3tools/shared/codexFileCitations";
+import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 
 import { codexDirectiveSources, type CodexDirectiveSource } from "./wordsHast";
 

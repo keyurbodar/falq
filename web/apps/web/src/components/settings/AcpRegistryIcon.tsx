@@ -6,7 +6,7 @@ import { useId, useState } from "react";
 import {
   resolveOfficialAcpRegistryIconUrl,
   officialAcpRegistryIconUrlForAgentId,
-} from "@falq/contracts/acpRegistry";
+} from "@t3tools/contracts/acpRegistry";
 
 import { cn } from "../../lib/utils";
 import { ACPRegistryIcon } from "../Icons";

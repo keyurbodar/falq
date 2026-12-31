@@ -1,7 +1,7 @@
 import {
   newestAgentSidebarRowLayout,
   sidebarRowLayoutEditedAt,
-} from "@falq/client-runtime/thread-row-layout";
+} from "@t3tools/client-runtime/thread-row-layout";
 
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "../state/primaryEnvironment";

@@ -1,16 +1,16 @@
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2ModelSwitch,
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProvider, ServerProviderModel } from "@falq/contracts/server";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
 import {
   DEFAULT_VARIANT_CHOICE_ID,
   getModelSelectionStringOptionValue,
   getProviderOptionCurrentValue,
-} from "@falq/shared/model";
+} from "@t3tools/shared/model";
 
 import { isReasoningSelect } from "./modelTraits.ts";
 import { resolveModelShortName } from "./providerClients.ts";

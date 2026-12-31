@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod errors;
+pub mod generated;
 pub mod orchestration;
 pub mod projects;
 pub mod server;

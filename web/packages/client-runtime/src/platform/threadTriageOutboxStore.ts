@@ -1,4 +1,4 @@
-import { CommandId, EnvironmentId, ThreadId } from "@falq/contracts/baseSchemas";
+import { CommandId, EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -90,7 +90,7 @@ export function makeThreadTriageOutboxStore(
 }
 
 export class ThreadTriageOutboxStore extends Context.Reference<ThreadTriageOutboxStoreShape>(
-  "@falq/client-runtime/state/ThreadTriageOutboxStore",
+  "@t3tools/client-runtime/state/ThreadTriageOutboxStore",
   {
     defaultValue: () => {
       let value: string | null = null;

@@ -1,6 +1,6 @@
-import type { ChatAttachment } from "@falq/contracts/chatAttachment";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import { useGT, useMessages } from "gt-react";
-import { formatAttachmentSize } from "@falq/client-runtime/state/attachments";
+import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 
 import { useTheme } from "~/hooks/useTheme";

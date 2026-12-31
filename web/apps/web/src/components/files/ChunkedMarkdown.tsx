@@ -1,9 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
-import { buildFileLinkParentSuffixByPath, fileLinkLabel } from "@falq/shared/fileLinks";
-import { isMarkdownFileLinkLabel } from "@falq/shared/markdownLinks";
-import { THREAD_FIND_BLOCK_TAGS } from "@falq/shared/threadFindBlockTags";
+import { buildFileLinkParentSuffixByPath, fileLinkLabel } from "@t3tools/shared/fileLinks";
+import { isMarkdownFileLinkLabel } from "@t3tools/shared/markdownLinks";
+import { THREAD_FIND_BLOCK_TAGS } from "@t3tools/shared/threadFindBlockTags";
 import type { Nodes, Root } from "hast";
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 

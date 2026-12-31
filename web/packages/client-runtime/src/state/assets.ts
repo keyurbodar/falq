@@ -1,17 +1,20 @@
+import { AuthFilesystemReadScope, sessionGrantsScope } from "@t3tools/contracts/auth";
+import { nativeAppLinkTargets, type AppLinkContext } from "../appLinks.ts";
+import { createEnvironmentSessionAtoms } from "./session.ts";
 import type {
   AssetCreateUrlInput,
   AssetCreateUrlResult,
   AssetImageDimensions,
   AssetResource,
-} from "@falq/contracts/assets";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProjectCloneSnapshot } from "@falq/contracts/projectClone";
-import { mediaMimeTypeFromExtension } from "@falq/shared/mediaPreview";
-import { isWindowsAbsolutePath } from "@falq/shared/path";
+} from "@t3tools/contracts/assets";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectCloneSnapshot } from "@t3tools/contracts/projectClone";
+import { mediaMimeTypeFromExtension } from "@t3tools/shared/mediaPreview";
+import { isWindowsAbsolutePath } from "@t3tools/shared/path";
 import {
   getProjectFaviconResourceKey,
   isProjectFaviconFallbackUrl,
-} from "@falq/shared/projectFavicon";
+} from "@t3tools/shared/projectFavicon";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -341,8 +344,42 @@ export function createAssetEnvironmentAtoms<R, E>(
     );
   });
 
+  const session = createEnvironmentSessionAtoms(runtime);
+  const emptyIcons: ReadonlyMap<string, string> = new Map();
+  const noIcons = Atom.make(emptyIcons);
+  const appIcons = Atom.family(
+    ({
+      environmentId,
+      targets,
+    }: {
+      environmentId: EnvironmentId;
+      targets: ReturnType<typeof nativeAppLinkTargets>;
+    }) =>
+      Atom.make((get) => {
+        const os = get(session.initialConfigValueAtom(environmentId))?.environment.platform.os;
+        if (os !== "darwin") return emptyIcons;
+        const auth = get(session.sessionStateValueAtom(environmentId));
+        if (!auth || !sessionGrantsScope(auth, AuthFilesystemReadScope)) return emptyIcons;
+        const connection = get(session.preparedConnectionValueAtom(environmentId));
+        if (Option.isNone(connection)) return emptyIcons;
+        const icons = new Map<string, string>();
+        for (const { href, path } of targets) {
+          const resource = { _tag: "native-app-icon", app: { _tag: "app-path", path } } as const;
+          const result = get(createUrl({ environmentId, input: { resource } }));
+          const asset = assetUrlStateFromResult(result, connection.value.httpBaseUrl);
+          if (asset._tag === "Success") icons.set(href, asset.url);
+        }
+        return icons;
+      }).pipe(Atom.withLabel("markdown-app-icons")),
+  );
+
   return {
     createUrl,
+    appLinkIcons: (context: AppLinkContext | undefined, urls: Iterable<string>) => {
+      if (!context) return noIcons;
+      const targets = nativeAppLinkTargets(urls, context.cwd);
+      return targets.length ? appIcons({ environmentId: context.environmentId, targets }) : noIcons;
+    },
     createUrls: (target: {
       readonly environmentId: EnvironmentId;
       readonly resources: ReadonlyArray<AssetResource>;

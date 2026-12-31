@@ -3,14 +3,14 @@ import {
   type AuthEnvironmentScope,
   AuthSessionState,
   sessionGrantsScope,
-} from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { EnvironmentScopeRequiredError } from "@falq/contracts/environmentConnectHttp";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentScopeRequiredError } from "@t3tools/contracts/environmentConnectHttp";
 import {
   EnvironmentAuthInvalidError,
   EnvironmentOperationForbiddenError,
-} from "@falq/contracts/environmentHttp";
-import type { ServerConfig } from "@falq/contracts/server";
+} from "@t3tools/contracts/environmentHttp";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -26,7 +26,6 @@ import {
   RemoteEnvironmentAuthUndeclaredStatusError,
 } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
-import { falqSessionState } from "../falq/mapping.ts";
 import {
   EnvironmentSessions,
   initialConfigChanges,
@@ -158,9 +157,6 @@ function makeEnvironmentSessionAtoms<R, E>(
     return runtime
       .atom((get) => {
         const prepared = Option.getOrNull(get(preparedConnectionValueAtom(environmentId)));
-        if (prepared?.transport === "falq") {
-          return Effect.succeed(falqSessionState(true));
-        }
         // Each established connection fetches anew, and a failure retries while it stays up,
         // so a fetch that failed mid-reconnect cannot outlive the socket that recovered.
         const connection = AsyncResult.getOrElse(get(transportSessionAtom(environmentId)), () =>

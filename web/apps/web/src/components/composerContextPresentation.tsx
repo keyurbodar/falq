@@ -5,20 +5,20 @@ import {
   isFileReviewSectionId,
   isUserAuthoredReviewComment,
   resolveReviewCommentSectionTitle,
-} from "@falq/shared/reviewCommentFormat";
+} from "@t3tools/shared/reviewCommentFormat";
 import { ReadOnlySourcePreview } from "./files/AttachmentFilePreview";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ChatAttachment } from "@falq/contracts/chatAttachment";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type {
   ComposerContextId,
   EnvironmentContextRecord,
   ThreadContextRecord,
-} from "@falq/contracts/composerContext";
-import type { PreviewAnnotationPayload } from "@falq/contracts/ipc";
-import { formatAttachmentSize } from "@falq/client-runtime/state/attachments";
+} from "@t3tools/contracts/composerContext";
+import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
+import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
-import { videoMimeType } from "@falq/shared/video";
-import { voiceMessageDuration } from "@falq/shared/speech";
+import { videoMimeType } from "@t3tools/shared/video";
+import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { InlineAudioPreview } from "./files/InlineAudioPreview";
 import { MessageCircleIcon, MousePointerClickIcon, QuoteIcon } from "lucide-react";
 import { createContext, type ReactElement, type ReactNode, use } from "react";
@@ -290,7 +290,11 @@ function FileContextChip(props: {
   const actions = use(ComposerContextActionsContext);
   const needsReattach = composerFileNeedsReattach(props.record);
   const uploadSuffix = useUploadStatusSuffix(props.record.id, props.upload);
-  const suffix = needsReattach ? gt`attach again` : uploadSuffix;
+  const suffix = needsReattach
+    ? gt`attach again`
+    : props.upload?.status === "failed"
+      ? attachmentUploadFailureText(props.upload, messages)
+      : uploadSuffix;
   const size = formatAttachmentSize(props.record.sizeBytes, messages, locale);
   const isVideo = videoMimeType(props.record) !== null;
   // A failed file has no row in the composer, so its name carries the retry.

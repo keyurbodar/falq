@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -330,6 +330,21 @@ export function setLastConnectedRouteInCatalog(
       environmentId,
       routeId,
     }),
+  };
+}
+
+export function markDpopTunnelFailedInCatalog(
+  document: ConnectionCatalogDocument,
+  environmentId: EnvironmentId,
+  tunnelUrl: string,
+): ConnectionCatalogDocument {
+  return {
+    ...document,
+    remoteDpopTokens: document.remoteDpopTokens.map((token) =>
+      token.environmentId === environmentId && token.endpoint.httpBaseUrl === tunnelUrl
+        ? new TokenStore.RemoteDpopAccessToken({ ...token, tunnelFailed: true })
+        : token,
+    ),
   };
 }
 

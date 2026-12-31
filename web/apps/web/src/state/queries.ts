@@ -1,10 +1,10 @@
-import { errorDisplayMessage } from "@falq/client-runtime/errors";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
 import { useMessages, msg } from "gt-react";
 import {
   type CheckpointDiffTarget,
   type ComposerPathSearchTarget,
-} from "@falq/client-runtime/state/threads";
+} from "@t3tools/client-runtime/state/threads";
 import {
   createThreadSearchResultsAtomFamily,
   makeThreadSearchKey,
@@ -14,25 +14,25 @@ import {
   type SettledThreadSearch,
   type ThreadSearchResultsState,
   type ThreadSearchScope,
-} from "@falq/client-runtime/state/thread-search";
+} from "@t3tools/client-runtime/state/thread-search";
 import {
   trimAsciiWhitespace,
   type EnvironmentId,
   type ThreadId,
   type TurnItemId,
-} from "@falq/contracts/baseSchemas";
-import type { VcsListRefsResult, VcsRef } from "@falq/contracts/git";
-import type { OrchestrationV2GetTurnItemResult } from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/baseSchemas";
+import type { VcsListRefsResult, VcsRef } from "@t3tools/contracts/git";
+import type { OrchestrationV2GetTurnItemResult } from "@t3tools/contracts/orchestrationV2";
 import {
   ProjectSearchContentsError,
   PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH,
   type ProjectContentMatch,
   type ProjectEntry,
   type ProjectEntryKind,
-} from "@falq/contracts/project";
-import { messageSearchTokens } from "@falq/shared/paletteSearch";
-import { normalizeThreadSearchQuery } from "@falq/shared/String";
-import { mergeBranchRefPages, type VcsRefTarget } from "@falq/client-runtime/state/vcs";
+} from "@t3tools/contracts/project";
+import { messageSearchTokens } from "@t3tools/shared/paletteSearch";
+import { normalizeThreadSearchQuery } from "@t3tools/shared/String";
+import { mergeBranchRefPages, type VcsRefTarget } from "@t3tools/client-runtime/state/vcs";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
@@ -131,6 +131,8 @@ export function useThreadSearch(
   readonly isPending: boolean;
   /** False until the final response (or settle window) has rendered once, so all timely environments rank fairly. */
   readonly isSettled: boolean;
+  /** Locks the order until the query changes, for when the user touches the results. Undefined with nothing to lock. */
+  readonly holdOrder: (() => void) | undefined;
   /** No environment could run the search for the current query, so an empty result is not "no matches". */
   readonly failed: boolean;
 } {
@@ -188,6 +190,9 @@ export function useThreadSearch(
   if (settledKey !== null && settledKey !== shownKey) {
     setSettledKey(null);
   }
+  // By query, not key: the key changes when another environment connects, and touched rows stay put.
+  const [heldQuery, setHeldQuery] = useState<string | null>(null);
+  if (heldQuery !== null && heldQuery !== visible.query) setHeldQuery(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mounts the shown search results' rows into the thread family registry until newer results replace them
   useEffect(() => {
     if (shownKey === null) return;
@@ -225,12 +230,14 @@ export function useThreadSearch(
       window.clearTimeout(timer);
     };
   }, [settleDelayMs, shownKey]);
-  const isSettled = shownKey !== null && settledKey === shownKey;
+  const isHeld = heldQuery === visible.query;
+  const isSettled = isHeld || (shownKey !== null && settledKey === shownKey);
   return {
     matches: visible.matches,
     query: visible.query,
     isPending,
     isSettled,
+    holdOrder: shownKey === null || isHeld ? undefined : () => setHeldQuery(visible.query),
     failed,
   };
 }

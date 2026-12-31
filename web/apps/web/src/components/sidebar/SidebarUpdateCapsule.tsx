@@ -6,7 +6,7 @@ import type { MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { environmentUpdateStatesAtom } from "~/state/server";
-import { useServerUpdate } from "../ServerUpdateAction";
+import { ServerUpdateErrorText, useServerUpdate } from "../ServerUpdateAction";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import {
@@ -224,7 +224,7 @@ export function SidebarUpdateCapsule({
               </div>
               {machine.failure !== null ? (
                 <span className="break-words text-muted-foreground">
-                  <span>{machine.failure}</span>
+                  <ServerUpdateErrorText message={machine.failure} />
                 </span>
               ) : null}
             </div>

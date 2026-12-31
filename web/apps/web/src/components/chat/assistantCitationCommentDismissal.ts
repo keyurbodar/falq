@@ -1,13 +1,13 @@
 import {
   ASSISTANT_CITATION_MAX_COMMENT_LENGTH,
   type AssistantCitation,
-} from "@falq/contracts/assistantCitations";
+} from "@t3tools/contracts/assistantCitations";
 import {
   collectAssistantCitations,
   formatAssistantCitationHref,
   serializeAssistantCitation,
   withAssistantCitationComment,
-} from "@falq/shared/assistantCitations";
+} from "@t3tools/shared/assistantCitations";
 
 type AssistantCitationCommentDismissal =
   | { kind: "commit"; comment: string }

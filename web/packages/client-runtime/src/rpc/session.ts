@@ -1,7 +1,7 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
-import type { UsageLimitSourceSnapshot } from "@falq/contracts/providerUsageLimits";
-import { WsSubscribeServerConfigRpc, WS_METHODS } from "@falq/contracts/rpc";
+import type { UsageLimitSourceSnapshot } from "@t3tools/contracts/providerUsageLimits";
+import { WsSubscribeServerConfigRpc, WS_METHODS } from "@t3tools/contracts/rpc";
 import {
   applyServerProviderCheckStamps,
   applyServerProviderDeltas,
@@ -11,16 +11,16 @@ import {
   type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerProvider,
-} from "@falq/contracts/server";
-import { SERVER_SETTINGS_DEFAULTS_DIGEST } from "@falq/contracts/settings";
-import { KEYBINDINGS_DEFAULTS_DIGEST } from "@falq/shared/keybindings";
+} from "@t3tools/contracts/server";
+import { SERVER_SETTINGS_DEFAULTS_DIGEST } from "@t3tools/contracts/settings";
+import { KEYBINDINGS_DEFAULTS_DIGEST } from "@t3tools/shared/keybindings";
 import {
   DEFAULT_SOCKET_ACK_WINDOW,
   joinSocketFrameParts,
   SOCKET_ACK_WINDOW_QUERY_PARAM,
   SOCKET_BYTE_WINDOWED_STREAMS,
   SOCKET_FRAME_PARTS_QUERY_PARAM,
-} from "@falq/shared/socketFrameParts";
+} from "@t3tools/shared/socketFrameParts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -340,7 +340,7 @@ export type ServerConfigSubscriptionDefaults = Omit<
 
 /** Config subscription options the connection's sessions were opened with. */
 export const ServerConfigSubscription = Context.Reference<ServerConfigSubscriptionDefaults>(
-  "@falq/client-runtime/rpc/session/ServerConfigSubscription",
+  "@t3tools/client-runtime/rpc/session/ServerConfigSubscription",
   { defaultValue: () => ({}) },
 );
 
@@ -351,20 +351,20 @@ export class RpcSessionFactory extends Context.Service<
       connection: PreparedConnection,
     ) => Effect.Effect<RpcSession, ConnectionAttemptError, Scope.Scope>;
   }
->()("@falq/client-runtime/rpc/session/RpcSessionFactory") {}
+>()("@t3tools/client-runtime/rpc/session/RpcSessionFactory") {}
 
 type InitialConfigError = Effect.Error<
   ReturnType<WsRpcProtocolClient[typeof WS_METHODS.serverGetConfig]>
 >;
 type ProbeError = Effect.Error<ReturnType<WsRpcProtocolClient[typeof WS_METHODS.serverProbe]>>;
-export type ServerConfigSubscriptionError =
+type ServerConfigSubscriptionError =
   | Rpc.ErrorExit<typeof WsSubscribeServerConfigRpc>
   | RpcClientError.RpcClientError;
-export type ServerConfigSubscription = Stream.Stream<
+type ServerConfigSubscription = Stream.Stream<
   ServerConfigStreamEvent,
   ServerConfigSubscriptionError
 >;
-export type ServerConfigSubscriptionInput = Parameters<
+type ServerConfigSubscriptionInput = Parameters<
   WsRpcProtocolClient[typeof WS_METHODS.subscribeServerConfig]
 >[0];
 type EnvironmentThemesUpdatedEvent = Extract<

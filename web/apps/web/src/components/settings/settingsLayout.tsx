@@ -1,9 +1,9 @@
-import { scopedSettingsAreMixed } from "@falq/client-runtime/scoped-settings";
+import { scopedSettingsAreMixed } from "@t3tools/client-runtime/scoped-settings";
 import { SETTINGS_ROW_DIVIDERS, SettingsGroup } from "./SettingsGroup";
 import { textDirection } from "../../textDirection";
-import { AuthSettingsWriteScope } from "@falq/contracts/auth";
-import { isManagedSettingPath } from "@falq/contracts/managedPolicy";
-import type { ServerSettings } from "@falq/contracts/settings";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import { isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import { usePrimaryEnvironmentId, usePrimaryEnvironment } from "../../state/environments";
 import { useEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { useServerConfigs } from "../../state/entities";

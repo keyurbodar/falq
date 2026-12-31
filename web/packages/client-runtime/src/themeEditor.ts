@@ -5,7 +5,7 @@ import {
   isThemeColor,
   themeColorToHex,
   updateThemeColorFamily,
-} from "@falq/shared/themeColors";
+} from "@t3tools/shared/themeColors";
 import {
   getThemeModes,
   isReservedThemeId,
@@ -14,20 +14,20 @@ import {
   THEME_FILE_VERSION,
   themeIdFromName,
   withInstalledThemeId,
-} from "@falq/shared/themeFile";
+} from "@t3tools/shared/themeFile";
 import {
   getThemeColorsForAppearance,
   type ThemeAppearance,
   type ThemeColorRole,
   type ThemeColors,
   type ThemeDefinition,
-} from "@falq/shared/themePalettes";
+} from "@t3tools/shared/themePalettes";
 import {
   humanizeThemeName,
   numberedThemeName,
   parseThemeImport,
   truncateThemeName,
-} from "@falq/shared/vscodeThemeImport";
+} from "@t3tools/shared/vscodeThemeImport";
 import { mSource, msg, type M, type Msg } from "gt-i18n";
 
 import { translatableError } from "./errors/translatable.ts";

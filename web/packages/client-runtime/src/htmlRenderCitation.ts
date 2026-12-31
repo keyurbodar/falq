@@ -1,6 +1,6 @@
-import type { AssistantCitation } from "@falq/contracts/assistantCitations";
-import { MessageId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
+import { MessageId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 export function htmlRenderCitation(
   thread: ScopedThreadRef,

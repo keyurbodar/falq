@@ -3,23 +3,41 @@ import {
   ClientCapabilities,
   PlatformConnectionSource,
   Persistence,
-} from "@falq/client-runtime/platform";
+} from "@t3tools/client-runtime/platform";
 import {
+  BearerConnectionCredential,
+  BearerConnectionProfile,
+  BearerConnectionRegistration,
+  BearerConnectionTarget,
   ConnectionBlockedError,
   type ConnectionAttemptError,
   ConnectionTransientError,
   Connectivity,
+  mapRemoteEnvironmentError,
   type PlatformConnectionRegistration,
   PrimaryConnectionRegistration,
   PrimaryConnectionTarget,
+  sshTargetKey,
   Wakeups,
-} from "@falq/client-runtime/connection";
-import { clearIssueCommentDraftsEnvironment } from "@falq/client-runtime/state/issues";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@falq/contracts/ipc";
+} from "@t3tools/client-runtime/connection";
+import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
+import { fetchRemoteEnvironmentDescriptor } from "@t3tools/client-runtime/environment";
+import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import { clearIssueCommentDraftsEnvironment } from "@t3tools/client-runtime/state/issues";
+import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import {
+  type DesktopBridge,
+  type DesktopEnvironmentBootstrap,
+  type DesktopSshEnvironmentBootstrap,
+  type DesktopSshEnvironmentTarget,
+  PRIMARY_LOCAL_ENVIRONMENT_ID,
+} from "@t3tools/contracts/ipc";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -28,13 +46,14 @@ import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import { APP_VERSION } from "../branding";
-import {
-  migrateLegacyFalqEnvironmentStorage,
-  safeBrowserLocalStorage,
-  tryLegacyFalqSlugOf,
-} from "../lib/falqLegacyEnv";
-import { getClientLabs, getClientTelemetryTier } from "../lib/telemetryConsent";
-import { readPrimaryBearerToken, onAccessKeyStored } from "../environments/primary/accessKey";
+import { readRunningAppVersion } from "../state/desktopUpdate";
+import { getClientLabs, getClientTelemetryTier } from "../cloud/publicConfig";
+import { requestSessionStateEffect } from "../environments/primary/auth";
+import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
+import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
+import { subscribePageReturn } from "../lib/documentActivity";
+import { ipcErrorMessage } from "../lib/ipcError";
+import { primaryHttpLayer } from "../lib/runtime";
 import {
   readPrimaryEnvironmentTarget,
   type PrimaryEnvironmentTarget,
@@ -44,12 +63,15 @@ import { isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { readDesktopBootstrapsResult, type DesktopBootstrapsRead } from "./desktopLocal";
+import {
+  desktopLocalConnectionId,
+  readDesktopBootstrapsResult,
+  type DesktopBootstrapsRead,
+} from "./desktopLocal";
 import * as ConnectionStorage from "./storage";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 import { clientPresentationMetadata } from "./clientMetadata";
-import { setPrimaryFalqEnvironmentId } from "../state/falqMachines";
-import { translatableDetail } from "@falq/client-runtime/errors";
+import { translatableDetail } from "@t3tools/client-runtime/errors";
 
 function currentNetworkStatus(): "unknown" | "offline" | "online" {
   if (typeof navigator === "undefined") {
@@ -123,29 +145,14 @@ const layerWakeups = Layer.effect(
           (unsubscribe) => Effect.sync(() => unsubscribe?.()),
         ).pipe(Effect.asVoid),
       ),
-      Stream.callback<"credentials-changed">((queue) =>
-        Effect.acquireRelease(
-          Effect.sync(() =>
-            onAccessKeyStored(() => void Queue.offerUnsafe(queue, "credentials-changed")),
-          ),
-          (unsubscribe) => Effect.sync(unsubscribe),
-        ).pipe(Effect.asVoid),
-      ),
       Stream.callback<"application-active">((queue) =>
         Effect.acquireRelease(
-          Effect.sync(() => {
-            const listener = () => {
-              if (document.visibilityState === "visible") {
-                Queue.offerUnsafe(queue, "application-active");
-              }
-            };
-            document.addEventListener("visibilitychange", listener);
-            return listener;
-          }),
-          (listener) =>
-            Effect.sync(() => {
-              document.removeEventListener("visibilitychange", listener);
+          Effect.sync(() =>
+            subscribePageReturn(() => {
+              Queue.offerUnsafe(queue, "application-active");
             }),
+          ),
+          (unsubscribe) => Effect.sync(() => unsubscribe()),
         ).pipe(Effect.asVoid),
       ),
       // A window left visible beside another app never fires visibilitychange when refocused.
@@ -165,6 +172,9 @@ const layerWakeups = Layer.effect(
               window.removeEventListener("focus", listener);
             }),
         ).pipe(Effect.asVoid),
+      ),
+      managedRelayAccountChanges(appAtomRegistry).pipe(
+        Stream.map(() => "credentials-changed" as const),
       ),
       networkPathChanges,
     ],
@@ -189,16 +199,210 @@ export function currentClientMetadata() {
   });
 }
 
-// Only the desktop app has SSH environments and secondary backends.
-const loadDesktopRemote = Effect.tryPromise({
-  try: () => import("./desktopRemote"),
-  catch: () =>
-    new ConnectionTransientError({
-      reason: "endpoint-unavailable",
-      ...translatableDetail(msg("Could not load the code that connects to remote environments.")),
-      hop: "device",
+function sshPreparationError(cause: unknown) {
+  const message = ipcErrorMessage(cause);
+  if (message.toLowerCase().includes("cancel")) {
+    return new ConnectionBlockedError({
+      reason: "authentication",
+      detail: message,
+    });
+  }
+  return new ConnectionTransientError({
+    reason: "remote-unavailable",
+    ...translatableDetail(msg`Could not prepare the SSH environment: ${{ message }}`),
+  });
+}
+
+// IPC keeps running after its waiter is interrupted. A retry can adopt only
+// that interrupted waiter's unfinished setup.
+const pendingSshSetups = new Map<
+  string,
+  { readonly promise: Promise<DesktopSshEnvironmentBootstrap>; signal: AbortSignal }
+>();
+
+const releaseSshTunnelClaim = (bridge: DesktopBridge, claim: string) =>
+  Effect.tryPromise({
+    try: () => bridge.releaseSshTunnelClaim(claim),
+    catch: sshPreparationError,
+  }).pipe(Effect.ignore({ log: "Warn" }));
+
+const sshSetupKey = (target: DesktopSshEnvironmentTarget, claimTunnel: boolean) =>
+  `${claimTunnel}:${sshTargetKey(target)}`;
+
+const ensureDesktopSshEnvironment = (
+  bridge: DesktopBridge,
+  target: DesktopSshEnvironmentTarget,
+  claimTunnel: boolean,
+) =>
+  Effect.tryPromise({
+    try: (signal) => {
+      const key = sshSetupKey(target, claimTunnel);
+      const pending = pendingSshSetups.get(key);
+      if (pending?.signal.aborted) {
+        pending.signal = signal;
+        return pending.promise;
+      }
+      const setup = {
+        promise: bridge.ensureSshEnvironment(target, {
+          issuePairingToken: true,
+          ...(claimTunnel ? { claimTunnel } : {}),
+        }),
+        signal,
+      };
+      pendingSshSetups.set(key, setup);
+      const forget = () => {
+        if (pendingSshSetups.get(key) === setup) pendingSshSetups.delete(key);
+      };
+      void setup.promise.then((bootstrap) => {
+        forget();
+        if (setup.signal.aborted && bootstrap.tunnelClaim !== undefined) {
+          return Effect.runPromise(releaseSshTunnelClaim(bridge, bootstrap.tunnelClaim));
+        }
+      }, forget);
+      return setup.promise;
+    },
+    catch: sshPreparationError,
+  });
+
+export const provisionDesktopSshEnvironment = Effect.fn(
+  "web.connectionPlatform.ssh.provisionDesktop",
+)(function* (
+  bridge: DesktopBridge,
+  target: DesktopSshEnvironmentTarget,
+  expectedEnvironmentId?: EnvironmentId,
+  claimTunnel = false,
+) {
+  return yield* Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const bootstrap = yield* restore(ensureDesktopSshEnvironment(bridge, target, claimTunnel));
+      const claim = bootstrap.tunnelClaim;
+      const provisioned = yield* restore(
+        authenticateDesktopSshEnvironment(bridge, bootstrap, expectedEnvironmentId),
+      ).pipe(
+        Effect.onExit((exit) =>
+          Exit.isFailure(exit) && claim !== undefined
+            ? releaseSshTunnelClaim(bridge, claim)
+            : Effect.void,
+        ),
+      );
+      if (claim === undefined) return provisioned;
+      return {
+        ...provisioned,
+        finishTunnelClaim: (retain: boolean) =>
+          retain ? Effect.void : releaseSshTunnelClaim(bridge, claim),
+      };
     }),
+  );
 });
+
+const authenticateDesktopSshEnvironment = Effect.fn(
+  "web.connectionPlatform.ssh.authenticateDesktop",
+)(function* (
+  bridge: DesktopBridge,
+  bootstrap: DesktopSshEnvironmentBootstrap,
+  expectedEnvironmentId: EnvironmentId | undefined,
+) {
+  const m = yield* Effect.promise(() => getMessages());
+  const pairingToken = bootstrap.pairingToken;
+  if (pairingToken === null) {
+    return yield* new ConnectionBlockedError({
+      reason: "authentication",
+      detail: m(msg("The SSH environment did not issue a pairing credential.")),
+    });
+  }
+  const descriptor = yield* Effect.tryPromise({
+    try: () => bridge.fetchSshEnvironmentDescriptor(bootstrap.httpBaseUrl),
+    catch: sshPreparationError,
+  });
+  if (expectedEnvironmentId !== undefined && descriptor.environmentId !== expectedEnvironmentId) {
+    return yield* new ConnectionBlockedError({
+      reason: "configuration",
+      detail: m(
+        msg`That host reaches ${{ label: descriptor.label }}, a different machine. Add it as its own environment instead.`,
+      ),
+    });
+  }
+  const access = yield* Effect.tryPromise({
+    try: () => bridge.bootstrapSshBearerSession(bootstrap.httpBaseUrl, pairingToken),
+    catch: sshPreparationError,
+  }).pipe(
+    Effect.catch(
+      Effect.fnUntraced(function* (error) {
+        // A reused remote server on another build can fail to decode the grant
+        // the desktop's runner just minted, and answers 500 on every retry.
+        if (error._tag === "ConnectionBlockedError" || !error.detail.includes("[ssh_http:500]")) {
+          return yield* error;
+        }
+        const appVersion = yield* Effect.promise(() => readRunningAppVersion(bridge));
+        if (descriptor.serverVersion === appVersion) return yield* error;
+        return yield* new ConnectionBlockedError({
+          reason: "configuration",
+          detail: m(
+            msg`${{ label: descriptor.label }} runs T3 Code ${{ serverVersion: descriptor.serverVersion }}, but this desktop is ${{ appVersion }}, and that server could not accept its pairing. Restart the T3 server on ${{ label: descriptor.label }} so it runs ${{ appVersion }}, then retry.`,
+          ),
+        });
+      }),
+    ),
+  );
+  return {
+    environmentId: descriptor.environmentId,
+    label: descriptor.label,
+    bootstrap,
+    bearerToken: access.access_token,
+  };
+});
+
+/** Reuses SSH pairing tokens with all standard scopes to avoid adding a session on each connection. */
+export const prepareDesktopSshEnvironment = Effect.fn("web.connectionPlatform.ssh.prepareDesktop")(
+  function* (
+    bridge: DesktopBridge,
+    input: {
+      readonly target: DesktopSshEnvironmentTarget;
+      readonly expectedEnvironmentId: EnvironmentId;
+      readonly bearerToken?: string;
+    },
+  ) {
+    const m = yield* Effect.promise(() => getMessages());
+    const bearerToken = input.bearerToken;
+    if (bearerToken !== undefined) {
+      const bootstrap = yield* Effect.tryPromise({
+        try: () => bridge.ensureSshEnvironment(input.target, { issuePairingToken: false }),
+        catch: sshPreparationError,
+      });
+      // Check identity before sending saved credentials or pairing.
+      const descriptor = yield* Effect.tryPromise({
+        try: () => bridge.fetchSshEnvironmentDescriptor(bootstrap.httpBaseUrl),
+        catch: sshPreparationError,
+      });
+      if (descriptor.environmentId !== input.expectedEnvironmentId) {
+        return yield* new ConnectionBlockedError({
+          reason: "configuration",
+          detail: m(
+            msg`That host reaches ${{ label: descriptor.label }}, a different machine. Add it as its own environment instead.`,
+          ),
+        });
+      }
+      const session = yield* Effect.tryPromise({
+        try: () => bridge.fetchSshSessionState(bootstrap.httpBaseUrl, bearerToken),
+        catch: sshPreparationError,
+      });
+      // Stored grants never widen; re-pair tokens missing newer standard scopes.
+      const granted = session.permissions ?? session.scopes ?? [];
+      if (
+        session.authenticated &&
+        AuthStandardClientScopes.every((scope) => granted.includes(scope))
+      ) {
+        return { bootstrap, bearerToken };
+      }
+    }
+    const provisioned = yield* provisionDesktopSshEnvironment(
+      bridge,
+      input.target,
+      input.expectedEnvironmentId,
+    );
+    return { bootstrap: provisioned.bootstrap, bearerToken: provisioned.bearerToken };
+  },
+);
 
 const ANALYTICS_DEVICE_ID_KEY = "t3code:analytics-device-id";
 
@@ -220,34 +424,77 @@ const analyticsDevice = {
   ),
 };
 
+const PRIMARY_SESSION_CHECK_TIMEOUT = Duration.seconds(3);
+
+export const resolveDesktopPrimaryBearerToken = Effect.fn(
+  "web.connectionPlatform.primaryAuth.bearerToken",
+)(function* () {
+  // Replaces a token the server no longer accepts. The attempt itself reports a server that is down,
+  // and building the client dies when the desktop app has no address for its server yet.
+  if (typeof window !== "undefined" && window.desktopBridge !== undefined) {
+    yield* requestSessionStateEffect.pipe(
+      Effect.provide(primaryHttpLayer),
+      Effect.timeoutOption(PRIMARY_SESSION_CHECK_TIMEOUT),
+      Effect.catchCause(() => Effect.void),
+    );
+  }
+  const token = yield* Effect.tryPromise({
+    try: () => readDesktopPrimaryBearerToken(),
+    catch: (cause) =>
+      new ConnectionTransientError({
+        reason: "remote-unavailable",
+        ...translatableDetail(
+          msg`Could not load the desktop primary credential: ${{ cause: ipcErrorMessage(cause) }}`,
+        ),
+      }),
+  });
+  return Option.fromNullishOr(token);
+});
+
 const layerCapabilities = Layer.effectContext(
   Effect.sync(() => {
     const presentation = ClientCapabilities.ClientPresentation.of({
       metadata: currentClientMetadata(),
     });
     const cloudSession = ClientCapabilities.CloudSession.of({
-      identity: Effect.succeedNone,
-      clerkToken: Effect.fail(
-        new ConnectionBlockedError({
-          reason: "authentication",
-          detail: "T3 Connect is disabled in Falq.",
-        }),
+      identity: Effect.sync(() =>
+        Option.fromNullishOr(appAtomRegistry.get(managedRelaySessionAtom)),
       ),
+      signIn: Effect.suspend(
+        () => appAtomRegistry.get(managedRelaySessionAtom)?.signIn ?? Effect.succeedNone,
+      ),
+      clerkToken: Effect.gen(function* () {
+        const m = yield* Effect.promise(() => getMessages());
+        const session = appAtomRegistry.get(managedRelaySessionAtom);
+        if (session === null) {
+          return yield* new ConnectionBlockedError({
+            reason: "authentication",
+            detail: m(msg("Sign in to T3 Connect to connect this environment.")),
+          });
+        }
+        const token = yield* session.readClerkToken().pipe(
+          Effect.mapError(
+            (error) =>
+              new ConnectionTransientError({
+                reason: "network",
+                detail: error.message,
+              }),
+          ),
+        );
+        if (token === null) {
+          return yield* new ConnectionBlockedError({
+            reason: "authentication",
+            detail: m(msg("The T3 Connect session is unavailable.")),
+          });
+        }
+        return token;
+      }),
     });
     const identity = ClientCapabilities.RelayDeviceIdentity.of({
       deviceId: Effect.succeedNone,
     });
     const primaryAuth = ClientCapabilities.PrimaryEnvironmentAuth.of({
-      bearerToken: Effect.tryPromise({
-        try: readPrimaryBearerToken,
-        catch: (cause) =>
-          new ConnectionTransientError({
-            reason: "remote-unavailable",
-            ...translatableDetail(
-              msg`Could not load the desktop primary credential: ${{ cause: String(cause) }}`,
-            ),
-          }),
-      }).pipe(Effect.map(Option.fromNullishOr)),
+      bearerToken: resolveDesktopPrimaryBearerToken(),
     });
     const ssh = ClientCapabilities.SshEnvironmentGateway.of({
       provision: Effect.fn("web.connectionPlatform.ssh.provision")(
@@ -260,7 +507,6 @@ const layerCapabilities = Layer.effectContext(
               detail: m(msg("SSH environments are only available in the desktop app.")),
             });
           }
-          const { provisionDesktopSshEnvironment } = yield* loadDesktopRemote;
           return yield* provisionDesktopSshEnvironment(bridge, target, expectedEnvironmentId, true);
         },
       ),
@@ -273,7 +519,6 @@ const layerCapabilities = Layer.effectContext(
             detail: m(msg("SSH environments are only available in the desktop app.")),
           });
         }
-        const { prepareDesktopSshEnvironment } = yield* loadDesktopRemote;
         return yield* prepareDesktopSshEnvironment(bridge, input);
       }),
       disconnect: Effect.fn("web.connectionPlatform.ssh.disconnect")(function* (target) {
@@ -282,14 +527,16 @@ const layerCapabilities = Layer.effectContext(
         if (bridge === undefined) {
           return;
         }
-        const { forgetPendingSshSetups } = yield* loadDesktopRemote;
-        forgetPendingSshSetups(target);
+        pendingSshSetups.delete(sshSetupKey(target, false));
+        pendingSshSetups.delete(sshSetupKey(target, true));
         yield* Effect.tryPromise({
           try: () => bridge.disconnectSshEnvironment(target),
           catch: (cause) =>
             new ConnectionTransientError({
               reason: "remote-unavailable",
-              detail: m(msg`Could not disconnect the SSH environment: ${{ cause: String(cause) }}`),
+              detail: m(
+                msg`Could not disconnect the SSH environment: ${{ cause: ipcErrorMessage(cause) }}`,
+              ),
             }),
         });
       }),
@@ -305,129 +552,96 @@ const layerCapabilities = Layer.effectContext(
   }),
 );
 
-const PRIMARY_DESCRIPTOR_STORAGE_KEY = "falq:primary-descriptor";
-
-interface CachedPrimaryDescriptor {
-  readonly environmentId: EnvironmentId;
-  readonly label: string;
-  readonly httpBaseUrl: string;
-}
-
-function readCachedPrimaryDescriptor(httpBaseUrl: string): CachedPrimaryDescriptor | null {
-  const storage = safeBrowserLocalStorage();
-  if (storage === null) return null;
-  try {
-    const raw = storage.getItem(PRIMARY_DESCRIPTOR_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const record = parsed as Record<string, unknown>;
-    if (
-      typeof record.environmentId !== "string" ||
-      record.environmentId.length === 0 ||
-      typeof record.label !== "string" ||
-      typeof record.httpBaseUrl !== "string" ||
-      record.httpBaseUrl !== httpBaseUrl
-    ) {
-      return null;
-    }
-    return {
-      environmentId: EnvironmentId.make(record.environmentId),
-      label: record.label,
-      httpBaseUrl: record.httpBaseUrl,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function writeCachedPrimaryDescriptor(descriptor: CachedPrimaryDescriptor): void {
-  const storage = safeBrowserLocalStorage();
-  if (storage === null) return;
-  try {
-    storage.setItem(PRIMARY_DESCRIPTOR_STORAGE_KEY, JSON.stringify(descriptor));
-  } catch {
-    // Ignore storage quota or privacy-mode failures.
-  }
-}
-
-function migrateLegacyPrimaryStorage(httpBaseUrl: string, environmentId: EnvironmentId): void {
-  const legacyEnvId = tryLegacyFalqSlugOf(httpBaseUrl);
-  if (legacyEnvId !== null && legacyEnvId !== environmentId) {
-    migrateLegacyFalqEnvironmentStorage(safeBrowserLocalStorage(), legacyEnvId, environmentId);
-  }
-}
-
-const fetchPrimaryEnvironmentDescriptor = Effect.fn(
-  "web.connectionPlatform.fetchPrimaryEnvironmentDescriptor",
-)(function* (httpBaseUrl: string) {
-  const url = `${httpBaseUrl.replace(/\/+$/, "")}/.well-known/t3/environment`;
-  const data = yield* Effect.tryPromise({
-    try: async () => {
-      const response = await fetch(url, {
-        method: "GET",
-        cache: "no-store",
-        credentials: "include",
-      });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} fetching ${url}`);
-      }
-      return (await response.json()) as {
-        environmentId?: string;
-        label?: string;
-      };
-    },
-    catch: (cause) =>
-      new ConnectionTransientError({
-        reason: "remote-unavailable",
-        ...translatableDetail(
-          cause instanceof Error ? cause.message : "Failed to fetch environment descriptor",
-        ),
-      }),
-  });
-  const environmentId: EnvironmentId =
-    typeof data.environmentId === "string" && data.environmentId.trim().length > 0
-      ? EnvironmentId.make(data.environmentId.trim())
-      : EnvironmentId.make(PRIMARY_LOCAL_ENVIRONMENT_ID);
-  const label =
-    typeof data.label === "string" && data.label.trim().length > 0
-      ? data.label.trim()
-      : "falq";
-  return { environmentId, label };
-});
-
 const loadPrimaryConnectionRegistration = Effect.fn(
   "web.connectionPlatform.loadPrimaryConnectionRegistration",
 )(function* (resolved: PrimaryEnvironmentTarget) {
-  const httpBaseUrl = resolved.target.httpBaseUrl;
-  const cached = readCachedPrimaryDescriptor(httpBaseUrl);
-  // Always fetch the live T3 canonical descriptor (`/.well-known/t3/environment`) first
-  // so an upgraded/restarted server's environmentId never gets shadowed by localStorage.
-  const fetched = yield* fetchPrimaryEnvironmentDescriptor(httpBaseUrl).pipe(Effect.option);
-  const descriptor = Option.isSome(fetched)
-    ? fetched.value
-    : cached !== null
-      ? { environmentId: cached.environmentId, label: cached.label }
-      : yield* fetchPrimaryEnvironmentDescriptor(httpBaseUrl);
-  setPrimaryFalqEnvironmentId(descriptor.environmentId);
-  writeCachedPrimaryDescriptor({
-    environmentId: descriptor.environmentId,
-    label: descriptor.label,
-    httpBaseUrl,
-  });
-  migrateLegacyPrimaryStorage(httpBaseUrl, descriptor.environmentId);
+  const descriptor = yield* fetchRemoteEnvironmentDescriptor({
+    httpBaseUrl: resolved.target.httpBaseUrl,
+  }).pipe(
+    Effect.provide(PrimaryEnvironmentHttpLayer.layer),
+    Effect.mapError(mapRemoteEnvironmentError),
+  );
   return new PrimaryConnectionRegistration({
     target: new PrimaryConnectionTarget({
       environmentId: descriptor.environmentId,
       label: descriptor.label,
-      httpBaseUrl,
+      httpBaseUrl: resolved.target.httpBaseUrl,
       wsBaseUrl: resolved.target.wsBaseUrl,
     }),
   });
 });
 
+const loadSecondaryConnectionRegistration = Effect.fn(
+  "web.connectionPlatform.loadSecondaryConnectionRegistration",
+)(function* (entry: DesktopEnvironmentBootstrap) {
+  const m = yield* Effect.promise(() => getMessages());
+  if (
+    entry.httpBaseUrl === null ||
+    entry.wsBaseUrl === null ||
+    entry.bootstrapToken === undefined
+  ) {
+    return yield* new ConnectionTransientError({
+      reason: "endpoint-unavailable",
+      detail: m(msg`Desktop-local backend ${{ id: entry.id }} is not ready yet.`),
+    });
+  }
+  const httpBaseUrl = entry.httpBaseUrl;
+  const wsBaseUrl = entry.wsBaseUrl;
+  const descriptor = yield* fetchRemoteEnvironmentDescriptor({ httpBaseUrl }).pipe(
+    Effect.mapError(mapRemoteEnvironmentError),
+  );
+  const issuedAtEpochMs = yield* Clock.currentTimeMillis;
+  const access = yield* bootstrapRemoteBearerSession({
+    httpBaseUrl,
+    credential: entry.bootstrapToken,
+    scopes: AuthStandardClientScopes,
+    clientMetadata: currentClientMetadata(),
+  }).pipe(Effect.mapError(mapRemoteEnvironmentError));
+  // Desktop operations need the pool backend id to reach the owning instance; RPC uses the environment id.
+  const connectionId = desktopLocalConnectionId(entry.id);
+  const label = entry.label || descriptor.label;
+  return {
+    registration: new BearerConnectionRegistration({
+      target: new BearerConnectionTarget({
+        environmentId: descriptor.environmentId,
+        label,
+        connectionId,
+      }),
+      profile: new BearerConnectionProfile({
+        connectionId,
+        environmentId: descriptor.environmentId,
+        label,
+        httpBaseUrl,
+        wsBaseUrl,
+      }),
+      credential: new BearerConnectionCredential({ token: access.access_token }),
+    }),
+    expiresAtEpochMs: secondaryBearerExpiresAtEpochMs(issuedAtEpochMs, access.expires_in),
+    refreshAtEpochMs: secondaryBearerRefreshAtEpochMs(issuedAtEpochMs, access.expires_in),
+  };
+});
+
 // The bridge has no topology event. Cache registrations until bearer credentials near expiry.
 const PLATFORM_POLL_INTERVAL = "3 seconds";
+const SECONDARY_BEARER_REFRESH_SKEW_MS = 5_000;
+
+function secondaryBearerExpiresAtEpochMs(
+  issuedAtEpochMs: number,
+  expiresInSeconds: number,
+): number {
+  return issuedAtEpochMs + Math.max(0, expiresInSeconds * 1_000);
+}
+
+function secondaryBearerRefreshAtEpochMs(
+  issuedAtEpochMs: number,
+  expiresInSeconds: number,
+): number {
+  return Math.max(
+    issuedAtEpochMs,
+    secondaryBearerExpiresAtEpochMs(issuedAtEpochMs, expiresInSeconds) -
+      SECONDARY_BEARER_REFRESH_SKEW_MS,
+  );
+}
 
 interface CachedPlatformRegistration {
   readonly signature: string;
@@ -522,10 +736,7 @@ export function nextRejectedSecondaryBootstrap(
   return { signature, retryAtEpochMs: nowEpochMs + delayMs, delayMs };
 }
 
-function isRejectedBootstrapCredentialError(error: {
-  readonly _tag: string;
-  readonly reason?: string;
-}): boolean {
+function isRejectedBootstrapCredentialError(error: ConnectionAttemptError): boolean {
   return error._tag === "ConnectionBlockedError" && error.reason === "authentication";
 }
 
@@ -648,10 +859,7 @@ const layerPlatformConnectionSource = Layer.effect(
             }
             continue;
           }
-          const built = yield* loadDesktopRemote.pipe(
-            Effect.flatMap(({ loadSecondaryConnectionRegistration }) =>
-              loadSecondaryConnectionRegistration(bootstrap, currentClientMetadata()),
-            ),
+          const built = yield* loadSecondaryConnectionRegistration(bootstrap).pipe(
             Effect.tapError((error) =>
               Effect.logWarning("Could not connect a desktop-local backend.", {
                 id: bootstrap.id,

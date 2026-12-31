@@ -1,4 +1,4 @@
-import { errorDisplayMessage } from "@falq/client-runtime/errors";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   getManagedEditorColors,
   hasValidSimpleEditorColors,
@@ -7,8 +7,8 @@ import {
   THEME_EDITOR_ROLE_GROUPS,
   THEME_EDITOR_SIMPLE_ROLES,
   type ThemeEditorColorFamily,
-} from "@falq/client-runtime/theme-editor";
-import { foldSearchText } from "@falq/shared/path";
+} from "@t3tools/client-runtime/theme-editor";
+import { foldSearchText } from "@t3tools/shared/path";
 import {
   MousePointer2Icon,
   PaintbrushIcon,

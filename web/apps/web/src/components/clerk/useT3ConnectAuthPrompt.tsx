@@ -1,4 +1,4 @@
-import { useClerk } from "~/cloud/clerkStub";
+import { useClerk } from "@clerk/react";
 
 import { isElectron } from "../../env";
 import { resolveClerkSignInProps } from "./authRedirect";

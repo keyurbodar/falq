@@ -1,6 +1,6 @@
-import { scopedThreadKey, scopeThreadRef } from "@falq/client-runtime/environment";
-import type { EnvironmentThreadShell } from "@falq/client-runtime/state/models";
-import { threadSearchMatchKey } from "@falq/client-runtime/state/thread-search";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
 import { useGT } from "gt-react";
 import { ArrowUpLeftIcon } from "lucide-react";
 import type { ComponentProps, RefObject } from "react";
@@ -117,6 +117,8 @@ export function SidebarThreadSearchResults({
   matchByKey: ReadonlyMap<string, NonNullable<RowProps["searchMatch"]>>;
   searchQuery: string;
   searchMatchQuery: string;
+  /** The pointer moved over, pressed or scrolled the results, even on the highlighted one. */
+  onInteract: (() => void) | undefined;
   onHighlight: RowProps["onHighlight"];
   onSelect: RowProps["onSelect"];
   onContextMenu: RowProps["onContextMenu"];
@@ -133,6 +135,9 @@ export function SidebarThreadSearchResults({
       role="listbox"
       aria-label={gt`Thread search results`}
       className="flex flex-col gap-px"
+      onMouseMove={props.onInteract}
+      onPointerDown={props.onInteract}
+      onWheel={props.onInteract}
     >
       {props.results.map((thread, index) => {
         const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));

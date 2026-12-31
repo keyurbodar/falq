@@ -1,10 +1,10 @@
 import {
   clerkFrontendApiHostnameFromPublishableKey,
   relayClerkTokenOptions,
-} from "@falq/shared/relayAuth";
-import type { TelemetryTier } from "@falq/contracts/settings";
-import { makeConsent } from "@falq/shared/relayTracing";
-import { normalizeSecureRelayUrl } from "@falq/shared/relayUrl";
+} from "@t3tools/shared/relayAuth";
+import type { TelemetryTier } from "@t3tools/contracts/settings";
+import { makeConsent } from "@t3tools/shared/relayTracing";
+import { normalizeSecureRelayUrl } from "@t3tools/shared/relayUrl";
 import * as Schema from "effect/Schema";
 
 import { isHostedStaticApp } from "../hostedPairing";

@@ -1,21 +1,17 @@
 {
-  "name": "@falq/contracts",
-  "version": "0.1.17",
+  "name": "@t3tools/contracts",
+  "version": "0.1.18",
   "private": true,
-  "sideEffects": false,
   "files": [
     "dist"
   ],
   "type": "module",
-  "scripts": {
-    "typecheck": "effect-tsgo tsc --noEmit",
-    "test": "vp test run"
-  },
   "exports": {
     "./acpRegistry": "./src/acpRegistry.ts",
     "./agentFeedback": "./src/agentFeedback.ts",
     "./agentSessions": "./src/agentSessions.ts",
     "./agentTools": "./src/agentTools.ts",
+    "./applicationEvent": "./src/applicationEvent.ts",
     "./assets": "./src/assets.ts",
     "./assistantCitations": "./src/assistantCitations.ts",
     "./auth": "./src/auth.ts",
@@ -30,6 +26,8 @@
     "./composerContext": "./src/composerContext.ts",
     "./composerContextClipboard": "./src/composerContextClipboard.ts",
     "./desktopAppActivation": "./src/desktopAppActivation.ts",
+    "./desktopBootstrap": "./src/desktopBootstrap.ts",
+    "./desktopBrowser": "./src/desktopBrowser.ts",
     "./device": "./src/device.ts",
     "./editor": "./src/editor.ts",
     "./environment": "./src/environment.ts",
@@ -38,12 +36,14 @@
     "./filesystem": "./src/filesystem.ts",
     "./git": "./src/git.ts",
     "./guestShare": "./src/guestShare.ts",
+    "./guestStream": "./src/guestStream.ts",
     "./homeWidget": "./src/homeWidget.ts",
     "./ipc": "./src/ipc.ts",
     "./issue": "./src/issue.ts",
     "./keybindings": "./src/keybindings.ts",
     "./managedPolicy": "./src/managedPolicy.ts",
     "./mcpApps": "./src/mcpApps.ts",
+    "./milestones": "./src/milestones.ts",
     "./model": "./src/model.ts",
     "./modelSelection": "./src/modelSelection.ts",
     "./orchestrationDispatch": "./src/orchestrationDispatch.ts",
@@ -90,13 +90,8 @@
     "./vcs": "./src/vcs.ts",
     "./workflow": "./src/workflow.ts",
     "./workspaceFolders": "./src/workspaceFolders.ts",
-    "./worktreeSetup": "./src/worktreeSetup.ts",
-    "./applicationEvent": "./src/applicationEvent.ts",
-    "./desktopBootstrap": "./src/desktopBootstrap.ts",
-    "./desktopBrowser": "./src/desktopBrowser.ts",
-    "./guestStream": "./src/guestStream.ts",
-    "./milestones": "./src/milestones.ts",
     "./worktreeMcp": "./src/worktreeMcp.ts",
+    "./worktreeSetup": "./src/worktreeSetup.ts",
     "./wrapped": "./src/wrapped.ts"
   },
   "dependencies": {

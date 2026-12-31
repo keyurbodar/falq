@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   SPEECH_SYNTHESIS_MAX_TEXT,
   speechSpeedAppliedByProvider,
@@ -7,7 +7,7 @@ import {
   type SpeechSynthesisLevel,
   type SpeechSynthesisTimings,
   type SpeechSynthesisWord,
-} from "@falq/contracts/readAloud";
+} from "@t3tools/contracts/readAloud";
 import type * as Effect from "effect/Effect";
 import type * as HttpClient from "effect/http/HttpClient";
 import { setBackgroundUse } from "./connection/backgroundUse.ts";
@@ -17,6 +17,7 @@ import {
   getSpeechSynthesisTimings,
   prepareSpeechSynthesis,
   startSpeechSynthesis,
+  stopSpeechSynthesis,
 } from "./voice-input/index.ts";
 import {
   READ_ALOUD_LEVEL_INTERVAL_MS,
@@ -32,7 +33,7 @@ import {
   type ReadAloudPosition,
   type ReadAloudWords,
   type SpeakMath,
-} from "@falq/shared/read-aloud";
+} from "@t3tools/shared/read-aloud";
 import { prepareReadAloudEmoji } from "./readAloudEmoji.ts";
 import { mSource, msg, type M } from "gt-i18n";
 
@@ -421,7 +422,12 @@ export function createEnvironmentReadAloud(options: {
         }),
         signal,
       );
+      // Ends a stopped reading at once: tunnels report its closed requests late. Environments
+      // without this answer 404 and end it once its requests close.
+      const cancel = () => void options.run(stopSpeechSynthesis(prepared, token)).catch(() => {});
+      if (signal.aborted) cancel();
       signal.throwIfAborted();
+      signal.addEventListener("abort", cancel, { once: true });
       // Audio a provider already sped up plays at 1×; later speed changes are relative to it.
       const synthesizedSpeed = speechSpeedAppliedByProvider(catalog, model) ? settings.speed : 1;
       return {

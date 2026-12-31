@@ -1,26 +1,15 @@
-import { isProviderDriverKind, ProviderDriverKind } from "@falq/contracts/providerInstance";
-import { AntigravitySettings, ClaudeSettings, CodexSettings } from "@falq/contracts/settings";
-import {
-  makeProviderClientRegistry,
-  type ProviderClientDefinition,
-  type ProviderClientRegistry,
-  type ProviderIcon,
-  type ProviderSignInKey,
-} from "@falq/provider-core/client";
-import * as Schema from "effect/Schema";
-
-export type { ProviderClientDefinition, ProviderClientRegistry, ProviderIcon, ProviderSignInKey };
-
-const EmptyProviderSettings = Schema.Struct({});
-
-function modelShortName(name: string, families: ReadonlyArray<string>): string | undefined {
-  for (const prefix of families) {
-    if (name.startsWith(prefix) && name.length > prefix.length) {
-      return name.slice(prefix.length).trim();
-    }
-  }
-  return undefined;
-}
+import { isProviderDriverKind, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { AntigravitySettings, ClaudeSettings, CodexSettings } from "@t3tools/contracts/settings";
+import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
+import { makeProviderClientRegistry, type ProviderIcon } from "@t3tools/provider-core/client";
+import { modelShortName } from "@t3tools/provider-core/modelShortName";
+import { copilotClient } from "@t3tools/provider-copilot/client";
+import { cursorClient } from "@t3tools/provider-cursor/client";
+import { fxClient } from "@t3tools/provider-fx/client";
+import { kiroClient } from "@t3tools/provider-kiro/client";
+import { museClient } from "@t3tools/provider-muse/client";
+import { openCodeClient } from "@t3tools/provider-opencode/client";
+import { piClient } from "@t3tools/provider-pi/client";
 
 // OpenRouter's Ink and Cloud glyphs from https://openrouter.ai/brand.
 export const openRouterIcon: ProviderIcon = {
@@ -69,10 +58,10 @@ export const providerClients = makeProviderClientRegistry([
     acpRegistryAgentIds: ["claude-acp"],
     settingsSchema: ClaudeSettings,
   },
-  { driverKind: ProviderDriverKind.make("cursor"), label: "Cursor", settingsSchema: EmptyProviderSettings },
-  { driverKind: ProviderDriverKind.make("fx"), label: "FX", settingsSchema: EmptyProviderSettings },
-  { driverKind: ProviderDriverKind.make("opencode"), label: "OpenCode", settingsSchema: EmptyProviderSettings },
-  { driverKind: ProviderDriverKind.make("githubCopilot"), label: "GitHub Copilot", settingsSchema: EmptyProviderSettings },
+  cursorClient,
+  fxClient,
+  openCodeClient,
+  copilotClient,
   {
     driverKind: ProviderDriverKind.make("antigravity"),
     label: "Antigravity",
@@ -81,10 +70,10 @@ export const providerClients = makeProviderClientRegistry([
     settingsSchema: AntigravitySettings,
     nativeCommandsShadowSkills: true,
   },
-  { driverKind: ProviderDriverKind.make("kiro"), label: "Kiro", settingsSchema: EmptyProviderSettings },
-  { driverKind: ProviderDriverKind.make("muse"), label: "Muse", settingsSchema: EmptyProviderSettings },
-  { driverKind: ProviderDriverKind.make("pi"), label: "Pi", settingsSchema: EmptyProviderSettings },
-  { driverKind: ProviderDriverKind.make("acpRegistry"), label: "ACP Agent", settingsSchema: EmptyProviderSettings },
+  kiroClient,
+  museClient,
+  piClient,
+  acpRegistryClient,
 ]);
 
 export function getProviderClient(driver: string | null | undefined) {

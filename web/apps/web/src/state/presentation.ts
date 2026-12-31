@@ -2,15 +2,15 @@ import { useAtomValue } from "@effect/atom-react";
 import type {
   EnvironmentConnectionPresentation,
   EnvironmentPresentation,
-} from "@falq/client-runtime/connection";
+} from "@t3tools/client-runtime/connection";
 import {
   createEnvironmentPresentationAtoms,
   createEnvironmentSummaryAtoms,
-} from "@falq/client-runtime/state/presentation";
-import { createMcpFailuresAtom } from "@falq/client-runtime/tools-settings";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { HostPressure } from "@falq/contracts/resourceTelemetry";
-import type { ServerConfig } from "@falq/contracts/server";
+} from "@t3tools/client-runtime/state/presentation";
+import { createMcpFailuresAtom } from "@t3tools/client-runtime/tools-settings";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { HostPressure } from "@t3tools/contracts/resourceTelemetry";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import { shallow } from "zustand/shallow";

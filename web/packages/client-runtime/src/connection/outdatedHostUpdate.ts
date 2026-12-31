@@ -1,12 +1,12 @@
 import { msg } from "gt-i18n";
 import { MarkedText, translatableMessage } from "../errors/translatable.ts";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_PROTOCOL_VERSION,
   type ExecutionEnvironmentDescriptor,
-} from "@falq/contracts/environment";
-import { WS_METHODS } from "@falq/contracts/rpc";
-import type { ServerSelfUpdateInput, ServerSelfUpdateResult } from "@falq/contracts/server";
+} from "@t3tools/contracts/environment";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { ServerSelfUpdateInput, ServerSelfUpdateResult } from "@t3tools/contracts/server";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -95,7 +95,8 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
         const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
         yield* discovery.refresh;
       }
-      yield* registry.setCompatibility(environmentId, null);
+      // An attempt started during the update can still report the old version, so drop it too.
+      yield* registry.setCompatibility(environmentId, null, { restart: true });
     });
 
     // A host updated by hand is already compatible, and a bare socket would be
@@ -114,7 +115,7 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
       return yield* new OutdatedHostUpdateError({
         environmentId,
         ...translatableMessage(
-          msg`Update Falq on ${{ host: descriptor.label }} manually; it cannot update itself.`,
+          msg`Update T3 Code on ${{ host: descriptor.label }} manually; it cannot update itself.`,
         ),
       });
     }
@@ -236,7 +237,7 @@ export const updateOutdatedHost = Effect.fn("clientRuntime.connection.updateOutd
       return yield* new OutdatedHostUpdateError({
         environmentId,
         ...translatableMessage(
-          msg`${{ host: descriptor.label }} did not come back on a compatible Falq version.`,
+          msg`${{ host: descriptor.label }} did not come back on a compatible T3 Code version.`,
         ),
       });
     }

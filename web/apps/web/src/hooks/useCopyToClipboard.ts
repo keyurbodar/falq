@@ -1,10 +1,10 @@
 import * as React from "react";
-import { markedTextEnglish, type MarkedText, Marked } from "@falq/client-runtime/errors";
+import { markedTextEnglish, type MarkedText, Marked } from "@t3tools/client-runtime/errors";
 import * as Schema from "effect/Schema";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   encodeComposerContextClipboardHtml,
-} from "@falq/shared/composerContextClipboard";
+} from "@t3tools/shared/composerContextClipboard";
 import { msg, type Msg } from "gt-react";
 
 import { useStableCallback } from "./useStableCallback";

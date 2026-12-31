@@ -1,4 +1,4 @@
-import type { WrappedReport } from "@falq/shared/wrappedReport";
+import type { WrappedReport } from "@t3tools/shared/wrappedReport";
 import { GTProvider, initializeGT, setLocale } from "gt-react";
 import { createRoot } from "react-dom/client";
 

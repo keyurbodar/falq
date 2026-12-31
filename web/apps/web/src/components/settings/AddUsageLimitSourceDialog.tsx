@@ -1,4 +1,4 @@
-import { secretForUrl } from "@falq/client-runtime/secret-request";
+import { secretForUrl } from "@t3tools/client-runtime/secret-request";
 import {
   type UsageSourceKind,
   usageSourceId,
@@ -8,12 +8,12 @@ import {
   usageSourceUrlProblem,
   usageSourceUrlTaken,
   usageSourceWithUrl,
-} from "@falq/client-runtime/usage-sources";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { SecretReference } from "@falq/contracts/secretReference";
-import type { UnifiedSettings, UsageLimitSourceConfig } from "@falq/contracts/settings";
-import { isSecretReference } from "@falq/contracts/settingsSecretValue";
-import type { UsageLimitSourceId } from "@falq/contracts/usageLimitSourceId";
+} from "@t3tools/client-runtime/usage-sources";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
+import type { UnifiedSettings, UsageLimitSourceConfig } from "@t3tools/contracts/settings";
+import { isSecretReference } from "@t3tools/contracts/settingsSecretValue";
+import type { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { useId, useState } from "react";
 

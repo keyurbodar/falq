@@ -12,17 +12,17 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2Command,
   type OrchestrationV2GetThreadProjectionInput,
   type OrchestrationV2ThreadLaunchInput,
   type OrchestrationV2ThreadProjection,
-} from "@falq/contracts/orchestrationV2";
-import type { ProjectMutation } from "@falq/contracts/project";
-import { ProviderInstanceId, ProviderDriverKind } from "@falq/contracts/providerInstance";
-import { WS_METHODS } from "@falq/contracts/rpc";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProjectMutation } from "@t3tools/contracts/project";
+import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -156,9 +156,9 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
       },
     } as never),
     subscribeServerConfig: (input = {}) => client.subscribeServerConfig(input),
-    socketOpened: Effect.void,
     ready: Effect.void,
     probe: Effect.void,
+    socketOpened: Effect.void,
     inboundFrames: Effect.succeed(0),
     awaitingReply: Effect.succeed(false),
     closed: Effect.never,

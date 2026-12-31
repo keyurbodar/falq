@@ -1,12 +1,12 @@
-import type { UsageTokenTotals } from "@falq/contracts/usage";
+import type { UsageTokenTotals } from "@t3tools/contracts/usage";
 import {
   isModelCostUnknown,
   splitOutputTokens,
   type CategoryCost,
   type ModelTotals,
   type SpeedCost,
-} from "@falq/shared/usageMerge";
-import { formatDateTimeShort, formatHourShort } from "@falq/shared/usageFormat";
+} from "@t3tools/shared/usageMerge";
+import { formatDateTimeShort, formatHourShort } from "@t3tools/shared/usageFormat";
 
 import { msg } from "gt-react";
 

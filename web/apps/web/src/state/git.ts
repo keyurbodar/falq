@@ -1,4 +1,4 @@
-import { createGitEnvironmentAtoms } from "@falq/client-runtime/state/git";
+import { createGitEnvironmentAtoms } from "@t3tools/client-runtime/state/git";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 

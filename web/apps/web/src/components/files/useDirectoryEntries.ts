@@ -1,8 +1,8 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProjectEntry } from "@falq/contracts/project";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectEntry } from "@t3tools/contracts/project";
 import { useAtomMount, useAtomSubscribe } from "@effect/atom-react";
-import { executeAtomQuery } from "@falq/client-runtime/state/runtime";
+import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { useMessages, msg } from "gt-react";
@@ -13,58 +13,21 @@ import { environmentCatalog } from "~/connection/catalog";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
 
-function readCachedDirectoryEntries(
-  environmentId: EnvironmentId,
-  cwd: string,
-  directoryPath: string,
-): readonly ProjectEntry[] | null {
-  const atom = projectEnvironment.listEntries({ environmentId, input: { cwd, directoryPath } });
-  const result = appAtomRegistry
-    .getNodes()
-    .get(atom.initialValueTarget ?? atom)
-    ?.valueOption();
-  if (!result || Option.isNone(result) || result.value._tag !== "Success") return null;
-  const entries = result.value.value.entries as readonly ProjectEntry[];
-  return entries.filter(
-    (entry) => entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/"))) === directoryPath,
-  );
-}
-
-export function useDirectoryEntries(
-  environmentId: EnvironmentId,
-  cwd: string,
-  initialDirectories?: ReadonlyArray<string>,
-) {
+export function useDirectoryEntries(environmentId: EnvironmentId, cwd: string) {
   const m = useMessages();
-  const initialSeed = useRef<Map<string, readonly ProjectEntry[]> | null>(null);
-  if (initialSeed.current === null) {
-    const seeded = new Map<string, readonly ProjectEntry[]>();
-    const paths = ["", ...(initialDirectories ?? [])];
-    for (const dir of paths) {
-      const cached = readCachedDirectoryEntries(environmentId, cwd, dir);
-      if (cached !== null) seeded.set(dir, cached);
-    }
-    initialSeed.current = seeded;
-  }
-  const hasSeededRoot = initialSeed.current.has("");
-  const [directories, setDirectories] = useState(
-    () => new Map<string, readonly ProjectEntry[]>(initialSeed.current ?? undefined),
-  );
+  const [directories, setDirectories] = useState(new Map<string, readonly ProjectEntry[]>());
   const [errors, setErrors] = useState(new Map<string, string>());
-  const [pending, setPending] = useState(hasSeededRoot ? 0 : 1);
-  const [loadingDirectories, setLoadingDirectories] = useState<ReadonlySet<string>>(() =>
-    hasSeededRoot ? new Set() : new Set([""]),
+  const [pending, setPending] = useState(1);
+  const [loadingDirectories, setLoadingDirectories] = useState<ReadonlySet<string>>(
+    () => new Set([""]),
   );
   // Source of truth for `directories`, so a listing can purge folders it no longer holds.
-  const listings = useRef(
-    new Map<string, readonly ProjectEntry[]>(initialSeed.current ?? undefined),
-  );
+  const listings = useRef(new Map<string, readonly ProjectEntry[]>());
   const requests = useRef(new Map<string, Promise<void>>());
   const detachedRequests = useRef(new Map<string, Promise<void>>());
   const followUpRefreshes = useRef(new Map<string, Promise<void>>());
   const loaded = useRef(new Set<string>());
-  const requested = useRef(new Set<string>(initialSeed.current.keys()));
-  const prefetchedDirs = useRef(new Set<string>());
+  const requested = useRef(new Set<string>());
   // Listed folders a refresh has not read again yet. `revalidate` reads one once it is on screen.
   const stale = useRef(new Set<string>());
   const active = useRef(true);
@@ -213,9 +176,7 @@ export function useDirectoryEntries(
       }
       return followUp;
     }
-    if (!refresh && loaded.current.has(directoryPath)) {
-      return Promise.resolve();
-    }
+    if (!refresh && loaded.current.has(directoryPath)) return Promise.resolve();
     setPending((count) => count + 1);
     if (!refresh) setLoadingDirectories((previous) => new Set(previous).add(directoryPath));
     return startRequest(directoryPath, refresh);
@@ -224,14 +185,11 @@ export function useDirectoryEntries(
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts the root directory read on mount and marks the hook inactive so late reads are ignored
   useEffect(() => {
     active.current = true;
-    if (!requests.current.has("") && !loaded.current.has("")) {
-      if (hasSeededRoot) setPending((count) => count + 1);
-      void startRequest("", hasSeededRoot);
-    }
+    if (!requests.current.has("") && !loaded.current.has("")) void startRequest("", false);
     return () => {
       active.current = false;
     };
-  }, [cwd, environmentId, hasSeededRoot, initialDirectories, startRequest]);
+  }, [startRequest]);
 
   // A folder read fails at once while its environment is unreachable; read it again once a new
   // session is up rather than leaving the error until someone retries by hand.
@@ -260,7 +218,6 @@ export function useDirectoryEntries(
   // Every other listed folder waits for `revalidate`, so a refresh costs what is on screen.
   const refresh = () => {
     if (!active.current) return;
-    prefetchedDirs.current.clear();
     for (const path of requested.current) if (path !== "") stale.current.add(path);
     void load("", true);
     for (const path of errors.keys()) revalidate(path);

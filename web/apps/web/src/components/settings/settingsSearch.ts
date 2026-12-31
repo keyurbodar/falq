@@ -1,17 +1,17 @@
 import { HOSTED_APP_CHANNEL } from "~/branding";
 import { isElectron } from "~/env";
 import { isMacPlatform, isWindowsPlatform, normalizeSearchText } from "~/lib/utils";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { STATIC_KEYBINDING_COMMANDS, type KeybindingCommand } from "@falq/contracts/keybindings";
-import { hiddenSettingsTitle } from "@falq/client-runtime/hidden-settings";
-import { languageSearchTerms } from "@falq/client-runtime/locales";
-import type { EnvironmentConnectionPhase } from "@falq/client-runtime/connection";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { STATIC_KEYBINDING_COMMANDS, type KeybindingCommand } from "@t3tools/contracts/keybindings";
+import { hiddenSettingsTitle } from "@t3tools/client-runtime/hidden-settings";
+import { languageSearchTerms } from "@t3tools/client-runtime/locales";
+import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import {
   sourceControlClients,
   type SourceControlDefinition,
   sourceControlProviderName,
-} from "@falq/client-runtime/source-control-clients";
-import { DEFAULT_KEYBINDINGS } from "@falq/shared/keybindings";
+} from "@t3tools/client-runtime/source-control-clients";
+import { DEFAULT_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import * as Schema from "effect/Schema";
 import { mSource, msg, useMessages, type Msg } from "gt-react";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";

@@ -6,10 +6,10 @@ import {
   isTailscaleHttpsEndpoint,
   resolveCurrentOriginPairingUrl,
   selectPairingEndpoint,
-} from "@falq/client-runtime/environment-access";
-import { errorDisplayMessage, thrownErrorMessage } from "@falq/client-runtime/errors";
+} from "@t3tools/client-runtime/environment-access";
+import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
-import { managedCapabilityDenial } from "@falq/client-runtime/contract-labels";
+import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { SessionPermissions } from "./SessionPermissions";
 import { Navigate, useLocation, useNavigate } from "@tanstack/react-router";
 import { ChevronRightIcon, EllipsisIcon, PencilIcon, PinIcon, PinOffIcon } from "lucide-react";
@@ -23,18 +23,18 @@ import {
   AuthRelayReadScope,
   AuthRelayWriteScope,
   type AuthPairingCredentialResult,
-} from "@falq/contracts/auth";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { DesktopServerExposureState, DesktopWslState } from "@falq/contracts/ipc";
-import { allowsPreviewTunnel, isManagedSettingPath } from "@falq/contracts/managedPolicy";
-import type { AdvertisedEndpoint } from "@falq/contracts/remoteAccess";
-import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
-import { orderPinnedEnvironmentsFirst } from "@falq/client-runtime/state/presentation";
+} from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { DesktopServerExposureState, DesktopWslState } from "@t3tools/contracts/ipc";
+import { allowsPreviewTunnel, isManagedSettingPath } from "@t3tools/contracts/managedPolicy";
+import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+import { orderPinnedEnvironmentsFirst } from "@t3tools/client-runtime/state/presentation";
 import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 
 import { isPinnedSectionBoundary } from "../../hooks/useEnvironmentPin";

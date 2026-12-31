@@ -1,5 +1,5 @@
 import { applyThreadPullRequestLinkUpdate } from "../threadPullRequests.ts";
-import type { MessageId, PlanId, TurnItemId } from "@falq/contracts/baseSchemas";
+import type { MessageId, PlanId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
   applyOrchestrationV2ThreadVisit,
   isQueuedProviderThreadPlaceholder,
@@ -8,18 +8,18 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadTextDelta,
   type OrchestrationV2TurnItem,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import type * as DateTime from "effect/DateTime";
 import {
   restoreSubagentBodies,
   restoreTurnItemBodies,
   type DedupedBodySource,
-} from "@falq/shared/orchestrationV2DedupedBodies";
+} from "@t3tools/shared/orchestrationV2DedupedBodies";
 import {
   createOrchestrationV2TurnItemVisibility,
   isOrchestrationV2TurnItemVisible,
   withPreviousProviderTurnUsage,
-} from "@falq/shared/orchestrationV2Timeline";
+} from "@t3tools/shared/orchestrationV2Timeline";
 
 export type ApplyOrchestrationV2ProjectionEventOptions = {
   readonly partialTimeline?: boolean;

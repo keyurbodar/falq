@@ -1,8 +1,8 @@
 /* oxlint-disable shadcn/no-unknown-classes -- The chapters own their palette */
 
-import type { WrappedFamily } from "@falq/contracts/wrapped";
-import type { WrappedMachine } from "@falq/shared/wrappedMachines";
-import { startedCurve, type WrappedReport, type WrappedTrend } from "@falq/shared/wrappedReport";
+import type { WrappedFamily } from "@t3tools/contracts/wrapped";
+import type { WrappedMachine } from "@t3tools/shared/wrappedMachines";
+import { startedCurve, type WrappedReport, type WrappedTrend } from "@t3tools/shared/wrappedReport";
 import { Num, part, Plural, plural, T, useGT, useLocale, Var } from "gt-react";
 import {
   type CSSProperties,

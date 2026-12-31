@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vite-plus/test";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { DEFAULT_READ_ALOUD_SETTINGS } from "@falq/contracts/readAloud";
-import { readAloudTapAtShown } from "@falq/shared/read-aloud";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_READ_ALOUD_SETTINGS } from "@t3tools/contracts/readAloud";
+import { readAloudTapAtShown } from "@t3tools/shared/read-aloud";
 import {
   appleSystemSpeechRate,
   createReadAloudController,
@@ -82,6 +82,9 @@ it("keeps the newest reply playing when an older reply's math finishes loading",
   try {
     math.resolve((tex) => tex);
     await first;
+    const leaving = controller.start("1", "First formula: $x$.", settings);
+    controller.stopMatching((id) => id === "1");
+    await leaving;
     expect(controller.getSnapshot()).toMatchObject({ id: "2", status: "playing" });
     expect(heard).toEqual(["Second reply."]);
   } finally {

@@ -1,6 +1,6 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ServerProvider } from "@falq/contracts/server";
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   type ListTextGeneratorModelsInput,
   type ListTextGeneratorModelsResult,
@@ -9,9 +9,9 @@ import {
   type TextGeneratorKind,
   type TextGeneratorModel,
   type TextGeneratorUpdate,
-} from "@falq/contracts/settings";
-import { foldSearchText } from "@falq/shared/path";
-import { parseUrl } from "@falq/shared/url";
+} from "@t3tools/contracts/settings";
+import { foldSearchText } from "@t3tools/shared/path";
+import { parseUrl } from "@t3tools/shared/url";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

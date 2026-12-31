@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   EnvironmentTheme,
   ServerConfig,
@@ -6,17 +6,17 @@ import type {
   ServerLifecycleLegacyThreadMigrationPayload,
   ServerLifecycleWelcomePayload,
   ServerProvider,
-} from "@falq/contracts/server";
-import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@falq/contracts/settings";
+} from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import {
   AVAILABLE_CONNECTION_STATE,
   presentConnectionState,
   type EnvironmentPresentation,
-} from "@falq/client-runtime/connection";
-import { createServerEnvironmentAtoms } from "@falq/client-runtime/state/server";
-import { createOutdatedServerUpdateCommand } from "@falq/client-runtime/state/outdatedServerUpdate";
-import { createEnvironmentServerConfigsAtom } from "@falq/client-runtime/state/shell";
-import { mergeWithDefaultKeybindings } from "@falq/shared/keybindings";
+} from "@t3tools/client-runtime/connection";
+import { createServerEnvironmentAtoms } from "@t3tools/client-runtime/state/server";
+import { createOutdatedServerUpdateCommand } from "@t3tools/client-runtime/state/outdatedServerUpdate";
+import { createEnvironmentServerConfigsAtom } from "@t3tools/client-runtime/state/shell";
+import { mergeWithDefaultKeybindings } from "@t3tools/shared/keybindings";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -31,7 +31,7 @@ import { reuseProvidersIgnoringCheckedAt } from "./serverProviders.logic";
 import {
   type ProviderUpdateCandidate,
   uncheckedProviderNames,
-} from "@falq/client-runtime/provider-update-all";
+} from "@t3tools/client-runtime/provider-update-all";
 import { reuseProviderUpdateCandidates } from "../components/ProviderUpdateLaunchNotification.logic";
 
 export const serverEnvironment = createServerEnvironmentAtoms(connectionAtomRuntime, {

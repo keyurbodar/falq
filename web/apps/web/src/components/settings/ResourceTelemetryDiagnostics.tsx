@@ -1,9 +1,9 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import { isStaleProcessSignalMessage } from "@falq/client-runtime/process-signal";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { isStaleProcessSignalMessage } from "@t3tools/client-runtime/process-signal";
 import { ProcessSignalActions } from "./ProcessSignalActions";
-import { AuthEnvironmentMaintainScope } from "@falq/contracts/auth";
-import type { BackgroundBooleanState } from "@falq/contracts/background";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { AuthEnvironmentMaintainScope } from "@t3tools/contracts/auth";
+import type { BackgroundBooleanState } from "@t3tools/contracts/background";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   ResourceAttributionEntry,
   ResourceTelemetryAggregate,
@@ -14,8 +14,8 @@ import type {
   ResourceTelemetryProcessSummary,
   ResourceTelemetrySourceHealth,
   ResourceTelemetrySourceStatus,
-} from "@falq/contracts/resourceTelemetry";
-import type { ServerProcessSignal } from "@falq/contracts/server";
+} from "@t3tools/contracts/resourceTelemetry";
+import type { ServerProcessSignal } from "@t3tools/contracts/server";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
   ActivityIcon,
@@ -36,7 +36,7 @@ import { useContext, useRef, useState, type ReactNode } from "react";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import { mSource, msg, T, useGT, useMessages, Var, plural, part } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 

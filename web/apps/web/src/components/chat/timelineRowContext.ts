@@ -1,7 +1,7 @@
-import type { ProviderMentionSkill } from "@falq/client-runtime/providerSkills";
+import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
-import type { SideThreadOpenIntent } from "@falq/client-runtime/side-thread";
-import type { ThreadRunSummary } from "@falq/client-runtime/state/models";
+import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
+import type { ThreadRunSummary } from "@t3tools/client-runtime/state/models";
 import {
   type RuntimeRequestId,
   type EnvironmentId,
@@ -10,27 +10,27 @@ import {
   type RunId,
   type TurnItemId,
   ThreadId,
-} from "@falq/contracts/baseSchemas";
-import type { AssistantCitation } from "@falq/contracts/assistantCitations";
-import type { ResponseContextRecord } from "@falq/contracts/composerContext";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import type { OrchestrationV2TurnItem } from "@falq/contracts/orchestrationV2";
-import type { ProviderApprovalDecision } from "@falq/contracts/providerPolicy";
-import type { WorktreeSetupSnapshot } from "@falq/contracts/worktreeSetup";
+} from "@t3tools/contracts/baseSchemas";
+import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
+import type { ResponseContextRecord } from "@t3tools/contracts/composerContext";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
+import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
 import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import type * as Atom from "effect/reactivity/Atom";
-import type { CommandOutputView } from "@falq/client-runtime/state/command-output";
-import type { WorkflowOpening } from "@falq/client-runtime/state/subagentRuntime";
+import type { CommandOutputView } from "@t3tools/client-runtime/state/command-output";
+import type { WorkflowOpening } from "@t3tools/client-runtime/state/subagentRuntime";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import { createContext, type MouseEvent, type ReactNode } from "react";
 import { type LegendListRef } from "@legendapp/list/react";
-import type { CodexArtifactTemplate } from "@falq/shared/codexArtifactTemplates";
+import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
 import type { PendingApproval } from "../../session-logic";
 import { type ChatFileAttachment } from "../../types";
 import { type ExpandedImageItem, ExpandedImagePreview } from "./ExpandedImagePreview";
 import { type AssistantCitationTarget } from "./AssistantCitationSource";
 import { type MessagesTimelineRow, type WorkGroupScrollAnchor } from "./MessagesTimeline.logic";
-import { type TimestampFormat } from "@falq/contracts/settings";
+import { type TimestampFormat } from "@t3tools/contracts/settings";
 import type { TurnItemDetailSource } from "../../state/queries";
 import { type HandoffTimelineRun } from "./V2LifecycleRow";
 
@@ -135,6 +135,9 @@ export interface TimelineRowActivityState {
 export const TimelineRowCtx = createContext<TimelineRowSharedState>(null!);
 
 export const TimelineRowActivityCtx = createContext<TimelineRowActivityState>(null!);
+
+/** Rows, and entries of expanded tool groups, that the current text selection covers. */
+export const SelectedTimelineRowIdsCtx = createContext<ReadonlyArray<string>>([]);
 
 export interface WorkGroupViewState {
   scrollPositions: Map<string, WorkGroupScrollAnchor>;

@@ -72,7 +72,6 @@ export type ThreadHistoryAutoLoadState =
   | {
       readonly phase: "paused-error";
       readonly lastScroll: ThreadHistoryScrollSample | null;
-      readonly pausedAtMs?: number | undefined;
     };
 
 export type ThreadHistoryAutoLoadEvent =
@@ -117,7 +116,6 @@ const THREAD_HISTORY_VELOCITY_LOOKAHEAD_SECONDS = 0.6;
 export const THREAD_HISTORY_MAX_CONSECUTIVE_AUTO_LOADS = 4;
 export const THREAD_HISTORY_LOAD_START_TIMEOUT_MS = 1_500;
 export const THREAD_HISTORY_SETTLE_TIMEOUT_MS = 500;
-export const THREAD_HISTORY_ERROR_RETRY_COOLDOWN_MS = 5_000;
 
 const MAX_TRACKED_VELOCITY_PX_PER_SEC = 8_000;
 const VELOCITY_RESET_GAP_MS = 400;
@@ -325,34 +323,7 @@ export function transitionThreadHistoryAutoLoad(
       : event.type === "scroll" || event.type === "layout-settled"
         ? makeStillSample(viewport)
         : state.lastScroll;
-    if (
-      state.phase === "paused-error" &&
-      event.type === "intent-up" &&
-      state.pausedAtMs !== undefined &&
-      viewport.timestampMs - state.pausedAtMs >= THREAD_HISTORY_ERROR_RETRY_COOLDOWN_MS
-    ) {
-      return {
-        state: {
-          phase: "requesting",
-          target: { kind: "top" },
-          direction: "up",
-          continueDirection: null,
-          consecutiveLoads: 1,
-          boundarySignature: threadHistoryAutoLoadSignature(boundary),
-          startedAtMs: viewport.timestampMs,
-          lastScroll: sample,
-        },
-        effect: { type: "load", target: { kind: "top" } },
-      };
-    }
-    return {
-      state: {
-        phase: "paused-error",
-        lastScroll: sample,
-        pausedAtMs: state.phase === "paused-error" ? state.pausedAtMs : viewport.timestampMs,
-      },
-      effect: null,
-    };
+    return { state: { phase: "paused-error", lastScroll: sample }, effect: null };
   }
 
   if (state.phase === "paused-error") {

@@ -3,17 +3,20 @@ import {
   canEditPullRequestMaintainerEdits,
   maintainerEditsChoiceInForce,
   type MaintainerEditsChoice,
-} from "@falq/client-runtime/pull-request-editing";
-import type { ChangeRequestTerminology } from "@falq/client-runtime/source-control-clients";
-import { squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+} from "@t3tools/client-runtime/pull-request-editing";
+import {
+  changeRequestSigil,
+  type ChangeRequestTerminology,
+} from "@t3tools/client-runtime/source-control-clients";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
   PullRequestAction,
   PullRequestDetail,
   PullRequestMergeMethod,
   PullRequestRef,
-} from "@falq/contracts/pullRequest";
+} from "@t3tools/contracts/pullRequest";
 import {
   ArrowUpRightIcon,
   BookOpenIcon,
@@ -114,6 +117,7 @@ export function PullRequestActionsMenu({
   pullRequestKey: string;
   detail: Pick<
     PullRequestDetail,
+    | "provider"
     | "url"
     | "state"
     | "isDraft"
@@ -494,7 +498,7 @@ export function PullRequestActionsMenu({
         <MenuItem
           onClick={() =>
             copyReference(
-              `#${reference.number}`,
+              `${changeRequestSigil(detail.provider)}${reference.number}`,
               resolve(
                 msg`Failed to copy ${select(
                   { term: changeRequestTermKind(terminology) },

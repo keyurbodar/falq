@@ -1,31 +1,31 @@
-import { ScheduledTaskId } from "@falq/contracts/baseSchemas";
-import type { ChatAttachment, ChatFileAttachment } from "@falq/contracts/chatAttachment";
+import { ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
+import type { ChatAttachment, ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
 import type {
   ComposerContextRecord,
   GuestMessageAttribution,
   OrchestrationMessageContext,
   ReviewCommentContextRecord,
-} from "@falq/contracts/composerContext";
+} from "@t3tools/contracts/composerContext";
 import type {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
   OrchestrationV2IdleCompaction,
   OrchestrationV2TurnItem,
   OrchestrationV2UserMessageInputIntent,
-} from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/orchestrationV2";
 import {
   collectComposerContextReferences,
   isAttachmentOnlyBootstrapPrompt,
   replaceComposerContextReferences,
-} from "@falq/shared/composerContextReferences";
-import { filePreviewKind } from "@falq/shared/filePreview";
-import { imageMimeType } from "@falq/shared/image";
-import { isFileQuoteReviewComment } from "@falq/shared/reviewCommentFormat";
-import { voiceMessageDuration } from "@falq/shared/speech";
-import { videoMimeType } from "@falq/shared/video";
+} from "@t3tools/shared/composerContextReferences";
+import { filePreviewKind } from "@t3tools/shared/filePreview";
+import { imageMimeType } from "@t3tools/shared/image";
+import { isFileQuoteReviewComment } from "@t3tools/shared/reviewCommentFormat";
+import { voiceMessageDuration } from "@t3tools/shared/speech";
+import { videoMimeType } from "@t3tools/shared/video";
 import { msg } from "gt-i18n";
 
-/** The working row while Falq's own compaction runs. */
+/** The working row while T3 Code's own compaction runs. */
 export const IDLE_COMPACTING_LABELS = {
   beforeCacheExpires: msg("Compacting before the cache expires…"),
   onReturn: msg("Compacting…"),
@@ -38,6 +38,8 @@ export const IDLE_COMPACTION_TITLES = {
 } satisfies Record<OrchestrationV2IdleCompaction, string>;
 
 const LEGACY_AUTOMATION_PREFIX = /^\[Triggered by schedule task: [^\r\n]+\]\r?\n\r?\n/;
+/** A message that moved here with its thread; see `importedMessageEvents` on the server. */
+const MOVED_MESSAGE_ID = /^thread:import:[0-9a-f]+:\d+$/;
 const LEGACY_AUTOMATION_MESSAGE_ID = /^scheduled-task-message:(.+):\d+:(?:scheduled|manual)$/;
 
 /** A recording shown as a player already has a visible attachment. Hide its inline file reference. */
@@ -169,7 +171,10 @@ export function resolveUserMessagePresentation(message: {
     return {
       text: message.text,
       attribution: "automation",
-      scheduledTaskId: message.scheduledTaskId,
+      // The task stayed on the other machine, so there is none here to look up or open.
+      scheduledTaskId: MOVED_MESSAGE_ID.test(message.id ?? "")
+        ? undefined
+        : message.scheduledTaskId,
     };
   }
   const legacyPrefix = LEGACY_AUTOMATION_PREFIX.exec(message.text);

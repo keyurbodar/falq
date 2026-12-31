@@ -3,23 +3,23 @@ import {
   pullRequestAnchorMatchesUrl,
   pullRequestLinkCommit,
   resolvePullRequestReviewAnchor,
-} from "@falq/shared/pullRequestAnchor";
-import { stripInlineContextReferences } from "@falq/client-runtime/composer-editor/inline-context-references";
+} from "@t3tools/shared/pullRequestAnchor";
+import { stripInlineContextReferences } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import type { PullRequestDetailTab } from "~/rightPanelStore";
 import type { Nodes } from "hast";
-import { GITHUB_ALERT_MARKER } from "@falq/shared/markdownGithubAlerts";
-import { scriptNumber } from "@falq/shared/scriptNumber";
-import { graphemeCutIndex, trimCutPrefix } from "@falq/shared/String";
-import { expandGithubEmojiAliases } from "@falq/client-runtime/pull-request-markdown";
-import { pullRequestReviewerEntries } from "@falq/client-runtime/pull-request-reviewers";
-import { matchesPullRequestCommentFilter } from "@falq/client-runtime/pull-request-activity-filter";
-import type { GuideDiffFocus } from "@falq/client-runtime/review-guide-tour";
-import { orderByTime } from "@falq/client-runtime/time-order";
+import { GITHUB_ALERT_MARKER } from "@t3tools/shared/markdownGithubAlerts";
+import { scriptNumber } from "@t3tools/shared/scriptNumber";
+import { graphemeCutIndex, trimCutPrefix } from "@t3tools/shared/String";
+import { expandGithubEmojiAliases } from "@t3tools/client-runtime/pull-request-markdown";
+import { pullRequestReviewerEntries } from "@t3tools/client-runtime/pull-request-reviewers";
+import { matchesPullRequestCommentFilter } from "@t3tools/client-runtime/pull-request-activity-filter";
+import type { GuideDiffFocus } from "@t3tools/client-runtime/review-guide-tour";
+import { orderByTime } from "@t3tools/client-runtime/time-order";
 import {
   allowedPullRequestUpdateMethods,
   canPerformPullRequestAction,
   type PullRequestActionSubject,
-} from "@falq/client-runtime/pull-request-actions";
+} from "@t3tools/client-runtime/pull-request-actions";
 
 import {
   isEscapedAlertQuote,
@@ -32,15 +32,15 @@ import { markdownProseDirection, type TextDirection } from "~/textDirection";
 import {
   sourceControlClients,
   type ChangeRequestTerminology,
-} from "@falq/client-runtime/source-control-clients";
+} from "@t3tools/client-runtime/source-control-clients";
 import * as Schema from "effect/Schema";
 import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import {
   COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS,
   type PullRequestContextMetadata,
-} from "@falq/contracts/composerContext";
-import type { RepositoryIdentity } from "@falq/contracts/environment";
-import { GitCommandError, type VcsRef } from "@falq/contracts/git";
+} from "@t3tools/contracts/composerContext";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import { GitCommandError, type VcsRef } from "@t3tools/contracts/git";
 import {
   PullRequestDetail,
   PullRequestOperationError,
@@ -60,17 +60,17 @@ import {
   type PullRequestReviewThread,
   type PullRequestState,
   type PullRequestUpdateMethod,
-} from "@falq/contracts/pullRequest";
-import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
+} from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
-} from "@falq/contracts/threadPullRequest";
+} from "@t3tools/contracts/threadPullRequest";
 import {
   resolveThreadCurrentPullRequestLink,
   threadPullRequestKeysEqual,
   visibleThreadPullRequests,
-} from "@falq/client-runtime/thread-pull-requests";
+} from "@t3tools/client-runtime/thread-pull-requests";
 
 import { type M, mSource, msg, select } from "gt-react";
 

@@ -1,9 +1,9 @@
-import { canonicalJsonDigest } from "@falq/contracts/canonicalDigest";
+import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
 import {
   MAX_KEYBINDINGS_COUNT,
   type KeybindingRule,
   type ResolvedKeybindingsConfig,
-} from "@falq/contracts/keybindings";
+} from "@t3tools/contracts/keybindings";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

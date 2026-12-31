@@ -10,14 +10,14 @@ import {
   reconcileEnvironmentDraft,
   seedEnvironmentDraft,
   withEnvironmentRowSecret,
-} from "@falq/client-runtime/provider-environment-variables";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderInstanceEnvironmentVariable } from "@falq/contracts/providerInstance";
-import type { ProviderSignInKey } from "@falq/provider-core/client";
+} from "@t3tools/client-runtime/provider-environment-variables";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceEnvironmentVariable } from "@t3tools/contracts/providerInstance";
+import type { ProviderSignInKey } from "@t3tools/provider-core/client";
 import { LockIcon, LockOpenIcon, PlusIcon, XIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { T, useGT, useMessages } from "gt-react";
-import type { SecretReference } from "@falq/contracts/secretReference";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";

@@ -6,15 +6,15 @@ import {
   type EnvironmentId as EnvironmentIdType,
   type ThreadId,
   type ProjectId,
-} from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/baseSchemas";
 import {
   GitActionProgressPhase,
   GitStackedAction,
   type GitActionProgressEvent,
   type GitRunStackedActionInput,
   type GitRunStackedActionResult,
-} from "@falq/contracts/git";
-import { WS_METHODS } from "@falq/contracts/rpc";
+} from "@t3tools/contracts/git";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

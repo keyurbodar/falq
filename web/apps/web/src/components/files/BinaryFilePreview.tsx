@@ -19,7 +19,6 @@ export function BinaryFilePreview(props: {
     <BinaryViewer
       key={JSON.stringify([props.src, allowLargeFile])}
       {...props}
-      kind={props.kind === "sqlite" ? "binary" : props.kind}
       allowLargeFile={allowLargeFile}
       onLoadAnyway={() => setLoadAnyway(true)}
     />

@@ -1,6 +1,6 @@
-import type { AuthMcpClientAccess } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { PeerLinkCreateInput } from "@falq/contracts/peerLink";
+import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PeerLinkCreateInput } from "@t3tools/contracts/peerLink";
 import { mSource, msg, part, plural, type M } from "gt-i18n";
 
 import { linkBatchFailureLabel, linkFailure } from "./linkBatch.ts";

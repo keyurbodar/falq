@@ -144,7 +144,7 @@ export interface AgentScopeCommand {
   readonly env?: Readonly<Record<string, string>> | undefined;
 }
 
-export const AgentScope = Context.Reference<AgentScopeShape>("@falq/shared/AgentScope", {
+export const AgentScope = Context.Reference<AgentScopeShape>("@t3tools/shared/AgentScope", {
   defaultValue: () => ({
     wrap: ({ command, args }) => Effect.succeed({ command, args }),
     oomKilled: () => Effect.succeed(false),
@@ -157,7 +157,7 @@ export const AgentScope = Context.Reference<AgentScopeShape>("@falq/shared/Agent
 });
 
 export const AgentScopeThreadId = Context.Reference<string | undefined>(
-  "@falq/shared/AgentScope/ThreadId",
+  "@t3tools/shared/AgentScope/ThreadId",
   { defaultValue: () => undefined },
 );
 

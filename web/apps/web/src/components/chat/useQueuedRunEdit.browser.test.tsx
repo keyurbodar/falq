@@ -1,28 +1,28 @@
-import type { ThreadStructure } from "@falq/client-runtime/state/shell";
-import { scopedThreadKey } from "@falq/client-runtime/environment";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
   MessageId,
   RunId,
   ThreadId,
   TurnItemId,
-} from "@falq/contracts/baseSchemas";
-import { ChatAttachmentId } from "@falq/contracts/chatAttachment";
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
 import {
   ComposerContextId,
   type ElementContextRecord,
   type PreviewAnnotationContextRecord,
   type ReviewCommentContextRecord,
   type TerminalContextRecord,
-} from "@falq/contracts/composerContext";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
-import { ProviderInstanceId } from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/composerContext";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { useImperativeHandle, useLayoutEffect, useRef, type RefObject } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   threadContextRecord,
-} from "@falq/shared/composerContextReferences";
+} from "@t3tools/shared/composerContextReferences";
 import { toastManager } from "../ui/toast";
 
 import { act, render } from "../../../test/render";
@@ -32,7 +32,7 @@ import {
   useComposerThreadDraft,
   type ComposerThreadTarget,
 } from "../../composerDraftStore";
-import { formatInlineContextReference } from "@falq/client-runtime/composer-editor/inline-context-references";
+import { formatInlineContextReference } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import {
   previewAnnotationContextId,
   responseContextRecord,
@@ -714,6 +714,25 @@ describe("useQueuedRunEdit", () => {
         }),
       }),
     );
+  });
+
+  it("keeps a changed edit when another queued message asks to be edited", async () => {
+    const { hook } = setup();
+    await using _screen = await render(view(THREAD_A, "queued", hook));
+    await beginChangedEdit(hook);
+    const { draftTarget } = requireHook(hook);
+
+    await act(() =>
+      requireHook(hook).beginEdit({
+        runId: RUN_2,
+        messageId: MessageId.make("message-2"),
+        text: "second",
+        attachments: [],
+      }),
+    );
+
+    expect(requireHook(hook).editingRunId).toBe(RUN);
+    expect(promptOf(draftTarget)).toBe("changed");
   });
 
   it("keeps an open edit when the user leaves the thread and comes back", async () => {

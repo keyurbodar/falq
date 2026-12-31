@@ -1,7 +1,7 @@
 import type {
   PullRequestReaction,
   PullRequestReactionContent,
-} from "@falq/contracts/pullRequest";
+} from "@t3tools/contracts/pullRequest";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

@@ -1,37 +1,37 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
-import { AuthProvidersManageScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   ChatGptHandoffInput,
   ChatGptTransferredProfile,
-} from "@falq/contracts/providerSetup";
-import type { ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/contracts/providerSetup";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/state/runtime";
 import {
   isProviderInstallActive,
   managedCodexStatus,
   managedCodexUpdateAvailable,
-} from "@falq/client-runtime/provider-install";
+} from "@t3tools/client-runtime/provider-install";
 import {
   CHATGPT_METHOD,
   chatGptSignInHint,
   chatGptSignOutWarning,
   OTHER_CHATGPT_ACCOUNT_METHOD,
   savedChatGptAccounts,
-} from "@falq/client-runtime/chatgpt-accounts";
-import { isProviderSignInActive, providerNames } from "@falq/client-runtime/provider-sign-in";
-import { providerVersionState } from "@falq/client-runtime/provider-update";
-import { codexAuthHandoffUrl } from "@falq/shared/codexAuthHandoff";
-import { providerAuthReturnUrl } from "@falq/shared/providerAuthReturnUrl";
+} from "@t3tools/client-runtime/chatgpt-accounts";
+import { isProviderSignInActive, providerNames } from "@t3tools/client-runtime/provider-sign-in";
+import { providerVersionState } from "@t3tools/client-runtime/provider-update";
+import { codexAuthHandoffUrl } from "@t3tools/shared/codexAuthHandoff";
+import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
 import { ChevronRightIcon, ExternalLinkIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { T, useGT, useMessages } from "gt-react";

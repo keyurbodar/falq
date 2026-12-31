@@ -1,5 +1,5 @@
-import { AuthSettingsWriteScope } from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   asksAfterPrompts,
   GITHUB_STAR_PROMPT_DISMISSED_KEY,
@@ -11,8 +11,8 @@ import {
   isWaitingForServerSettings,
   starPromptServersToStamp,
   type StarPromptServer,
-} from "@falq/client-runtime/github-star-prompt";
-import { runAtomCommand } from "@falq/client-runtime/state/runtime";
+} from "@t3tools/client-runtime/github-star-prompt";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";

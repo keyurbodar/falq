@@ -1,9 +1,9 @@
 import type {
   ProviderInstanceConfig,
   ProviderInstanceEnvironmentVariable,
-} from "@falq/contracts/providerInstance";
-import type { SecretReference } from "@falq/contracts/secretReference";
-import { isSecretReference } from "@falq/contracts/settingsSecretValue";
+} from "@t3tools/contracts/providerInstance";
+import type { SecretReference } from "@t3tools/contracts/secretReference";
+import { isSecretReference } from "@t3tools/contracts/settingsSecretValue";
 import { mSource, msg, type M } from "gt-i18n";
 
 import {

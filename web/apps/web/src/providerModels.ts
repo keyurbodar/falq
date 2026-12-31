@@ -2,14 +2,14 @@ import {
   DEFAULT_MODEL,
   DEFAULT_MODEL_BY_PROVIDER,
   type ModelCapabilities,
-} from "@falq/contracts/model";
+} from "@t3tools/contracts/model";
 import {
   defaultInstanceIdForDriver,
   ProviderDriverKind,
   type ProviderInstanceId,
-} from "@falq/contracts/providerInstance";
-import type { ServerProvider, ServerProviderModel } from "@falq/contracts/server";
-import { createModelCapabilities, resolveSelectableModel } from "@falq/shared/model";
+} from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
+import { createModelCapabilities, resolveSelectableModel } from "@t3tools/shared/model";
 
 const EMPTY_CAPABILITIES: ModelCapabilities = createModelCapabilities({
   optionDescriptors: [],

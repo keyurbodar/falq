@@ -1,12 +1,12 @@
 import {
   type AddProjectRemoteSource,
   type NewProjectPublishTarget,
-} from "@falq/client-runtime/operations/projects";
+} from "@t3tools/client-runtime/operations/projects";
 import {
   sourceControlClients,
   sourceControlProviderName,
-} from "@falq/client-runtime/source-control-clients";
-import type { SourceControlProviderKind } from "@falq/contracts/sourceControl";
+} from "@t3tools/client-runtime/source-control-clients";
+import type { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { FolderGit2Icon, LinkIcon } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { T, useGT } from "gt-react";

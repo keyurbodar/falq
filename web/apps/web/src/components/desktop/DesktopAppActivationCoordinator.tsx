@@ -1,4 +1,4 @@
-import type { DesktopAppActivationRequest } from "@falq/contracts/desktopAppActivation";
+import type { DesktopAppActivationRequest } from "@t3tools/contracts/desktopAppActivation";
 import { useEffect, useEffectEvent, useRef } from "react";
 
 import { useOpenLocalWorkspace } from "../../hooks/useOpenLocalWorkspace";

@@ -1,9 +1,9 @@
-import { SERVER_EXIT_CODE_MANAGED_POLICY } from "@falq/contracts/desktopBootstrap";
+import { SERVER_EXIT_CODE_MANAGED_POLICY } from "@t3tools/contracts/desktopBootstrap";
 import {
   ManagedPolicyClient,
   ManagedPolicyDocument,
   type ManagedPolicyRemote,
-} from "@falq/contracts/managedPolicy";
+} from "@t3tools/contracts/managedPolicy";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -18,6 +18,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import type * as Redacted from "effect/Redacted";
 import * as Runtime from "effect/Runtime";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -38,7 +39,7 @@ export class ManagedPolicyFileError extends Schema.TaggedError<ManagedPolicyFile
   override readonly [Runtime.errorExitCode] = SERVER_EXIT_CODE_MANAGED_POLICY;
 
   override get message(): string {
-    return `Falq cannot use the managed policy at ${this.path}: ${this.reason}. It will not start until an administrator fixes this.`;
+    return `T3 Code cannot use the managed policy at ${this.path}: ${this.reason}. It will not start until an administrator fixes this.`;
   }
 }
 
@@ -268,7 +269,7 @@ export const resolveRemotePolicy = Effect.fn("resolveRemotePolicy")(function* (
 
 /** Where a configuration profile's managed preferences land on macOS. */
 export const MACOS_MANAGED_PREFERENCES_PATH =
-  "/Library/Managed Preferences/sh.falq.t3code.plist";
+  "/Library/Managed Preferences/com.t3tools.t3code.plist";
 const WINDOWS_POLICY_SUBKEY = "SOFTWARE\\Policies\\T3Tools\\T3Code";
 /**
  * The registry key Group Policy and Intune write to on Windows. It holds either the Group Policy
@@ -348,7 +349,7 @@ export class WindowsRegistry extends Context.Service<
       subkey: string,
     ) => Effect.Effect<RegistryKey | undefined, WindowsRegistryError>;
   }
->()("@falq/shared/managedPolicyFile/WindowsRegistry") {}
+>()("@t3tools/shared/managedPolicyFile/WindowsRegistry") {}
 
 // (HKEY)(LONG)0x80000002, sign-extended to 64 bits.
 const HKEY_LOCAL_MACHINE = -0x7ffffffen;
@@ -373,19 +374,21 @@ class Win32Failure extends Schema.TaggedError<Win32Failure>()("Win32Failure", {
 const isWin32Failure = Schema.is(Win32Failure);
 
 /**
- * Each app passes how it loads ffi-rs: a server single-executable resolves packages on disk only
- * through `require`, and the desktop's CommonJS bundle loads them with `import()`.
+ * Each app passes how it loads ffi-rs. Load it with `require`: `import()` remembers a failure, so a
+ * retry would fail until the app restarts, and a server single-executable resolves packages on disk
+ * only through `require`.
  */
 export const layerWindowsRegistry = (loadFfi: () => Promise<typeof import("ffi-rs")>) =>
   Layer.effect(
     WindowsRegistry,
     Effect.gen(function* () {
       const architecture = yield* HostProcess.Architecture;
+      const supported = architecture === "x64" || architecture === "arm64";
       const loadApi = yield* Effect.cached(
         Effect.tryPromise({
           try: async () => {
             // HKEY_LOCAL_MACHINE, key handles, and the null pointers below are 64-bit.
-            if (architecture !== "x64" && architecture !== "arm64") {
+            if (!supported) {
               throw new Error(`no registry access on ${architecture}`);
             }
             const { DataType, load, open } = await loadFfi();
@@ -434,7 +437,15 @@ export const layerWindowsRegistry = (loadFfi: () => Promise<typeof import("ffi-r
             };
           },
           catch: (cause) => new WindowsRegistryError({ cause }),
-        }),
+        }).pipe(
+          // The app can start while its installer is still writing the ffi-rs binding. A half-written
+          // file exists too, so only loading it tells whether it is ready.
+          Effect.retry({
+            while: () => supported,
+            schedule: Schedule.spaced("250 millis"),
+            times: 40,
+          }),
+        ),
       );
 
       const readKey = (api: Effect.Success<typeof loadApi>, subkey: string) => {
@@ -603,7 +614,7 @@ function windowsPolicyDocument(
     }
     if (Object.hasOwn(WINDOWS_POLICY_GROUPS, value.name)) continue;
     if (!Object.hasOwn(WINDOWS_POLICY_VALUES, value.name)) {
-      return { error: `${value.name} is not a Falq policy value` };
+      return { error: `${value.name} is not a T3 Code policy value` };
     }
     const field = WINDOWS_POLICY_VALUES[value.name as keyof typeof WINDOWS_POLICY_VALUES];
     if (field.type === "boolean") {
@@ -630,7 +641,7 @@ function windowsPolicyDocument(
   if (Object.keys(document).length === 1) return { document: undefined };
   // The schema would name `["organization"]`, which an admin cannot map to a Group Policy setting.
   if (document.organization === undefined) {
-    return { error: "set the Organization policy whenever another Falq policy is set" };
+    return { error: "set the Organization policy whenever another T3 Code policy is set" };
   }
   return { document };
 }
@@ -704,7 +715,7 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
               path,
               reason:
                 cause.code === undefined
-                  ? "this Falq install cannot load its registry reader; reinstall Falq"
+                  ? "this T3 Code install cannot load its registry reader; reinstall T3 Code"
                   : `the registry cannot be read (${cause.message})`,
               cause,
             }),
@@ -737,11 +748,11 @@ const readPlatformPolicy = Effect.fnUntraced(function* (
       const list = Object.keys(WINDOWS_POLICY_LISTS).find(
         (name) => name.toLowerCase() === subkey.toLowerCase(),
       );
-      if (list === undefined) return yield* refuse(`${subkey} is not a Falq policy key`);
+      if (list === undefined) return yield* refuse(`${subkey} is not a T3 Code policy key`);
       const checkboxes = yield* readKey(`${WINDOWS_POLICY_SUBKEY}\\${subkey}`);
       if (checkboxes === undefined) continue;
       if (checkboxes.subkeys.length > 0) {
-        return yield* refuse(`${subkey}\\${checkboxes.subkeys[0]} is not a Falq policy key`);
+        return yield* refuse(`${subkey}\\${checkboxes.subkeys[0]} is not a T3 Code policy key`);
       }
       values.push(...checkboxes.values.map((value) => ({ ...value, key: list })));
     }

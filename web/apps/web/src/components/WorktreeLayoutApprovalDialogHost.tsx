@@ -1,14 +1,10 @@
-import type { WorktreeLayoutCommandKind } from "@falq/contracts/workspaceFolders";
-import { msg, T, useGT, useMessages, Var } from "gt-react";
+import type { WorktreeLayoutCommandKind } from "@t3tools/contracts/workspaceFolders";
+import { msg, T, useMessages, Var } from "gt-react";
 import { useSyncExternalStore } from "react";
 
-import { useNeedsSealedPrompts } from "../plugins/hostOutlets";
-import { useSealedDecision } from "../plugins/sealedHosts";
-import { drawnText } from "../plugins/sealedText";
 import {
   readWorktreeLayoutApprovalState,
   respondToWorktreeLayoutApproval,
-  type WorktreeLayoutApprovalRequest,
   subscribeWorktreeLayoutApprovalHost,
 } from "../worktreeLayoutApproval";
 import {
@@ -37,19 +33,9 @@ export function WorktreeLayoutApprovalDialogHost() {
     readWorktreeLayoutApprovalState,
   );
 
-  const sealed = useNeedsSealedPrompts();
-
   const decline = () => {
     if (request !== null) respondToWorktreeLayoutApproval(request.id, false);
   };
-
-  if (sealed) {
-    return (
-      <DialogWindow open={open} onWindowClosed={decline}>
-        <SealedWorktreeLayoutApproval request={open ? request : null} />
-      </DialogWindow>
-    );
-  }
 
   return (
     <DialogWindow open={open} onWindowClosed={decline}>
@@ -103,37 +89,4 @@ export function WorktreeLayoutApprovalDialogHost() {
       </AlertDialog>
     </DialogWindow>
   );
-}
-
-/** The same question while extensions run, where none of them can hide, restyle or press it. */
-function SealedWorktreeLayoutApproval({
-  request,
-}: {
-  readonly request: WorktreeLayoutApprovalRequest | null;
-}) {
-  const gt = useGT();
-  const m = useMessages();
-  useSealedDecision(
-    request && {
-      id: `worktree-layout:${request.id}`,
-      surface: "security.trust",
-      title: gt`Let this project run its worktree commands?`,
-      description: gt`${{ project: request.projectTitle }} sets up worktree threads with its own commands from t3.json. They run on this environment's machine with your permissions, outside any agent sandbox. You are asked again whenever their text changes.`,
-      detail: request.commands
-        .map(
-          ({ kind, command }) =>
-            `${m(WORKTREE_LAYOUT_COMMAND_LABELS[kind])}:\n${drawnText(command, gt)}`,
-        )
-        .join("\n\n"),
-      actions: [
-        { id: "cancel", label: gt`Cancel` },
-        { id: "approve", label: gt`Approve and continue`, tone: "primary" },
-      ],
-      dismissAction: "cancel",
-    },
-    ({ action }) => {
-      if (request) respondToWorktreeLayoutApproval(request.id, action === "approve");
-    },
-  );
-  return null;
 }

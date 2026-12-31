@@ -13,12 +13,12 @@ import {
   ComposerModelPicker,
   type RuntimeModeOption,
 } from "./ComposerFooterControls";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { RuntimeMode } from "@falq/contracts/providerPolicy";
-import type { ServerProvider } from "@falq/contracts/server";
-import type { EffortDisplay } from "@falq/contracts/settings";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { EffortDisplay } from "@t3tools/contracts/settings";
 import { cn } from "~/lib/utils";
 import { resolveComposerTraitsInput } from "./composerProviderState";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
@@ -66,7 +66,7 @@ export function ComposerControlsBar(props: {
   iconOnlyBlockCount: number;
   showProviderUnavailable: boolean;
   providerSetupInstanceId: ProviderInstanceId | undefined;
-  onOpenProviderSetup: ((instanceId?: ProviderInstanceId) => void) | undefined;
+  onOpenProviderSetup: ChatComposerProps["onOpenProviderSetup"];
   onAddProvider: (() => void) | undefined;
   providerCatalogPending: boolean;
   isSendBusy: boolean;
@@ -249,7 +249,7 @@ export function ComposerControlsBar(props: {
         : {})}
       onOpenChange={modelPickerOpen.setState}
       getModelDisabledReason={getModelDisabledReason}
-      {...(onOpenProviderSetup ? { onOpenProviderSetup } : {})}
+      onOpenProviderSetup={onOpenProviderSetup}
       {...(onAddProvider ? { onAddProvider } : {})}
     />
   );
@@ -259,7 +259,7 @@ export function ComposerControlsBar(props: {
       disabled={!providerSetupInstanceId}
       onClick={() => {
         if (providerSetupInstanceId) {
-          onOpenProviderSetup?.(providerSetupInstanceId);
+          onOpenProviderSetup(providerSetupInstanceId);
         }
       }}
       data-chat-provider-unavailable="true"

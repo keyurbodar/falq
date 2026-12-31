@@ -1,4 +1,4 @@
-import { isJavaScriptReplTool } from "@falq/shared/toolActivity";
+import { isJavaScriptReplTool } from "@t3tools/shared/toolActivity";
 
 import {
   resolveWorkEntryToolPresentation,

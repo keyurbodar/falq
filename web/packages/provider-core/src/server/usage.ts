@@ -1,11 +1,11 @@
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerSettings } from "@falq/contracts/settings";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerSettings } from "@t3tools/contracts/settings";
 import type {
   UsageProviderKind,
   UsageReadError,
   UsageSource,
   UsageTokenTotals,
-} from "@falq/contracts/usage";
+} from "@t3tools/contracts/usage";
 import type * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
 

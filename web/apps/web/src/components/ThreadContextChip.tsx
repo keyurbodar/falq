@@ -1,9 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { selectProjectGroupingSettings } from "@falq/client-runtime/state/project-grouping";
-import { scopeProjectRef } from "@falq/client-runtime/environment";
-import type { EnvironmentThreadShell } from "@falq/client-runtime/state/models";
-import type { ProjectId } from "@falq/contracts/baseSchemas";
-import type { ThreadContextRecord } from "@falq/contracts/composerContext";
+import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadContextRecord } from "@t3tools/contracts/composerContext";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { MessagesSquareIcon } from "lucide-react";
 import { useGT } from "gt-react";

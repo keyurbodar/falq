@@ -1,5 +1,5 @@
-import { scopeThreadRef } from "@falq/client-runtime/environment";
-import { EnvironmentId, RunId, ThreadId } from "@falq/contracts/baseSchemas";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { useClosedViewStore } from "./closedViewStore";

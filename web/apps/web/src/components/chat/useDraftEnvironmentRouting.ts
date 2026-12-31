@@ -1,26 +1,26 @@
 import { useMessages, msg, useGT } from "gt-react";
-import { pastedSecretReferenceFiles } from "@falq/client-runtime/secret-request";
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
+import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import { useLoadBalancedEnvironment } from "../../hooks/useLoadBalancedEnvironment";
 import { useLogicalProjectEnvironments } from "../../hooks/useLogicalProjectEnvironments";
 import { useScratchProject } from "../../hooks/useScratchProject";
 import { useStableCallback } from "../../hooks/useStableCallback";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ThreadContextRecord } from "@falq/contracts/composerContext";
-import type { ScopedProjectRef } from "@falq/contracts/environment";
-import { type ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import { resolveReportedProviderEnabled } from "@falq/contracts/settings";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadContextRecord } from "@t3tools/contracts/composerContext";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import { type ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { resolveReportedProviderEnabled } from "@t3tools/contracts/settings";
 import {
   scopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
-} from "@falq/client-runtime/environment";
+} from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
-import { isTriagePrompt, replaceTriagePlaybookLink } from "@falq/shared/triagePrompt";
+} from "@t3tools/client-runtime/state/runtime";
+import { isTriagePrompt, replaceTriagePlaybookLink } from "@t3tools/shared/triagePrompt";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { shallow } from "zustand/shallow";
@@ -28,7 +28,7 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   deriveLogicalProjectKeyFromSettings,
   selectProjectGroupingSettings,
-} from "@falq/client-runtime/state/project-grouping";
+} from "@t3tools/client-runtime/state/project-grouping";
 import { useComposerDraftStore, DraftId } from "../../composerDraftStore";
 import { type EnvironmentPresentation, useEnvironmentProviders } from "../../state/environments";
 import { currentClientMetadata } from "../../connection/platform";
@@ -43,13 +43,8 @@ import { retargetDraftWorkspace } from "../../lib/retargetDraftWorkspace";
 import { trackPendingWorkspaceDefault } from "../../lib/draftWorkspaceDefaults";
 import { vcsEnvironment } from "../../state/vcs";
 import { readInitialBranchRefs } from "../../state/queries";
-import { resolveDefaultWorktreeBaseBranch } from "../BranchToolbar.logic";
+import { resolveDefaultWorktreeBaseBranch } from "@t3tools/client-runtime/state/vcs";
 import { seedDraftModelSelection } from "../../lib/seedDraftModelSelection";
-import {
-  falqMachineIdFromEnvironmentId,
-  isFalqMachineEnvironmentId,
-  setSelectedFalqMachineId,
-} from "../../state/falqMachines";
 import { draftFanoutSelectionsAtom } from "./chatViewSend";
 
 interface DraftEnvironmentRoutingInput {
@@ -92,7 +87,8 @@ function readDestinationWorkspace(draft: DraftSessionState, projectRef: ScopedPr
   return retargetDraftWorkspace(draft, projectRef, AbortSignal.timeout(5_000));
 }
 
-// The base a new worktree starts from follows the draft to another machine when it exists there.
+// The base a new worktree starts from follows the draft to another machine unless that machine
+// answers without it. An unreadable or empty branch list is no reason to drop the user's pick.
 function worktreeBase(draft: DraftSessionState) {
   return draft.envMode === "worktree" && draft.worktreePath === null ? draft.branch : null;
 }
@@ -219,7 +215,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
               query: branch.slice(0, 256),
               cursor,
               includeMatchingRemoteRefs: true,
-              // Only a refresh confirms a base created outside Falq since the last listing.
+              // Only a refresh confirms a base created outside T3 Code since the last listing.
               refresh: cursor === undefined,
             },
           },
@@ -314,7 +310,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     }
     return loadBalancing.refreshSelection(loadBalancingCandidates).then(async (environmentId) => {
       const current = readCurrentRouting();
-      if (!current) return false;
+      if (!current) return "changed";
       const target = current.input.logicalProjectEnvironments.find(
         (candidate) => candidate.environmentId === environmentId,
       );
@@ -340,7 +336,8 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       const isWorktree = (workspace.envMode ?? originalDraft.envMode) === "worktree";
       const branch =
         isWorktree && (moved || originalDraft.branch === null)
-          ? await readWorktreeBase(projectRef, originalDraft.branch)
+          ? ((await readWorktreeBase(projectRef, originalDraft.branch)) ??
+            worktreeBase(originalDraft))
           : moved
             ? null
             : originalDraft.branch;
@@ -350,7 +347,7 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
             candidate.environmentId === environmentId && candidate.projectId === target.projectId,
         )
       )
-        return false;
+        return "changed";
 
       carryFanoutSelections(originalDraft, target.environmentId);
       // The send must read the target project's composer and provider context after retargeting.
@@ -519,12 +516,6 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
     if (envLocked || !draftId || sendInFlightRef.current) return;
     const originalDraft = getDraftSession(draftId);
     if (!originalDraft || originalDraft.promotedTo) return;
-    if (isFalqMachineEnvironmentId(nextEnvironmentId)) {
-      const machineId = falqMachineIdFromEnvironmentId(nextEnvironmentId);
-      setSelectedFalqMachineId(draftId, machineId);
-      return;
-    }
-    setSelectedFalqMachineId(draftId, null);
     const target = logicalProjectEnvironments.find(
       (env) => env.environmentId === nextEnvironmentId,
     );
@@ -614,10 +605,10 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
       const moved = changesProject(currentDraft, projectRef);
       const keptBase =
         moved &&
-        resolvedBase !== null &&
+        base !== null &&
         (workspace.envMode ?? currentDraft.envMode) === "worktree" &&
         worktreeBase(currentDraft) === base
-          ? { branch: resolvedBase }
+          ? { branch: resolvedBase ?? base }
           : {};
       carryFanoutSelections(currentDraft, target.environmentId);
       if (activeProjectIsScratch) {

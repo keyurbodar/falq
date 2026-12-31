@@ -1,6 +1,6 @@
-import { passkeys } from "~/cloud/clerkStub";
-import { ClerkProvider } from "~/cloud/clerkStub";
-import { clerkUIScriptUrl } from "~/cloud/clerkStub";
+import { passkeys } from "@clerk/electron/passkeys";
+import { ClerkProvider } from "@clerk/electron/react";
+import { clerkUIScriptUrl } from "@clerk/react/internal";
 import type { ReactNode } from "react";
 
 import { ManagedRelayAuthProvider } from "../../cloud/managedAuth";

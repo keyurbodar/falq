@@ -1,5 +1,5 @@
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { RepositoryIdentity } from "@falq/contracts/environment";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import {
   PULL_REQUEST_LIST_PROJECT_LIMIT,
   type PullRequestListCursors,
@@ -7,8 +7,8 @@ import {
   type PullRequestListProjectError,
   type PullRequestListResult,
   type PullRequestProviderSummary,
-} from "@falq/contracts/pullRequest";
-import type { SourceControlProviderKind } from "@falq/contracts/sourceControl";
+} from "@t3tools/contracts/pullRequest";
+import type { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 
 import { sourceControlClients } from "./sourceControlClients.ts";
 import { toSortableTimestamp } from "./state/threadSort.ts";

@@ -2,7 +2,10 @@ import {
   ConnectionCatalogDocument,
   type ConnectionCatalogDocument as ConnectionCatalogDocumentType,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
+  ORCHESTRATION_CACHE_SCHEMA_VERSION,
+  decodeOrDiscardOrchestrationCache,
   lastConnectedRoutesFromCatalog,
+  markDpopTunnelFailedInCatalog,
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
   removeCatalogValue,
@@ -14,11 +17,20 @@ import {
   setRoutesInCatalog,
   replaceCatalogValue,
   Persistence,
+  StoredServerConfig,
   ThreadTriageOutboxStore,
-} from "@falq/client-runtime/platform";
-import { TokenStore } from "@falq/client-runtime/authorization";
+  decodeStoredServerConfig,
+  decodeStoredShellRows,
+  makeServerConfigReuse,
+  makeStoredShellSnapshotEncoder,
+  decodeStoredThreadSnapshot,
+  makeStoredThreadSnapshotEncoder,
+  makeThreadCacheWriteOrder,
+  storedThreadIsOlderThan,
+} from "@t3tools/client-runtime/platform";
+import { TokenStore } from "@t3tools/client-runtime/authorization";
 import { getMessages, msg } from "gt-react";
-import { translatableDetail, translatableMessage } from "@falq/client-runtime/errors";
+import { translatableDetail, translatableMessage } from "@t3tools/client-runtime/errors";
 import {
   ConnectionTransientError,
   ConnectionBlockedError,
@@ -28,12 +40,11 @@ import {
   StoredPullRequestRoutingPermission,
   pullRequestRoutingConnectionKey,
   pullRequestRoutingPermissionFor,
-} from "@falq/client-runtime/connection";
-import { EnvironmentQueryStore } from "@falq/client-runtime/state/query-persistence";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { VcsListRefsResult } from "@falq/contracts/git";
-import type { OrchestrationV2ThreadDetailSnapshot } from "@falq/contracts/orchestrationV2";
-import type { ServerConfig } from "@falq/contracts/server";
+} from "@t3tools/client-runtime/connection";
+import { EnvironmentQueryStore } from "@t3tools/client-runtime/state/query-persistence";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { VcsListRefsResult } from "@t3tools/contracts/git";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -46,20 +57,62 @@ import * as Stream from "effect/Stream";
 import { projectFaviconCache } from "../assets/projectFaviconCache";
 import { browserThreadTriageOutboxStore } from "./threadTriageOutboxStore";
 
-const CATALOG_KEY = "t3code:connection-catalog";
-const CACHED_THREADS = 16;
-const CACHED_VCS_REFS = 64;
-const CACHED_QUERIES = 256;
-const CACHED_QUERY_CHARS = 8 * 1024 * 1024;
+const DATABASE_NAME = "t3code:connection-runtime";
+const DATABASE_VERSION = 5;
+const CATALOG_STORE_NAME = "catalog";
+const SHELL_STORE_NAME = "shell";
+const THREAD_STORE_NAME = "thread";
+const SERVER_CONFIG_STORE_NAME = "server-config";
+const VCS_REFS_STORE_NAME = "vcs-refs";
+const QUERY_STORE_NAME = "query";
+const QUERY_UPDATED_INDEX_NAME = "environment-updated";
+const QUERY_MAX_ROWS = 256;
+const QUERY_MAX_BYTES = 32 * 1024 * 1024;
+const QUERY_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const QUERY_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
+// A stats answer saves one row per listed PR, so the bounds index is walked once per batch of
+// saves. Each walk trims a batch below the caps, so the caps hold between walks. The batch count
+// lives in the database, so tabs sharing it share one count.
+const QUERY_PRUNE_BATCH_ROWS = 32;
+const QUERY_PRUNE_BATCH_BYTES = 1024 * 1024;
+const CATALOG_KEY = "document";
+const StoredVcsRefs = Schema.Struct({
+  schemaVersion: Schema.Literal(1),
+  environmentId: EnvironmentId,
+  cwd: Schema.String,
+  refs: VcsListRefsResult,
+});
+const StoredVcsRefsJson = Schema.fromJsonString(StoredVcsRefs);
+const isStoredQuery = Schema.is(
+  Schema.Struct({ environmentId: Schema.String, payload: Schema.String, updatedAt: Schema.Number }),
+);
+/**
+ * A saved thread whose text is gzipped. `head` repeats the start of that text, up to the
+ * projection, so a save can compare cursors inside its transaction.
+ */
+const isPackedThread = Schema.is(
+  Schema.Struct({ head: Schema.String, gzip: Schema.instanceOf(Uint8Array<ArrayBuffer>) }),
+);
+const isQueryBatch = Schema.is(Schema.Struct({ rows: Schema.Number, bytes: Schema.Number }));
 const ConnectionCatalogDocumentJson = Schema.fromJsonString(ConnectionCatalogDocument);
 const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCatalogDocumentJson);
 const encodeConnectionCatalogDocument = Schema.encodeEffect(ConnectionCatalogDocumentJson);
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeStoredShellSnapshot = (raw: string) =>
+  decodeJson(raw).pipe(Effect.flatMap(decodeStoredShellRows));
+const encodeStoredServerConfig = Schema.encodeEffect(Schema.fromJsonString(StoredServerConfig));
+const decodeStoredVcsRefs = Schema.decodeUnknownEffect(StoredVcsRefsJson);
+const encodeStoredVcsRefs = Schema.encodeEffect(StoredVcsRefsJson);
 
 const CATALOG_FAILURE = {
+  open: ({ cause }: { cause: string }) =>
+    msg`Could not open the local connection catalog: ${{ cause }}`,
   read: ({ cause }: { cause: string }) =>
     msg`Could not read the local connection catalog: ${{ cause }}`,
   write: ({ cause }: { cause: string }) =>
     msg`Could not write the local connection catalog: ${{ cause }}`,
+  remove: ({ cause }: { cause: string }) =>
+    msg`Could not remove the local connection catalog: ${{ cause }}`,
   decode: ({ cause }: { cause: string }) =>
     msg`Could not decode the local connection catalog: ${{ cause }}`,
   encode: ({ cause }: { cause: string }) =>
@@ -107,6 +160,21 @@ const PERSISTENCE_FAILURE = {
     msg`Could not set connection enabled: ${{ cause }}`,
   "set-connection-pinned": ({ cause }: { cause: string }) =>
     msg`Could not set connection pinned: ${{ cause }}`,
+  "load-shell": ({ cause }: { cause: string }) => msg`Could not load shell: ${{ cause }}`,
+  "save-shell": ({ cause }: { cause: string }) => msg`Could not save shell: ${{ cause }}`,
+  "load-thread": ({ cause }: { cause: string }) => msg`Could not load thread: ${{ cause }}`,
+  "save-thread": ({ cause }: { cause: string }) => msg`Could not save thread: ${{ cause }}`,
+  "remove-thread": ({ cause }: { cause: string }) => msg`Could not remove thread: ${{ cause }}`,
+  "load-server-config": ({ cause }: { cause: string }) =>
+    msg`Could not load server config: ${{ cause }}`,
+  "save-server-config": ({ cause }: { cause: string }) =>
+    msg`Could not save server config: ${{ cause }}`,
+  "load-vcs-refs": ({ cause }: { cause: string }) => msg`Could not load vcs refs: ${{ cause }}`,
+  "save-vcs-refs": ({ cause }: { cause: string }) => msg`Could not save vcs refs: ${{ cause }}`,
+  "remove-vcs-refs": ({ cause }: { cause: string }) => msg`Could not remove vcs refs: ${{ cause }}`,
+  "clear-vcs-refs": ({ cause }: { cause: string }) => msg`Could not clear vcs refs: ${{ cause }}`,
+  "clear-environment": ({ cause }: { cause: string }) =>
+    msg`Could not clear environment: ${{ cause }}`,
 };
 
 function persistenceError(operation: keyof typeof PERSISTENCE_FAILURE, cause: unknown) {
@@ -114,6 +182,383 @@ function persistenceError(operation: keyof typeof PERSISTENCE_FAILURE, cause: un
     operation,
     ...translatableMessage(PERSISTENCE_FAILURE[operation]({ cause: String(cause) })),
   });
+}
+
+const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* () {
+  return yield* Effect.callback<IDBDatabase, ConnectionTransientError>((resume) => {
+    if (typeof indexedDB === "undefined") {
+      resume(
+        catalogFailure("open", null, msg("IndexedDB is unavailable in this browser context.")),
+      );
+      return;
+    }
+    try {
+      const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
+      request.addEventListener("upgradeneeded", () => {
+        if (!request.result.objectStoreNames.contains(CATALOG_STORE_NAME)) {
+          request.result.createObjectStore(CATALOG_STORE_NAME);
+        }
+        if (!request.result.objectStoreNames.contains(SHELL_STORE_NAME)) {
+          request.result.createObjectStore(SHELL_STORE_NAME);
+        }
+        if (!request.result.objectStoreNames.contains(THREAD_STORE_NAME)) {
+          request.result.createObjectStore(THREAD_STORE_NAME);
+        }
+        if (!request.result.objectStoreNames.contains(SERVER_CONFIG_STORE_NAME)) {
+          request.result.createObjectStore(SERVER_CONFIG_STORE_NAME);
+        }
+        if (!request.result.objectStoreNames.contains(VCS_REFS_STORE_NAME)) {
+          request.result.createObjectStore(VCS_REFS_STORE_NAME);
+        }
+        if (!request.result.objectStoreNames.contains(QUERY_STORE_NAME)) {
+          request.result
+            .createObjectStore(QUERY_STORE_NAME)
+            .createIndex(QUERY_UPDATED_INDEX_NAME, ["environmentId", "updatedAt", "bytes"]);
+        }
+      });
+      request.addEventListener("error", () => {
+        resume(catalogFailure("open", request.error, msg("Unknown IndexedDB error")));
+      });
+      request.addEventListener("success", () => {
+        resume(Effect.succeed(request.result));
+      });
+    } catch (cause) {
+      resume(Effect.fail(catalogError("open", cause)));
+    }
+  });
+});
+
+interface DatabaseHandle {
+  readonly get: Effect.Effect<IDBDatabase, ConnectionTransientError>;
+  readonly invalidate: (database: IDBDatabase) => Effect.Effect<void>;
+}
+
+const makeDatabaseHandle = Effect.fn("web.connectionStorage.makeDatabaseHandle")(function* () {
+  const lock = yield* Semaphore.make(1);
+  let current: IDBDatabase | null = null;
+  const forget = (database: IDBDatabase) => {
+    if (current === database) current = null;
+  };
+  const get = Effect.suspend(() =>
+    current !== null
+      ? Effect.succeed(current)
+      : lock.withPermits(1)(
+          Effect.gen(function* () {
+            if (current !== null) return current;
+            const opened = yield* openDatabase();
+            current = opened;
+            opened.addEventListener("close", () => forget(opened));
+            // Another tab upgrading the schema waits on this connection.
+            opened.addEventListener("versionchange", () => {
+              forget(opened);
+              opened.close();
+            });
+            return opened;
+          }),
+        ),
+  );
+  const close = lock.withPermits(1)(
+    Effect.sync(() => {
+      current?.close();
+      current = null;
+    }),
+  );
+  const handle: DatabaseHandle = {
+    get,
+    invalidate: (database) => Effect.sync(() => forget(database)),
+  };
+  return { handle, close };
+});
+
+// Browsers can omit close events; retry InvalidStateError with a fresh connection.
+function withDatabase<A>(
+  database: DatabaseHandle,
+  use: (opened: IDBDatabase) => Effect.Effect<A, ConnectionTransientError>,
+) {
+  const closedConnection = Symbol("closedConnection");
+  const attempt = Effect.flatMap(database.get, (opened) =>
+    use(opened).pipe(
+      Effect.catchIf(
+        (error) => error.detail.includes("InvalidStateError"),
+        (error) =>
+          database
+            .invalidate(opened)
+            .pipe(Effect.andThen(Effect.fail({ [closedConnection]: error } as const))),
+      ),
+    ),
+  );
+  return attempt.pipe(
+    Effect.catchIf(
+      (error): error is { readonly [closedConnection]: ConnectionTransientError } =>
+        closedConnection in error,
+      () => Effect.flatMap(database.get, use),
+    ),
+  );
+}
+
+function readDatabaseValueOnConnection(database: IDBDatabase, storeName: string, key: IDBValidKey) {
+  return Effect.callback<unknown, ConnectionTransientError>((resume) => {
+    try {
+      const request = database.transaction(storeName, "readonly").objectStore(storeName).get(key);
+      request.addEventListener("error", () => {
+        resume(catalogFailure("read", request.error, msg("Unknown IndexedDB read error")));
+      });
+      request.addEventListener("success", () => {
+        resume(Effect.succeed(request.result));
+      });
+    } catch (cause) {
+      resume(Effect.fail(catalogError("read", cause)));
+    }
+  }).pipe(Effect.withSpan("web.connectionStorage.readDatabaseValue"));
+}
+
+function writeDatabaseValueOnConnection(
+  database: IDBDatabase,
+  storeName: string,
+  key: IDBValidKey,
+  value: unknown,
+) {
+  return Effect.callback<void, ConnectionTransientError>((resume) => {
+    try {
+      const transaction = database.transaction(storeName, "readwrite");
+      // Commit failures can fire abort without error; every failed write fires abort.
+      transaction.addEventListener("abort", () => {
+        resume(catalogFailure("write", transaction.error, msg("Unknown IndexedDB write error")));
+      });
+      transaction.addEventListener("complete", () => {
+        resume(Effect.void);
+      });
+      transaction.objectStore(storeName).put(value, key);
+    } catch (cause) {
+      resume(Effect.fail(catalogError("write", cause)));
+    }
+  }).pipe(Effect.withSpan("web.connectionStorage.writeDatabaseValue"));
+}
+
+// The read and the write share a transaction, so another tab cannot write between them.
+function replaceDatabaseValueOnConnection(
+  database: IDBDatabase,
+  storeName: string,
+  key: IDBValidKey,
+  value: unknown,
+  replaces: (stored: unknown) => boolean,
+) {
+  return Effect.callback<boolean, ConnectionTransientError>((resume) => {
+    try {
+      const transaction = database.transaction(storeName, "readwrite");
+      const store = transaction.objectStore(storeName);
+      let wrote = false;
+      transaction.addEventListener("abort", () => {
+        resume(catalogFailure("write", transaction.error, msg("Unknown IndexedDB write error")));
+      });
+      transaction.addEventListener("complete", () => {
+        resume(Effect.succeed(wrote));
+      });
+      const read = store.get(key);
+      read.addEventListener("success", () => {
+        if (!replaces(read.result)) return;
+        store.put(value, key);
+        wrote = true;
+      });
+    } catch (cause) {
+      resume(Effect.fail(catalogError("write", cause)));
+    }
+  }).pipe(Effect.withSpan("web.connectionStorage.replaceDatabaseValue"));
+}
+
+function removeDatabaseValueOnConnection(
+  database: IDBDatabase,
+  storeName: string,
+  key: IDBValidKey,
+) {
+  return Effect.callback<void, ConnectionTransientError>((resume) => {
+    try {
+      const transaction = database.transaction(storeName, "readwrite");
+      transaction.addEventListener("abort", () => {
+        resume(catalogFailure("remove", transaction.error, msg("Unknown IndexedDB remove error")));
+      });
+      transaction.addEventListener("complete", () => {
+        resume(Effect.void);
+      });
+      transaction.objectStore(storeName).delete(key);
+    } catch (cause) {
+      resume(Effect.fail(catalogError("remove", cause)));
+    }
+  }).pipe(Effect.withSpan("web.connectionStorage.removeDatabaseValue"));
+}
+
+function removeDatabaseValuesInRangeOnConnection(
+  database: IDBDatabase,
+  storeName: string,
+  range: IDBKeyRange,
+) {
+  return Effect.callback<void, ConnectionTransientError>((resume) => {
+    try {
+      const transaction = database.transaction(storeName, "readwrite");
+      transaction.addEventListener("abort", () => {
+        resume(catalogFailure("remove", transaction.error, msg("Unknown IndexedDB cursor error")));
+      });
+      transaction.addEventListener("complete", () => {
+        resume(Effect.void);
+      });
+      const request = transaction.objectStore(storeName).openCursor(range);
+      request.addEventListener("error", () => {
+        resume(catalogFailure("remove", request.error, msg("Unknown IndexedDB cursor error")));
+      });
+      request.addEventListener("success", () => {
+        const cursor = request.result;
+        if (cursor === null) {
+          return;
+        }
+        try {
+          cursor.delete();
+          cursor.continue();
+        } catch (cause) {
+          resume(Effect.fail(catalogError("remove", cause)));
+        }
+      });
+    } catch (cause) {
+      resume(Effect.fail(catalogError("remove", cause)));
+    }
+  }).pipe(Effect.withSpan("web.connectionStorage.removeDatabaseValuesInRange"));
+}
+
+// Mirrors mobile's pull-request cache bounds, per environment.
+function saveQueryOnConnection(
+  database: IDBDatabase,
+  environmentId: EnvironmentId,
+  key: string,
+  payload: string,
+  updatedAt: number,
+) {
+  return Effect.callback<void, ConnectionTransientError>((resume) => {
+    try {
+      const bytes = new TextEncoder().encode(payload).length;
+      const transaction = database.transaction(QUERY_STORE_NAME, "readwrite");
+      transaction.addEventListener("abort", () => {
+        resume(catalogFailure("write", transaction.error, msg("Unknown IndexedDB write error")));
+      });
+      transaction.addEventListener("complete", () => {
+        resume(Effect.void);
+      });
+      const store = transaction.objectStore(QUERY_STORE_NAME);
+      // An answer too large to keep must not leave its older copy to paint on the next start.
+      if (bytes > QUERY_MAX_PAYLOAD_BYTES) {
+        store.delete(queryCacheKey(environmentId, key));
+        return;
+      }
+      store.put({ environmentId, payload, updatedAt, bytes }, queryCacheKey(environmentId, key));
+      const batchKey = queryBatchKey(environmentId);
+      const batchRequest = store.get(batchKey);
+      batchRequest.addEventListener("success", () => {
+        const batch: unknown = batchRequest.result;
+        const rows = (isQueryBatch(batch) ? batch.rows : 0) + 1;
+        const written = (isQueryBatch(batch) ? batch.bytes : 0) + bytes;
+        if (
+          isQueryBatch(batch) &&
+          rows < QUERY_PRUNE_BATCH_ROWS &&
+          written < QUERY_PRUNE_BATCH_BYTES
+        ) {
+          store.put({ rows, bytes: written }, batchKey);
+          return;
+        }
+        store.put({ rows: 0, bytes: 0 }, batchKey);
+        const request = store
+          .index(QUERY_UPDATED_INDEX_NAME)
+          .openKeyCursor(IDBKeyRange.bound([environmentId], [environmentId, []]), "prev");
+        let kept = 0;
+        let totalBytes = 0;
+        request.addEventListener("success", () => {
+          const cursor = request.result;
+          if (cursor === null) return;
+          const [, rowUpdatedAt, rowBytes] = cursor.key as [string, number, number];
+          kept += 1;
+          totalBytes += rowBytes;
+          if (
+            kept > QUERY_MAX_ROWS - QUERY_PRUNE_BATCH_ROWS ||
+            totalBytes > QUERY_MAX_BYTES - QUERY_PRUNE_BATCH_BYTES ||
+            rowUpdatedAt < updatedAt - QUERY_MAX_AGE_MS
+          ) {
+            store.delete(cursor.primaryKey);
+          }
+          cursor.continue();
+        });
+      });
+    } catch (cause) {
+      resume(Effect.fail(catalogError("write", cause)));
+    }
+  }).pipe(Effect.withSpan("web.connectionStorage.saveQuery"));
+}
+
+function readDatabaseValue(database: DatabaseHandle, storeName: string, key: IDBValidKey) {
+  return withDatabase(database, (opened) => readDatabaseValueOnConnection(opened, storeName, key));
+}
+
+function writeDatabaseValue(
+  database: DatabaseHandle,
+  storeName: string,
+  key: IDBValidKey,
+  value: unknown,
+) {
+  return withDatabase(database, (opened) =>
+    writeDatabaseValueOnConnection(opened, storeName, key, value),
+  );
+}
+
+function removeDatabaseValue(database: DatabaseHandle, storeName: string, key: IDBValidKey) {
+  return withDatabase(database, (opened) =>
+    removeDatabaseValueOnConnection(opened, storeName, key),
+  );
+}
+
+function removeDatabaseValuesInRange(
+  database: DatabaseHandle,
+  storeName: string,
+  range: IDBKeyRange,
+) {
+  return withDatabase(database, (opened) =>
+    removeDatabaseValuesInRangeOnConnection(opened, storeName, range),
+  );
+}
+
+const unpackThread = (gzip: Uint8Array<ArrayBuffer>) =>
+  Effect.tryPromise({
+    try: () =>
+      new Response(new Blob([gzip]).stream().pipeThrough(new DecompressionStream("gzip"))).text(),
+    catch: (cause) => persistenceError("load-thread", cause),
+  });
+
+// In steps, because Chromium compresses a whole page in one main-thread task.
+const packThread = Effect.fn("web.connectionStorage.packThread")(function* (text: string) {
+  const { readable, writable } = new CompressionStream("gzip");
+  const writer = writable.getWriter();
+  const gzip = new Response(readable).arrayBuffer();
+  const bytes = new TextEncoder().encode(text);
+  for (let start = 0; start < bytes.length; start += 65_536) {
+    yield* Effect.promise(() => writer.write(bytes.subarray(start, start + 65_536)));
+    yield* yieldToBrowserTask;
+  }
+  yield* Effect.promise(() => writer.close());
+  return {
+    head: text.slice(0, text.indexOf('"projection":')),
+    gzip: new Uint8Array(yield* Effect.promise(() => gzip)),
+  };
+});
+
+function threadCacheKey(environmentId: EnvironmentId, threadId: ThreadId) {
+  return `${environmentId}:${threadId}`;
+}
+
+function queryCacheKey(environmentId: EnvironmentId, key: string) {
+  return `${environmentId}:v1:${key}`;
+}
+
+function queryBatchKey(environmentId: EnvironmentId) {
+  return `${environmentId}:batch`;
+}
+
+function vcsRefsCacheKey(environmentId: EnvironmentId, cwd: string) {
+  return `${environmentId}:${cwd}`;
 }
 
 const decodeCatalog = Effect.fn("web.connectionStorage.decodeCatalog")(function* (raw: string) {
@@ -139,7 +584,7 @@ export interface CatalogBackend {
   readonly quarantine?: (raw: string) => Effect.Effect<void, ConnectionTransientError>;
 }
 
-function makeCatalogBackend(): CatalogBackend {
+function makeCatalogBackend(database: DatabaseHandle): CatalogBackend {
   const bridge = window.desktopBridge;
   if (bridge !== undefined) {
     return {
@@ -165,44 +610,15 @@ function makeCatalogBackend(): CatalogBackend {
     };
   }
 
-  const write = (key: string, raw: string) =>
-    Effect.try({
-      try: () => window.localStorage.setItem(key, raw),
-      catch: (cause) => catalogError("write", cause),
-    });
   return {
-    read: Effect.try({
-      try: () => window.localStorage.getItem(CATALOG_KEY),
-      catch: (cause) => catalogError("read", cause),
-    }).pipe(
-      Effect.flatMap((raw) => (raw === null ? moveLegacyCatalog(write) : Effect.succeed(raw))),
+    read: readDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY).pipe(
+      Effect.map((value) => (typeof value === "string" ? value : null)),
     ),
-    write: (raw) => write(CATALOG_KEY, raw),
-    quarantine: (raw) => write(`${CATALOG_KEY}:corrupt`, raw),
+    write: (raw) => writeDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY, raw),
+    quarantine: (raw) =>
+      writeDatabaseValue(database, CATALOG_STORE_NAME, `${CATALOG_KEY}:corrupt:${Date.now()}`, raw),
   };
 }
-
-/**
- * Browsers that ran a version before the catalog moved to localStorage still have it in
- * IndexedDB. Runs once per browser: whatever it finds is saved, so the key exists from then on.
- */
-const moveLegacyCatalog = Effect.fn("web.connectionStorage.moveLegacyCatalog")(function* (
-  write: (key: string, raw: string) => Effect.Effect<void, ConnectionTransientError>,
-) {
-  const legacy = yield* Effect.tryPromise(() =>
-    import("./legacyCatalog").then((module) => module.readLegacyCatalog()),
-  ).pipe(Effect.result);
-  if (legacy._tag === "Failure") {
-    // Nothing is saved, so the next start tries again.
-    yield* Effect.logWarning("Could not read the previous web connection catalog.", {
-      error: legacy.failure,
-    });
-    return null;
-  }
-  const raw = legacy.success ?? (yield* encodeCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT));
-  yield* write(CATALOG_KEY, raw);
-  return raw;
-});
 
 interface CatalogStore {
   readonly read: Effect.Effect<ConnectionCatalogDocumentType, ConnectionTransientError>;
@@ -383,128 +799,47 @@ export function makeBrowserPullRequestRoutingPermissions(
   });
 }
 
-/** Keeps the most recently used entries. The keys of one environment share its id as a prefix. */
-function makeMemoryCache<A>(
-  capacity: number,
-  maxSize = Infinity,
-  sizeOf: (value: A) => number = () => 0,
-) {
-  const entries = new Map<string, A>();
-  let size = 0;
-  const remove = (key: string) => {
-    const value = entries.get(key);
-    if (value === undefined) return;
-    size -= sizeOf(value);
-    entries.delete(key);
-  };
-  return {
-    peek: (key: string) => entries.get(key),
-    get: (key: string): Option.Option<A> => {
-      const value = entries.get(key);
-      if (value === undefined) return Option.none();
-      entries.delete(key);
-      entries.set(key, value);
-      return Option.some(value);
+// MessageChannel yields without nested-timer clamping or background throttling.
+const yieldToBrowserTask = Effect.callback<void>((resume) => {
+  const { port1, port2 } = new MessageChannel();
+  port1.addEventListener(
+    "message",
+    () => {
+      port1.close();
+      resume(Effect.void);
     },
-    set: (key: string, value: A) => {
-      remove(key);
-      entries.set(key, value);
-      size += sizeOf(value);
-      while (entries.size > capacity || size > maxSize) {
-        const [oldest] = entries.keys();
-        if (oldest === undefined) break;
-        remove(oldest);
-      }
-    },
-    remove,
-    clear: (environmentId: EnvironmentId) => {
-      for (const key of entries.keys()) {
-        if (key.startsWith(`${environmentId}:`)) remove(key);
-      }
-    },
-  };
-}
-
-/**
- * Snapshots live as long as the page. The Falq server answers a new page faster than IndexedDB
- * did, and `falqHotSnapshot` paints the first screen before that.
- */
-function makeMemoryCaches() {
-  const shells = new Map<EnvironmentId, Persistence.CachedShellSnapshot>();
-  const serverConfigs = new Map<EnvironmentId, ServerConfig>();
-  const threads = makeMemoryCache<OrchestrationV2ThreadDetailSnapshot>(CACHED_THREADS);
-  const vcsRefs = makeMemoryCache<VcsListRefsResult>(CACHED_VCS_REFS);
-  const queries = makeMemoryCache<string>(
-    CACHED_QUERIES,
-    CACHED_QUERY_CHARS,
-    (payload) => payload.length,
+    { once: true },
   );
-  const cacheKey = (environmentId: EnvironmentId, key: string) => `${environmentId}:${key}`;
-
-  const cacheStore = Persistence.EnvironmentCacheStore.of({
-    loadShell: (environmentId) =>
-      Effect.sync(() => Option.fromUndefinedOr(shells.get(environmentId))),
-    saveShell: (environmentId, snapshot, origin) =>
-      Effect.sync(() => {
-        shells.set(environmentId, origin === undefined ? snapshot : { ...snapshot, origin });
-      }),
-    loadServerConfig: (environmentId) =>
-      Effect.sync(() => Option.fromUndefinedOr(serverConfigs.get(environmentId))),
-    saveServerConfig: (environmentId, config) =>
-      Effect.sync(() => {
-        serverConfigs.set(environmentId, config);
-      }),
-    loadThread: (environmentId, threadId) =>
-      Effect.sync(() => threads.get(cacheKey(environmentId, threadId))),
-    saveThread: (environmentId, snapshot) =>
-      Effect.sync(() =>
-        threads.set(cacheKey(environmentId, snapshot.projection.thread.id), snapshot),
-      ),
-    saveThreadIfNewer: (environmentId, snapshot, wanted) =>
-      Effect.sync(() => {
-        if (!wanted()) return false;
-        const key = cacheKey(environmentId, snapshot.projection.thread.id);
-        const stored = threads.peek(key);
-        if (stored !== undefined && stored.snapshotSequence >= snapshot.snapshotSequence) {
-          return false;
-        }
-        threads.set(key, snapshot);
-        return true;
-      }),
-    removeThread: (environmentId, threadId) =>
-      Effect.sync(() => threads.remove(cacheKey(environmentId, threadId))),
-    loadVcsRefs: (environmentId, cwd) =>
-      Effect.sync(() => vcsRefs.get(cacheKey(environmentId, cwd))),
-    saveVcsRefs: (environmentId, cwd, refs) =>
-      Effect.sync(() => vcsRefs.set(cacheKey(environmentId, cwd), refs)),
-    removeVcsRefs: (environmentId, cwd) =>
-      Effect.sync(() => vcsRefs.remove(cacheKey(environmentId, cwd))),
-    clearVcsRefs: (environmentId) => Effect.sync(() => vcsRefs.clear(environmentId)),
-    clear: Effect.fn("Persistence.EnvironmentCacheStore.clear")(function* (environmentId) {
-      shells.delete(environmentId);
-      serverConfigs.delete(environmentId);
-      threads.clear(environmentId);
-      vcsRefs.clear(environmentId);
-      queries.clear(environmentId);
-      yield* Effect.promise(() => projectFaviconCache.clearEnvironment(environmentId));
-    }),
-  });
-
-  const queryStore: NonNullable<typeof EnvironmentQueryStore.Service> = {
-    load: (environmentId, key) => Effect.sync(() => queries.get(cacheKey(environmentId, key))),
-    save: (environmentId, key, payload) =>
-      Effect.sync(() => queries.set(cacheKey(environmentId, key), payload)),
-  };
-  return { cacheStore, queryStore };
-}
+  port1.start();
+  port2.postMessage(null);
+  // A closed port delivers nothing, so interruption needs no listener bookkeeping.
+  return Effect.sync(() => port1.close());
+});
 
 export const layer = Layer.effectContext(
   Effect.gen(function* () {
-    const catalog = yield* makeCatalogStore(makeCatalogBackend());
+    const { handle: database } = yield* Effect.acquireRelease(
+      makeDatabaseHandle(),
+      (owned) => owned.close,
+    );
+    const catalog = yield* makeCatalogStore(makeCatalogBackend(database));
     const pullRequestRoutingPermissions = makeBrowserPullRequestRoutingPermissions();
+    // Remembers each thread row's encoding, so a save only encodes rows that changed.
+    const encodeStoredShellSnapshot = makeStoredShellSnapshotEncoder({
+      yieldToHost: yieldToBrowserTask,
+    });
+    const encodeThreadText = makeStoredThreadSnapshotEncoder({
+      format: "full",
+      yieldToHost: yieldToBrowserTask,
+    });
+    const encodeStoredThreadSnapshot = (stored: Parameters<typeof encodeThreadText>[0]) =>
+      encodeThreadText(stored).pipe(
+        Effect.flatMap((text) => Effect.transposeOption(Option.map(text, packThread))),
+      );
+    const threadWriteOrder = makeThreadCacheWriteOrder();
 
     const targetStore = Persistence.ConnectionTargetStore.of({
-      list: catalog.read.pipe(
+      list: catalog.readStored.pipe(
         Effect.map((document) => document.targets),
         Effect.mapError((cause) => persistenceError("list-targets", cause)),
       ),
@@ -512,9 +847,12 @@ export const layer = Layer.effectContext(
         Effect.map((document) => document.disabledEnvironmentIds),
         Effect.mapError((cause) => persistenceError("list-disabled-targets", cause)),
       ),
-      listUnlisted: Effect.succeed([]),
       listRemoved: catalog.readStored.pipe(
         Effect.map((document) => document.removedEnvironmentIds ?? []),
+        Effect.mapError((cause) => persistenceError("list-targets", cause)),
+      ),
+      listUnlisted: catalog.readStored.pipe(
+        Effect.map((document) => document.unlistedEnvironmentIds ?? []),
         Effect.mapError((cause) => persistenceError("list-targets", cause)),
       ),
       listPinned: catalog.read.pipe(
@@ -637,6 +975,10 @@ export const layer = Layer.effectContext(
           ),
         ),
       put: (token) => catalog.update((document) => putRemoteDpopTokenInCatalog(document, token)),
+      markTunnelFailed: (environmentId, tunnelUrl) =>
+        catalog.update((document) =>
+          markDpopTunnelFailedInCatalog(document, environmentId, tunnelUrl),
+        ),
       remove: (environmentId) =>
         catalog.update((document) => ({
           ...document,
@@ -647,7 +989,306 @@ export const layer = Layer.effectContext(
           ),
         })),
     });
-    const { cacheStore, queryStore } = makeMemoryCaches();
+    const serverConfigReuse = makeServerConfigReuse();
+    const cacheStore = Persistence.EnvironmentCacheStore.of({
+      loadShell: Effect.fn("Persistence.EnvironmentCacheStore.loadShell")(function (environmentId) {
+        return readDatabaseValue(database, SHELL_STORE_NAME, environmentId).pipe(
+          Effect.tap(() => Effect.promise(() => projectFaviconCache.hydrate())),
+          Effect.flatMap((raw) => {
+            if (typeof raw !== "string") {
+              return Effect.succeedNone;
+            }
+            return decodeOrDiscardOrchestrationCache(
+              decodeStoredShellSnapshot(raw).pipe(
+                Effect.mapError((cause) => persistenceError("load-shell", cause)),
+                Effect.map((stored) =>
+                  stored.environmentId === environmentId
+                    ? Option.some(
+                        stored.origin === undefined
+                          ? stored.snapshot
+                          : { ...stored.snapshot, origin: stored.origin },
+                      )
+                    : Option.none(),
+                ),
+              ),
+              removeDatabaseValue(database, SHELL_STORE_NAME, environmentId),
+            );
+          }),
+          Effect.mapError((cause) => persistenceError("load-shell", cause)),
+        );
+      }),
+      saveShell: Effect.fn("storage.saveShell")(
+        function* (environmentId, snapshot, origin) {
+          const encoded = yield* encodeStoredShellSnapshot({
+            schemaVersion: ORCHESTRATION_CACHE_SCHEMA_VERSION,
+            environmentId,
+            snapshot,
+            ...(origin === undefined ? {} : { origin }),
+          }).pipe(Effect.mapError((cause) => persistenceError("save-shell", cause)));
+          yield* writeDatabaseValue(database, SHELL_STORE_NAME, environmentId, encoded);
+        },
+        Effect.mapError((cause) =>
+          cause._tag === "ConnectionPersistenceError"
+            ? cause
+            : persistenceError("save-shell", cause),
+        ),
+      ),
+      loadServerConfig: Effect.fn("Persistence.EnvironmentCacheStore.loadServerConfig")(
+        function (environmentId) {
+          return readDatabaseValue(database, SERVER_CONFIG_STORE_NAME, environmentId).pipe(
+            Effect.flatMap((raw) => {
+              if (typeof raw !== "string") {
+                return Effect.succeedNone;
+              }
+              return serverConfigReuse.load(environmentId, raw, (text) =>
+                decodeStoredServerConfig(text, environmentId).pipe(
+                  Effect.mapError((cause) => persistenceError("load-server-config", cause)),
+                ),
+              );
+            }),
+            Effect.mapError((cause) =>
+              cause._tag === "ConnectionPersistenceError"
+                ? cause
+                : persistenceError("load-server-config", cause),
+            ),
+          );
+        },
+      ),
+      saveServerConfig: Effect.fn("storage.saveServerConfig")(
+        function* (environmentId, config) {
+          const encoded = yield* encodeStoredServerConfig({
+            schemaVersion: 1,
+            environmentId,
+            config,
+          }).pipe(Effect.mapError((cause) => persistenceError("save-server-config", cause)));
+          yield* writeDatabaseValue(database, SERVER_CONFIG_STORE_NAME, environmentId, encoded);
+          serverConfigReuse.forget(environmentId);
+        },
+        Effect.mapError((cause) =>
+          cause._tag === "ConnectionPersistenceError"
+            ? cause
+            : persistenceError("save-server-config", cause),
+        ),
+      ),
+      loadThread: Effect.fn("Persistence.EnvironmentCacheStore.loadThread")(
+        function (environmentId, threadId) {
+          return readDatabaseValue(
+            database,
+            THREAD_STORE_NAME,
+            threadCacheKey(environmentId, threadId),
+          ).pipe(
+            Effect.flatMap((raw) => {
+              if (typeof raw !== "string" && !isPackedThread(raw)) {
+                return Effect.succeedNone;
+              }
+              return decodeOrDiscardOrchestrationCache(
+                (typeof raw === "string" ? Effect.succeed(raw) : unpackThread(raw.gzip)).pipe(
+                  Effect.flatMap(decodeStoredThreadSnapshot),
+                  Effect.mapError((cause) => persistenceError("load-thread", cause)),
+                  Effect.map((stored) =>
+                    stored.environmentId === environmentId && stored.threadId === threadId
+                      ? Option.some(stored.snapshot)
+                      : Option.none(),
+                  ),
+                ),
+                removeDatabaseValue(
+                  database,
+                  THREAD_STORE_NAME,
+                  threadCacheKey(environmentId, threadId),
+                ),
+              );
+            }),
+            Effect.mapError((cause) => persistenceError("load-thread", cause)),
+          );
+        },
+      ),
+      saveThread: Effect.fn("storage.saveThread")(
+        function* (environmentId, snapshot) {
+          const threadId = snapshot.projection.thread.id;
+          const key = threadCacheKey(environmentId, threadId);
+          yield* threadWriteOrder.save(environmentId, threadId, (isLatest) =>
+            Effect.gen(function* () {
+              const encoded = yield* encodeStoredThreadSnapshot({
+                environmentId,
+                threadId,
+                snapshot,
+              }).pipe(Effect.mapError((cause) => persistenceError("save-thread", cause)));
+              if (!isLatest()) return;
+              // An older copy of a thread now too large to keep would paint stale on reopen.
+              yield* Option.match(encoded, {
+                onNone: () => removeDatabaseValue(database, THREAD_STORE_NAME, key),
+                onSome: (payload) => writeDatabaseValue(database, THREAD_STORE_NAME, key, payload),
+              });
+            }),
+          );
+        },
+        Effect.mapError((cause) =>
+          cause._tag === "ConnectionPersistenceError"
+            ? cause
+            : persistenceError("save-thread", cause),
+        ),
+      ),
+      saveThreadIfNewer: Effect.fn("storage.saveThreadIfNewer")(
+        function* (environmentId, snapshot, wanted) {
+          if (!wanted()) return false;
+          const threadId = snapshot.projection.thread.id;
+          const encoded = yield* encodeStoredThreadSnapshot({
+            environmentId,
+            threadId,
+            snapshot,
+          }).pipe(Effect.mapError((cause) => persistenceError("save-thread", cause)));
+          if (Option.isNone(encoded)) return false;
+          return yield* withDatabase(database, (opened) =>
+            replaceDatabaseValueOnConnection(
+              opened,
+              THREAD_STORE_NAME,
+              threadCacheKey(environmentId, threadId),
+              encoded.value,
+              (stored) =>
+                wanted() &&
+                storedThreadIsOlderThan(isPackedThread(stored) ? stored.head : stored, snapshot),
+            ),
+          );
+        },
+        Effect.mapError((cause) =>
+          cause._tag === "ConnectionPersistenceError"
+            ? cause
+            : persistenceError("save-thread", cause),
+        ),
+      ),
+      loadVcsRefs: Effect.fn("Persistence.EnvironmentCacheStore.loadVcsRefs")(
+        function (environmentId, cwd) {
+          return readDatabaseValue(
+            database,
+            VCS_REFS_STORE_NAME,
+            vcsRefsCacheKey(environmentId, cwd),
+          ).pipe(
+            Effect.flatMap((raw) => {
+              if (typeof raw !== "string") {
+                return Effect.succeedNone;
+              }
+              return decodeStoredVcsRefs(raw).pipe(
+                Effect.mapError((cause) => persistenceError("load-vcs-refs", cause)),
+                Effect.map((stored) =>
+                  stored.environmentId === environmentId && stored.cwd === cwd
+                    ? Option.some(stored.refs)
+                    : Option.none(),
+                ),
+              );
+            }),
+            Effect.mapError((cause) =>
+              cause._tag === "ConnectionPersistenceError"
+                ? cause
+                : persistenceError("load-vcs-refs", cause),
+            ),
+          );
+        },
+      ),
+      saveVcsRefs: Effect.fn("storage.saveVcsRefs")(
+        function* (environmentId, cwd, refs) {
+          const encoded = yield* encodeStoredVcsRefs({
+            schemaVersion: 1,
+            environmentId,
+            cwd,
+            refs,
+          }).pipe(Effect.mapError((cause) => persistenceError("save-vcs-refs", cause)));
+          yield* writeDatabaseValue(
+            database,
+            VCS_REFS_STORE_NAME,
+            vcsRefsCacheKey(environmentId, cwd),
+            encoded,
+          );
+        },
+        Effect.mapError((cause) =>
+          cause._tag === "ConnectionPersistenceError"
+            ? cause
+            : persistenceError("save-vcs-refs", cause),
+        ),
+      ),
+      removeVcsRefs: Effect.fn("Persistence.EnvironmentCacheStore.removeVcsRefs")(
+        function (environmentId, cwd) {
+          return removeDatabaseValue(
+            database,
+            VCS_REFS_STORE_NAME,
+            vcsRefsCacheKey(environmentId, cwd),
+          ).pipe(Effect.mapError((cause) => persistenceError("remove-vcs-refs", cause)));
+        },
+      ),
+      clearVcsRefs: Effect.fn("Persistence.EnvironmentCacheStore.clearVcsRefs")(
+        function (environmentId) {
+          return removeDatabaseValuesInRange(
+            database,
+            VCS_REFS_STORE_NAME,
+            IDBKeyRange.bound(`${environmentId}:`, `${environmentId}:\uffff`),
+          ).pipe(Effect.mapError((cause) => persistenceError("clear-vcs-refs", cause)));
+        },
+      ),
+      removeThread: Effect.fn("Persistence.EnvironmentCacheStore.removeThread")(
+        function (environmentId, threadId) {
+          threadWriteOrder.removeThread(environmentId, threadId);
+          return removeDatabaseValue(
+            database,
+            THREAD_STORE_NAME,
+            threadCacheKey(environmentId, threadId),
+          ).pipe(Effect.mapError((cause) => persistenceError("remove-thread", cause)));
+        },
+      ),
+      clear: Effect.fn("Persistence.EnvironmentCacheStore.clear")(function (environmentId) {
+        threadWriteOrder.clearEnvironment(environmentId);
+        serverConfigReuse.forget(environmentId);
+        return Effect.all(
+          [
+            Effect.promise(() => projectFaviconCache.clearEnvironment(environmentId)),
+            removeDatabaseValue(database, SHELL_STORE_NAME, environmentId),
+            removeDatabaseValuesInRange(
+              database,
+              THREAD_STORE_NAME,
+              IDBKeyRange.bound(`${environmentId}:`, `${environmentId}:\uffff`),
+            ),
+            removeDatabaseValue(database, SERVER_CONFIG_STORE_NAME, environmentId),
+            removeDatabaseValuesInRange(
+              database,
+              VCS_REFS_STORE_NAME,
+              IDBKeyRange.bound(`${environmentId}:`, `${environmentId}:\uffff`),
+            ),
+            removeDatabaseValuesInRange(
+              database,
+              QUERY_STORE_NAME,
+              IDBKeyRange.bound(`${environmentId}:`, `${environmentId}:\uffff`),
+            ),
+          ],
+          { concurrency: "unbounded", discard: true },
+        ).pipe(Effect.mapError((cause) => persistenceError("clear-environment", cause)));
+      }),
+    });
+
+    const queryStore: NonNullable<typeof EnvironmentQueryStore.Service> = {
+      load: Effect.fn("EnvironmentQueryStore.load")(
+        function* (environmentId, key) {
+          const stored = yield* readDatabaseValue(
+            database,
+            QUERY_STORE_NAME,
+            queryCacheKey(environmentId, key),
+          );
+          const now = yield* Clock.currentTimeMillis;
+          return isStoredQuery(stored) &&
+            stored.environmentId === environmentId &&
+            stored.updatedAt >= now - QUERY_MAX_AGE_MS
+            ? Option.some(stored.payload)
+            : Option.none();
+        },
+        Effect.catch(() => Effect.succeedNone),
+      ),
+      save: (environmentId, key, payload) =>
+        Clock.currentTimeMillis.pipe(
+          Effect.flatMap((now) =>
+            withDatabase(database, (opened) =>
+              saveQueryOnConnection(opened, environmentId, key, payload, now),
+            ),
+          ),
+          Effect.catch(() => Effect.logWarning("Offline query database save failed")),
+        ),
+    };
 
     return Context.make(Persistence.ConnectionTargetStore, targetStore).pipe(
       Context.add(PullRequestRoutingPermissions, pullRequestRoutingPermissions),

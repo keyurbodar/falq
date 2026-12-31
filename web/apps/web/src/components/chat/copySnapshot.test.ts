@@ -1,10 +1,10 @@
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { ComposerContextId } from "@falq/contracts/composerContext";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ComposerContextId } from "@t3tools/contracts/composerContext";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
   decodeComposerContextClipboardHtml,
   encodeComposerContextFragment,
-} from "@falq/shared/composerContextClipboard";
+} from "@t3tools/shared/composerContextClipboard";
 import { expect, it } from "vite-plus/test";
 
 import { copySnapshot } from "./copySnapshot";

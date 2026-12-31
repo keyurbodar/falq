@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 axum.workspace = true
 bytes.workspace = true
 papaya.workspace = true

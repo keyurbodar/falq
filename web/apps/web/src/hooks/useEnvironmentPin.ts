@@ -1,17 +1,16 @@
-import { errorDisplayMessage } from "@falq/client-runtime/errors";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@falq/client-runtime/state/runtime";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { ResolvedKeybindingsConfig } from "@falq/contracts/keybindings";
+} from "@t3tools/client-runtime/state/runtime";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import { useMessages, msg } from "gt-react";
 import type { KeyboardEvent } from "react";
 
 import { isProjectPinShortcut } from "../components/ProjectPinButton";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { environmentCatalog } from "../connection/catalog";
-import { isFalqMachineEnvironmentId, setFalqMachinePinned } from "../state/falqMachines";
 
 import { useAtomCommand } from "../state/use-atom-command";
 
@@ -50,10 +49,6 @@ export function useSetEnvironmentPinned() {
   const m = useMessages();
   const setPinned = useAtomCommand(environmentCatalog.setPinned, { reportFailure: false });
   return (environmentId: EnvironmentId, pinned: boolean) => {
-    if (isFalqMachineEnvironmentId(environmentId)) {
-      setFalqMachinePinned(environmentId, pinned);
-      return;
-    }
     void setPinned({ environmentId, pinned }).then((result) => {
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);

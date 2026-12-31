@@ -1,7 +1,7 @@
 import { useMessages } from "gt-react";
 import { useLayoutEffect } from "react";
-import type { RunId } from "@falq/contracts/baseSchemas";
-import type { ToolCallVisibility } from "@falq/contracts/settings";
+import type { RunId } from "@t3tools/contracts/baseSchemas";
+import type { ToolCallVisibility } from "@t3tools/contracts/settings";
 import type { TimelineEntry } from "../../session-logic";
 import {
   timelineTurnFoldRunIdsByEntryId,
@@ -58,6 +58,7 @@ export function useThreadFindPositionReader({
             isWorking,
             runlessWorkActive,
             toolCallVisibility,
+            foldBackgroundUpdates,
           },
           m,
         );

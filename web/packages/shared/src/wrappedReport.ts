@@ -1,4 +1,4 @@
-import type { WrappedFamily, WrappedHistory, WrappedModel } from "@falq/contracts/wrapped";
+import type { WrappedFamily, WrappedHistory, WrappedModel } from "@t3tools/contracts/wrapped";
 import * as DateTime from "effect/DateTime";
 
 import { formatUsageDay } from "./usageFormat.ts";
@@ -205,7 +205,7 @@ export interface WrappedReport {
     readonly launchedAt: number;
     readonly triedAt: number;
   }>;
-  /** API-price USD from Falq's own turns, only when at least $20 was priced. */
+  /** API-price USD from T3 Code's own turns, only when at least $20 was priced. */
   readonly spend?: {
     /** Earliest priced day (`YYYY-MM-DD`). */
     readonly since: string;
@@ -216,7 +216,7 @@ export interface WrappedReport {
     readonly models: ReadonlyArray<{ readonly model: WrappedModel; readonly usd: number }>;
     /** Everything beyond the top 3 models (including unlisted models). */
     readonly restUsd: number;
-    /** What the compared days cost, and its place among everyone's Falq spend if in the top 10%. */
+    /** What the compared days cost, and its place among everyone's T3 Code spend if in the top 10%. */
     readonly recentUsd: number;
     readonly topPercent?: number;
     /** Single highest-spend day across all machines. */
@@ -325,6 +325,8 @@ function topPercent(
   const index = cutoffs.findLastIndex((cutoff) => value >= cutoff);
   if (index < 0) return null;
   const from = cutoffs[index]!;
+  // Cutoffs tie where many people share a value, and all of them are in the first one's percent.
+  if (value === from) return cutoffPercent(cutoffs.indexOf(from), cutoffs.length);
   const to = cutoffs[index + 1];
   const percent = cutoffPercent(index, cutoffs.length);
   if (to === undefined) return percent;
@@ -539,7 +541,7 @@ const launchId = ({ name, family }: WrappedModel) => {
 
 function launches(prompts: ReadonlyArray<Sent>): WrappedReport["launches"] {
   const tried = new Map<string, { readonly model: WrappedModel; readonly triedAt: number }>();
-  // Falq did not always store which model a prompt went to.
+  // T3 Code did not always store which model a prompt went to.
   let knownFrom = Infinity;
   for (const { model, sentAt } of prompts) {
     if (model === undefined) continue;

@@ -1,17 +1,17 @@
-import type { OrchestrationProjectShell } from "@falq/contracts/orchestrationProject";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type {
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItemStatus,
   OrchestrationV2Subagent,
-} from "@falq/contracts/orchestrationV2";
-import type { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   resolveSubagentMetadata,
   subagentCardPreview,
-} from "@falq/client-runtime/state/subagent-display";
-import { formatSelectedEffort } from "@falq/client-runtime/state/thread-execution";
-import { resolveSelectableModel } from "@falq/shared/model";
+} from "@t3tools/client-runtime/state/subagent-display";
+import { formatSelectedEffort } from "@t3tools/client-runtime/state/thread-execution";
+import { resolveSelectableModel } from "@t3tools/shared/model";
 import { getTraitsSpeedDisplay, TraitsSpeedIcon } from "./TraitsSpeed";
 import { useGT, useMessages } from "gt-react";
 import type { ReactNode } from "react";

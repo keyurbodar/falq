@@ -1,16 +1,16 @@
-import { EasDeviceHostConfig, SimlockDeviceHostConfig } from "@falq/contracts/device";
+import { EasDeviceHostConfig, SimlockDeviceHostConfig } from "@t3tools/contracts/device";
 import {
   type ServerSettings,
   TextGeneratorConfig,
   UsageLimitSourceConfig,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import {
   isSecretReference,
   secretReferencesInSettings,
-} from "@falq/contracts/settingsSecretValue";
-import { CLOUD_SPEECH_LABELS, CloudSpeechProvider } from "@falq/contracts/speech";
-import { getProviderClient } from "@falq/client-runtime/provider-clients";
-import { sourceControlClients } from "@falq/client-runtime/source-control-clients";
+} from "@t3tools/contracts/settingsSecretValue";
+import { CLOUD_SPEECH_LABELS, CloudSpeechProvider } from "@t3tools/contracts/speech";
+import { getProviderClient } from "@t3tools/client-runtime/provider-clients";
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";
@@ -18,7 +18,7 @@ import type { MessageResolver } from "../../i18n/messages";
 import {
   deriveProviderSettingsFields,
   type SettingsFormDefinition,
-} from "@falq/client-runtime/provider-settings-form";
+} from "@t3tools/client-runtime/provider-settings-form";
 
 type SecretUseSettings = Pick<
   ServerSettings,

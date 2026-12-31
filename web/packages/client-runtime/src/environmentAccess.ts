@@ -19,15 +19,15 @@ import {
   AuthTerminalReadScope,
   type ServerAuthSessionMethod,
   sessionGrantsScope,
-} from "@falq/contracts/auth";
-import type { AuthSessionId, EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { AdvertisedEndpoint } from "@falq/contracts/remoteAccess";
-import type { ServerDirectEndpoint } from "@falq/contracts/server";
-import { createAdvertisedEndpoint } from "@falq/shared/advertisedEndpoint";
-import { isLocalLoopbackHost, isWildcardHost } from "@falq/shared/hostClassification";
-import { setPairingTokenOnUrl } from "@falq/shared/remote";
-import { parseUrl } from "@falq/shared/url";
-import { sessionPermissionsUnavailableMessage } from "@falq/shared/authScopeOptions";
+} from "@t3tools/contracts/auth";
+import type { AuthSessionId, EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
+import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
+import { createAdvertisedEndpoint } from "@t3tools/shared/advertisedEndpoint";
+import { isLocalLoopbackHost, isWildcardHost } from "@t3tools/shared/hostClassification";
+import { setPairingTokenOnUrl } from "@t3tools/shared/remote";
+import { parseUrl } from "@t3tools/shared/url";
+import { sessionPermissionsUnavailableMessage } from "@t3tools/shared/authScopeOptions";
 import * as DateTime from "effect/DateTime";
 import { mSource, msg, part as gtPart, plural, type M } from "gt-i18n";
 

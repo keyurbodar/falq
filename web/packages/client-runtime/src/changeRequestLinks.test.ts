@@ -1,6 +1,6 @@
-import { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { RepositoryIdentity } from "@falq/contracts/environment";
-import { SourceControlProviderKind } from "@falq/contracts/sourceControl";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

@@ -1,15 +1,15 @@
-import type { RepositoryIdentity } from "@falq/contracts/environment";
+import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import {
   IssueTrackerKind,
   issueTrackerBindingScopes,
   type IssueRef,
   type IssueTrackerConnectionList,
-} from "@falq/contracts/issue";
+} from "@t3tools/contracts/issue";
 import {
   LINEAR_HOST,
   LINEAR_KIND,
   parseLinearIssueUrl,
-} from "@falq/issue-tracker-linear/shared/issueUrl";
+} from "@t3tools/issue-tracker-linear/shared/issueUrl";
 
 import { sourceControlClients } from "./sourceControlClients.ts";
 import type { EnvironmentProject } from "./state/shell.ts";
@@ -113,7 +113,7 @@ function resolveStandaloneIssueLink<Project extends LinkProject>(
   const bindings = { ...trackers.bindings, ...trackers.accountBindings };
   const onTracker = projects.flatMap((project) => {
     const binding = bindings[project.id];
-    return binding !== undefined && binding.tracker === tracker && accounts.has(binding.accountId ?? null)
+    return binding?.tracker === tracker && accounts.has(binding.accountId ?? null)
       ? [{ project, binding }]
       : [];
   });

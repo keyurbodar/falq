@@ -2,17 +2,17 @@ import type {
   AttachmentCreateUploadUrlInput,
   AttachmentCreateUploadUrlResult,
   AttachmentDeleteInput,
-} from "@falq/contracts/assets";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+} from "@t3tools/contracts/assets";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-} from "@falq/contracts/chatAttachment";
-import { WS_METHODS } from "@falq/contracts/rpc";
+} from "@t3tools/contracts/chatAttachment";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { GENERIC_MIME_TYPES, imageMimeTypeFromBytes } from "@falq/shared/image";
+import { GENERIC_MIME_TYPES, imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
 import type * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -224,6 +224,22 @@ export function runAttachmentUploadCycle<E, RE, TE>(input: {
  */
 export function clampFileAttachmentUploadBytes(advertisedMaxUploadBytes: number): number {
   return Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_FILE_BYTES);
+}
+
+/** The largest file a server takes: null when it takes none, the contract's cap until its config is known. */
+export function serverFileAttachmentLimit(
+  config:
+    | {
+        readonly environment: {
+          readonly capabilities: { readonly fileAttachments?: { readonly maxUploadBytes: number } };
+        };
+      }
+    | null
+    | undefined,
+): number | null {
+  if (!config) return PROVIDER_SEND_TURN_MAX_FILE_BYTES;
+  const advertised = config.environment.capabilities.fileAttachments?.maxUploadBytes;
+  return advertised === undefined ? null : clampFileAttachmentUploadBytes(advertised);
 }
 
 /**

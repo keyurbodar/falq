@@ -1,5 +1,5 @@
-import type { RunId } from "@falq/contracts/baseSchemas";
-import { isSubstantiveReply, type TurnFoldReplyEntry } from "@falq/shared/turnFoldReplies";
+import type { RunId } from "@t3tools/contracts/baseSchemas";
+import { isSubstantiveReply, type TurnFoldReplyEntry } from "@t3tools/shared/turnFoldReplies";
 
 export {
   findTerminalTurnFoldAssistantIndex,
@@ -8,7 +8,7 @@ export {
   selectTurnFoldSteerAnswerIds,
   turnItemFoldReplyEntry,
   type TurnFoldReplyEntry,
-} from "@falq/shared/turnFoldReplies";
+} from "@t3tools/shared/turnFoldReplies";
 
 /** Match wakes to the launching run first. A visible answer starts a new fold for the next
  * wake, and subsequent brief updates belong to that fold until another answer. */

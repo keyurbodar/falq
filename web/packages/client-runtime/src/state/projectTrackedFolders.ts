@@ -1,6 +1,6 @@
-import { PROJECT_TRACKED_FOLDERS_MAX, type ProjectTrackedFolder } from "@falq/contracts/project";
-import type { WorkspaceScannedFolder } from "@falq/contracts/workspaceFolders";
-import { normalizeFileMetadataPath } from "@falq/shared/path";
+import { PROJECT_TRACKED_FOLDERS_MAX, type ProjectTrackedFolder } from "@t3tools/contracts/project";
+import type { WorkspaceScannedFolder } from "@t3tools/contracts/workspaceFolders";
+import { normalizeFileMetadataPath } from "@t3tools/shared/path";
 
 /**
  * Folders a project's `.code-workspace` file lists that the project does not cover yet. The

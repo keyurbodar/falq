@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { ThreadStructureTurnItem } from "@falq/client-runtime/state/shell";
+import type { ThreadStructureTurnItem } from "@t3tools/client-runtime/state/shell";
 import {
   ContextTransferId,
   ProviderThreadId,
   RunId,
   ThreadId,
-} from "@falq/contracts/baseSchemas";
-import { OrchestrationV2ProviderTurnTokenUsage } from "@falq/contracts/orchestrationV2";
+} from "@t3tools/contracts/baseSchemas";
+import { OrchestrationV2ProviderTurnTokenUsage } from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
 import { formatContextWindowCompactionMessage } from "../components/chat/compaction.logic";
 import * as DateTime from "effect/DateTime";
@@ -16,7 +16,7 @@ import {
   deriveLatestContextWindowSnapshot,
   latestProviderTurnTokenUsage,
   shouldOfferResumeCompaction,
-} from "@falq/client-runtime/state/context-window";
+} from "@t3tools/client-runtime/state/context-window";
 
 const decodeTokenUsage = Schema.decodeSync(OrchestrationV2ProviderTurnTokenUsage);
 

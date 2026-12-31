@@ -1,4 +1,4 @@
-import type { PreviewViewportSetting } from "@falq/contracts/preview";
+import type { PreviewViewportSetting } from "@t3tools/contracts/preview";
 import {
   type BackgroundActivityProfile,
   type BackgroundActivitySettings,
@@ -8,12 +8,12 @@ import {
   DEFAULT_UNIFIED_SETTINGS,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 import {
   normalizeBackgroundActivitySettings,
   normalizeServerBackgroundActivitySettings,
   resolveServerBackgroundActivitySettings,
-} from "@falq/shared/backgroundActivitySettings";
+} from "@t3tools/shared/backgroundActivitySettings";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import { mSource, msg } from "gt-react";

@@ -1,20 +1,20 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import { useAuth } from "~/cloud/clerkStub";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { useAuth } from "@clerk/react";
 import { useAtomValue } from "@effect/atom-react";
 import {
   managedCapabilityDenial,
   managedRuntimeModeDenial,
-} from "@falq/client-runtime/contract-labels";
-import { offersLinkedEnvironments } from "@falq/client-runtime/link-request";
+} from "@t3tools/client-runtime/contract-labels";
+import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
 import {
   AuthAccessWriteScope,
   AuthMcpClientAccess,
   AuthRelayReadScope,
   mcpClientScopes,
   sessionGrantsScope,
-} from "@falq/contracts/auth";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
-import type { EnvironmentConnectReachability } from "@falq/contracts/environmentHttp";
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentConnectReachability } from "@t3tools/contracts/environmentHttp";
 import { useNavigate } from "@tanstack/react-router";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import * as Option from "effect/Option";
@@ -23,7 +23,7 @@ import { type M, msg, T, useGT, useMessages, Var } from "gt-react";
 import { type ReactNode, useEffect, useEffectEvent, useState } from "react";
 
 import { checkReachability, readLinkState } from "~/cloud/linkEnvironmentAtoms";
-import { isManagedTunnelActive } from "@falq/client-runtime/t3-connect-state";
+import { isManagedTunnelActive } from "@t3tools/client-runtime/t3-connect-state";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { readCachedCloudLinkState } from "~/cloud/cloudLinkState";
 import { useCloudLinkController } from "~/cloud/useCloudLinkController";

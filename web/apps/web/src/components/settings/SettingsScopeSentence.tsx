@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
-import { EnvironmentId } from "@falq/contracts/baseSchemas";
-import { resolveEnvironmentMachineKind } from "@falq/contracts/server";
-import { fileDisplayName, foldSearchText } from "@falq/shared/path";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
+import { fileDisplayName, foldSearchText } from "@t3tools/shared/path";
 import { CheckIcon, ChevronDownIcon, FolderIcon, LayersIcon } from "lucide-react";
 import { Fragment, useState, type ReactNode } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";

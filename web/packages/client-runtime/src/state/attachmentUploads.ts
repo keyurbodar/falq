@@ -1,6 +1,6 @@
 import { msg } from "gt-i18n";
 import { MarkedText, messageFromError, translatableMessage } from "../errors/translatable.ts";
-import type { EnvironmentId } from "@falq/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
@@ -13,6 +13,13 @@ import * as Semaphore from "effect/Semaphore";
 
 import { setBackgroundUse } from "../connection/backgroundUse.ts";
 import { shouldRetryThreadOutboxDelivery } from "./threadOutbox.ts";
+
+/** What fixes a refused upload, or null when the status does not say. */
+export function attachmentUploadAdvice(status: number): string | null {
+  if (status === 413) return msg("File too large. Try a smaller file.");
+  if (status === 507) return msg("Not enough disk space. Free up space on the server and retry.");
+  return null;
+}
 
 export class AttachmentUploadError extends Schema.TaggedError<AttachmentUploadError>()(
   "AttachmentUploadError",

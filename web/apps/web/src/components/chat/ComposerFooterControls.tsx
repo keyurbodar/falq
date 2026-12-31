@@ -1,7 +1,7 @@
-import type { ModelSelection } from "@falq/contracts/modelSelection";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { RuntimeMode } from "@falq/contracts/providerPolicy";
-import { createModelSelection, normalizeSelectionOptions } from "@falq/shared/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { createModelSelection, normalizeSelectionOptions } from "@t3tools/shared/model";
 import { T, useGT, useMessages } from "gt-react";
 import { type ComponentProps, memo, use, useId, useRef, useState } from "react";
 
@@ -323,6 +323,7 @@ export function ComposerModelPicker({
             createModelSelection(instanceId, model, rememberedModelOptions(instanceId, model)),
             entry?.driverKind,
             entry?.models.find((candidate) => candidate.slug === model)?.capabilities,
+            current.findLast((selection) => selection.instanceId === instanceId),
           ),
         ];
     if (next.length > 1) {

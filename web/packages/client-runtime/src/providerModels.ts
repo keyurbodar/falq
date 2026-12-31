@@ -1,19 +1,19 @@
-import { isManagedSettingPath, type ManagedPolicySummary } from "@falq/contracts/managedPolicy";
-import type { ProviderInstanceId } from "@falq/contracts/providerInstance";
-import type { ServerProvider, ServerProviderModel } from "@falq/contracts/server";
+import { isManagedSettingPath, type ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider, ServerProviderModel } from "@t3tools/contracts/server";
 import type {
   ModelPreferences,
   ServerSettings,
   ServerSettingsPatch,
-} from "@falq/contracts/settings";
-import type { CustomModelDefinition } from "@falq/shared/model";
-import { foldSearchText } from "@falq/shared/path";
+} from "@t3tools/contracts/settings";
+import type { CustomModelDefinition } from "@t3tools/shared/model";
+import { foldSearchText } from "@t3tools/shared/path";
 import {
   applyServerSettingsPatch,
   modelFavoriteChanges,
   resolveModelFavoriteSlug,
   resolveModelPreferences,
-} from "@falq/shared/serverSettings";
+} from "@t3tools/shared/serverSettings";
 import { type M, type Msg, msg, part, plural } from "gt-i18n";
 
 import { readInstanceCustomModels, supportsCustomModels } from "./customModelEditor.ts";

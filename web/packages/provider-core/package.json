@@ -1,5 +1,5 @@
 {
-  "name": "@falq/provider-core",
+  "name": "@t3tools/provider-core",
   "private": true,
   "type": "module",
   "exports": {
@@ -55,8 +55,8 @@
     "./server/usageLimits": "./src/server/usageLimits.ts"
   },
   "dependencies": {
-    "@falq/contracts": "workspace:*",
-    "@falq/shared": "workspace:*",
+    "@t3tools/contracts": "workspace:*",
+    "@t3tools/shared": "workspace:*",
     "effect": "catalog:"
   },
   "devDependencies": {

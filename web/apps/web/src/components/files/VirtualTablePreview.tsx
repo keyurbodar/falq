@@ -1,6 +1,6 @@
 /* oxlint-disable react/no-array-index-key -- Positions identify source rows and columns. */
 import { toTsv } from "@betteroffice/xlsx/headless";
-import { isSignedNumberDisplay, isSignedNumberText } from "@falq/client-runtime/signed-number";
+import { isSignedNumberDisplay, isSignedNumberText } from "@t3tools/client-runtime/signed-number";
 import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { useClientSettings } from "~/hooks/useSettings";
 import { observeResize } from "~/lib/observeResize";
@@ -568,6 +568,8 @@ function ScaledRows(
   const onWheel = useEffectEvent((event: WheelEvent) => {
     const node = ref.current;
     if (!node || event.ctrlKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+    if (event.shiftKey && (props.hasHorizontalOverflow || node.scrollWidth > node.clientWidth))
+      return;
     const delta =
       event.deltaY * (event.deltaMode === 1 ? 29 : event.deltaMode === 2 ? node.clientHeight : 1);
     if (!delta) return;

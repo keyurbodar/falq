@@ -1,15 +1,15 @@
-import { thrownErrorMessage } from "@falq/client-runtime/errors";
-import type { EnvironmentId, ProjectId } from "@falq/contracts/baseSchemas";
-import type { ScopedThreadRef } from "@falq/contracts/environment";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   pullRequestLinkProject,
   resolveLinkPullRequestInput,
-} from "@falq/client-runtime/pull-request-link-input";
-import { scopedThreadKey } from "@falq/client-runtime/environment";
+} from "@t3tools/client-runtime/pull-request-link-input";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
-import { settlePromise, squashAtomCommandFailure } from "@falq/client-runtime/state/runtime";
+import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { usePullRequestPreviewTarget } from "~/lib/openPullRequestLink";
 import { cn } from "~/lib/utils";
@@ -148,6 +148,7 @@ function LinkPullRequestDialog({ open, threadRef, onOpenChange }: LinkPullReques
   const resolveMessage = useMessages();
   const inputRef = useRef<HTMLInputElement>(null);
   const submittingRef = useRef(false);
+  const validationId = useId();
   const [reference, setReference] = useState("");
   const [dirty, setDirty] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -230,6 +231,8 @@ function LinkPullRequestDialog({ open, threadRef, onOpenChange }: LinkPullReques
               </InputGroupAddon>
               <InputGroupInput
                 ref={inputRef}
+                aria-invalid={validation !== null || undefined}
+                aria-describedby={validation !== null ? validationId : undefined}
                 font="mono"
                 placeholder={gt`Pull request URL or #42`}
                 value={reference}
@@ -254,6 +257,7 @@ function LinkPullRequestDialog({ open, threadRef, onOpenChange }: LinkPullReques
               />
             </InputGroup>
             <p
+              id={validationId}
               aria-live="polite"
               aria-atomic="true"
               className={validation === null ? "sr-only" : "mt-4 text-destructive text-xs"}

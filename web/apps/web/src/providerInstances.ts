@@ -1,18 +1,18 @@
 import * as Function from "effect/Function";
-import type { ProjectId } from "@falq/contracts/baseSchemas";
-import { DEFAULT_MODEL_BY_PROVIDER } from "@falq/contracts/model";
-import type { ModelSelection } from "@falq/contracts/modelSelection";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   defaultInstanceIdForDriver,
   ProviderInstanceId,
   type ProviderDriverKind,
-} from "@falq/contracts/providerInstance";
+} from "@t3tools/contracts/providerInstance";
 import type {
   ServerProvider,
   ServerProviderModel,
   ServerProviderState,
-} from "@falq/contracts/server";
-import { resolveReportedProviderEnabled, type ServerSettings } from "@falq/contracts/settings";
+} from "@t3tools/contracts/server";
+import { resolveReportedProviderEnabled, type ServerSettings } from "@t3tools/contracts/settings";
 import {
   isProviderSnapshotHealthy,
   isProviderSnapshotPickerReady,
@@ -20,7 +20,7 @@ import {
   resolveProviderInstanceDisplayName,
   resolveProviderInstanceInitials,
   shouldShowInstanceBadge,
-} from "@falq/client-runtime/state/provider-instance-display";
+} from "@t3tools/client-runtime/state/provider-instance-display";
 
 export { normalizeProviderAccentColor, resolveProviderInstanceInitials, shouldShowInstanceBadge };
 

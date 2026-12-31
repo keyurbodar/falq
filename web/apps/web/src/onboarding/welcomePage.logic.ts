@@ -1,13 +1,13 @@
 import {
   managedCapabilityDenial,
   type ManagedPolicySummary,
-} from "@falq/contracts/managedPolicy";
-import { ProviderDriverKind, ProviderInstanceId } from "@falq/contracts/providerInstance";
-import { isProviderAvailable, type ServerProvider } from "@falq/contracts/server";
+} from "@t3tools/contracts/managedPolicy";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { isProviderAvailable, type ServerProvider } from "@t3tools/contracts/server";
 import {
   resolveProjectProviderInstanceEnabled,
   type ServerSettings,
-} from "@falq/contracts/settings";
+} from "@t3tools/contracts/settings";
 
 import { getOnboardingProviderState } from "./providerReadiness.logic";
 

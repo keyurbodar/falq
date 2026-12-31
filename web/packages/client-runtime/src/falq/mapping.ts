@@ -48,8 +48,22 @@ scheduledTaskSendMode: true, scheduledTaskGateScripts: true, peerLinks: true, pe
 guestShareList: true, requiredWorktreeBootstrap: true, deleteOldToolCalls: true, fastWorktreeCheckout: true,
 createWorktreeAhead: true, providerWorkspaceSnapshotsOnDemand: true, agentActivityPublishing: true,
 commandOutputStreaming: true, threadHandoffBlocked: false, voiceTranscription: true, voicePcm16: true, } as const;
-export function falqDescriptor( httpBaseUrl: string,
-health: Pick<FalqHealth, "status" | "engine" | "version"> & Partial<Pick<FalqHealth, "environment_id" | "hostname" | "os" | "tailscale_peer">>, ): ExecutionEnvironmentDescriptor {
+export type FalqDescriptorHealthInput =
+  | (Pick<FalqHealth, "status" | "engine" | "version"> & Partial<Pick<FalqHealth, "environment_id" | "hostname" | "os" | "tailscale_peer">>)
+  | {
+      readonly ok: boolean;
+      readonly service?: string;
+      readonly version: string;
+      readonly epoch?: string;
+      readonly environment_id?: string;
+      readonly hostname?: string;
+      readonly os?: string;
+      readonly tailscale_peer?: boolean;
+    };
+export function falqDescriptor(
+  httpBaseUrl: string,
+  health: FalqDescriptorHealthInput,
+): ExecutionEnvironmentDescriptor {
 return { environmentId: falqEnvironmentId(httpBaseUrl, health.environment_id),
 label: health.hostname?.trim() || new URL(httpBaseUrl).hostname || "Falq", platform: { os: falqPlatformOs(health.os), arch: "other" },
 serverVersion: health.version === "" ? "unknown" : health.version, orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,

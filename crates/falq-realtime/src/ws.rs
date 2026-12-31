@@ -2,6 +2,8 @@
 //! + `permessage-deflate` + `sonic-rs` SIMD JSON + live broadcast fan-out + cross-origin guard).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
@@ -19,6 +21,16 @@ use crate::{
     EventFrame, FALQ_SOCKET_PROTOCOL, Hub, MAX_WS_MESSAGE_BYTES, RecoveryStatus,
     encode_packed_frame,
 };
+
+/// Callback type for dispatching JSON-RPC 2.0 requests received over `/ws`.
+pub type WsRpcDispatchFn = Arc<
+    dyn Fn(
+            String,
+            serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, DomainError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Query parameters accepted on `/ws`.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -58,6 +70,18 @@ pub async fn ws_upgrade_handler(
     Query(query): Query<WsQuery>,
     State(hub): State<Arc<Hub>>,
 ) -> Response {
+    ws_upgrade_with_rpc(ws, headers, query, hub, None).await
+}
+
+/// Upgrades `/ws` with an optional JSON-RPC 2.0 dispatcher so non-subscription frames execute
+/// against `falq-api`'s 285-variant `RpcMethod` router directly over the WebSocket.
+pub async fn ws_upgrade_with_rpc(
+    ws: IncomingUpgrade,
+    headers: HeaderMap,
+    query: WsQuery,
+    hub: Arc<Hub>,
+    rpc_dispatch: Option<WsRpcDispatchFn>,
+) -> Response {
     if !is_origin_allowed(&headers, &[]) {
         let err = DomainError::Forbidden {
             code: "forbidden_origin",
@@ -94,7 +118,7 @@ pub async fn ws_upgrade_handler(
     tokio::spawn(async move {
         match upgrade_fut.await {
             Ok(socket) => {
-                if let Err(err) = handle_ws_connection(socket, hub, use_pack).await {
+                if let Err(err) = handle_ws_connection(socket, hub, use_pack, rpc_dispatch).await {
                     tracing::debug!("ws closed: {err}");
                 }
             }
@@ -109,6 +133,7 @@ async fn handle_ws_connection(
     mut socket: HttpWebSocket,
     hub: Arc<Hub>,
     use_pack: bool,
+    rpc_dispatch: Option<WsRpcDispatchFn>,
 ) -> Result<(), yawc::WebSocketError> {
     let (out_tx, mut out_rx) = mpsc::channel::<EventFrame>(256);
     let mut forwarders: HashMap<String, JoinHandle<()>> = HashMap::new();
@@ -146,6 +171,7 @@ async fn handle_ws_connection(
                             use_pack,
                             &out_tx,
                             &mut forwarders,
+                            rpc_dispatch.as_ref(),
                         ).await?;
                     }
                     OpCode::Pong => {
@@ -175,6 +201,7 @@ async fn handle_client_text(
     use_pack: bool,
     out_tx: &mpsc::Sender<EventFrame>,
     forwarders: &mut HashMap<String, JoinHandle<()>>,
+    rpc_dispatch: Option<&WsRpcDispatchFn>,
 ) -> Result<(), yawc::WebSocketError> {
     let Ok(req) = sonic_rs::from_slice::<sonic_rs::Value>(payload) else {
         return Ok(());
@@ -323,7 +350,34 @@ async fn handle_client_text(
                 socket.send(Frame::text(raw)).await?;
             }
         }
-        _ => {}
+        _ => {
+            if let Some(dispatch) = rpc_dispatch
+                && !method.is_empty()
+            {
+                let parsed_req: serde_json::Value =
+                    serde_json::from_slice(payload).unwrap_or(serde_json::Value::Null);
+                let rpc_id = parsed_req.get("id").cloned();
+                let rpc_params = parsed_req
+                    .get("params")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let response_json = match dispatch(method.to_owned(), rpc_params).await {
+                    Ok(result) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": result,
+                    }),
+                    Err(err) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "error": err.to_wire_body(None),
+                    }),
+                };
+                if let Ok(raw) = serde_json::to_string(&response_json) {
+                    socket.send(Frame::text(raw)).await?;
+                }
+            }
+        }
     }
 
     Ok(())

@@ -10,11 +10,13 @@
 
 pub mod openapi;
 pub mod rpc_router;
+pub mod turn_runner;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,6 +26,7 @@ use falq_harnesses::HarnessService;
 use falq_ops::{OpsService, ServerAuthPolicy};
 use falq_orchestration::OrchestrationService;
 use falq_realtime::Hub;
+use falq_realtime::ws::{WsQuery, WsRpcDispatchFn, ws_upgrade_with_rpc};
 use falq_runtime_io::RuntimeIo;
 use falq_scm::ScmService;
 use falq_store::Store;
@@ -33,7 +36,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tower_http::compression::CompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::services::{ServeDir, ServeFile};
 use utoipa::ToSchema;
+use yawc::IncomingUpgrade;
 
 /// Maximum raw blob upload size (25 MiB, Spec 02 §5).
 pub const MAX_BLOB_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
@@ -50,6 +55,7 @@ pub struct AppState {
     pub workflows: Arc<WorkflowsRuntime>,
     pub runtime_io: Arc<RuntimeIo>,
     pub ops: Arc<OpsService>,
+    pub turn_runner: Arc<turn_runner::TurnRunner>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -104,6 +110,11 @@ impl AppState {
             ServerAuthPolicy::default(),
         )
         .await?;
+        let turn_runner = Arc::new(turn_runner::TurnRunner::new(
+            Arc::clone(&orchestration),
+            Arc::clone(&harnesses),
+            Arc::clone(&hub),
+        ));
 
         Ok(Arc::new(Self {
             store,
@@ -115,6 +126,7 @@ impl AppState {
             workflows,
             runtime_io,
             ops,
+            turn_runner,
         }))
     }
 }
@@ -142,14 +154,16 @@ pub struct RpcResponseBody {
     pub error: Option<WireErrorBody>,
 }
 
-/// Builds the complete `axum 0.8` edge router for `falq`.
+/// Builds the complete `axum 0.8` edge router for `falq` without static SPA serving.
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let hub_for_ws = Arc::clone(&state.hub);
-    let ws_router = Router::new()
-        .route("/ws", get(falq_realtime::ws::ws_upgrade_handler))
-        .with_state(hub_for_ws);
+    build_router_with_web_dir(state, None)
+}
 
-    Router::new()
+/// Builds the complete `axum 0.8` edge router for `falq`, optionally serving a built SPA
+/// directory (`web/apps/web/dist`) with `index.html` fallback.
+pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>) -> Router {
+    let mut router = Router::new()
+        .route("/ws", get(ws_rpc_handler))
         .route("/health", get(health_handler))
         .route("/api/v1/probe", get(probe_handler))
         .route("/openapi.json", get(openapi_handler))
@@ -160,10 +174,42 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/websocket-ticket/{use_kind}", post(ws_ticket_handler))
         .route("/api/guest/{share_id}/render", get(guest_render_handler))
         .route("/api/v1/guest/{share_id}/render", get(guest_render_handler))
-        .with_state(state)
-        .merge(ws_router)
+        .with_state(state);
+
+    if let Some(dist_dir) = web_dist
+        && dist_dir.is_dir()
+    {
+        let index_file = dist_dir.join("index.html");
+        let serve = ServeDir::new(dist_dir).fallback(ServeFile::new(index_file));
+        router = router.fallback_service(serve);
+    }
+
+    router
         .layer(RequestBodyLimitLayer::new(MAX_BLOB_UPLOAD_BYTES))
         .layer(CompressionLayer::new())
+}
+
+async fn ws_rpc_handler(
+    ws: IncomingUpgrade,
+    headers: HeaderMap,
+    Query(query): Query<WsQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let hub = Arc::clone(&state.hub);
+    let dispatch: WsRpcDispatchFn = Arc::new(move |method_name: String, params: Value| {
+        let st = Arc::clone(&state);
+        Box::pin(async move {
+            let Ok(method) = method_name.parse::<RpcMethod>() else {
+                return Err(DomainError::NotFound {
+                    resource: "rpc_method",
+                    id: method_name,
+                    code: "unknown_rpc_method",
+                });
+            };
+            rpc_router::dispatch_rpc(&st, method, params).await
+        })
+    });
+    ws_upgrade_with_rpc(ws, headers, query, hub, Some(dispatch)).await
 }
 
 fn domain_error_response(err: &DomainError) -> Response {

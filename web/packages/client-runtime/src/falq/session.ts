@@ -50,8 +50,26 @@ const socketFailure = (e: FalqSocketClosedError): ConnectionAttemptError =>
 e.code === FALQ_TOKEN_EXPIRED_CLOSE ? keyRefused() : new ConnectionTransientError({ reason: "transport", detail: e.message });
 const tokenOf = (p: PreparedConnection): string | null => p.httpAuthorization?._tag === "Bearer" ? p.httpAuthorization.token : null;
 const isKnownEnvId = (id: EnvironmentId) => !PLACEHOLDER_ENV_IDS.has(String(id).trim().toLowerCase()); export const fetchFalqDescriptor = (
-httpBaseUrl: string, options: Pick<FalqTransportOptions, "fetch"> = {}, ): Effect.Effect<ExecutionEnvironmentDescriptor, ConnectionAttemptError> =>
-makeFalqClient({ httpBaseUrl, ...options }).health.pipe(Effect.map((h) => falqDescriptor(httpBaseUrl, h)), Effect.mapError(requestFailure));
+httpBaseUrl: string, options: Pick<FalqTransportOptions, "fetch"> = {}, ): Effect.Effect<ExecutionEnvironmentDescriptor, ConnectionAttemptError> => {
+const client = makeFalqClient({ httpBaseUrl, ...options });
+return client.health.pipe(
+  Effect.flatMap((h) => {
+    if (h.hostname && h.environment_id) return Effect.succeed(falqDescriptor(httpBaseUrl, h));
+    return client.probe.pipe(
+      Effect.map((p) =>
+        falqDescriptor(httpBaseUrl, {
+          ...h,
+          hostname: h.hostname || (typeof p.hostname === "string" ? p.hostname : ""),
+          environment_id: h.environment_id || (typeof p.environment_id === "string" ? p.environment_id : typeof p.environmentId === "string" ? p.environmentId : ""),
+          os: typeof p.os === "string" && p.os !== "" ? p.os : h.os,
+          version: h.version || (typeof p.version === "string" ? p.version : ""),
+        }),
+      ),
+      Effect.catch(() => Effect.succeed(falqDescriptor(httpBaseUrl, h))),
+    );
+  }),
+  Effect.mapError(requestFailure),
+); };
 interface Environment extends FalqEnvironment { readonly storage: FalqSettingsStorage | null; readonly delivered: Set<string>;
 readonly assetUrls: Map<string, string>; bootTerminals?: ReadonlyArray<FalqTerminal> | undefined; }
 const guardedAssetUrl = (client: FalqClient, urls: Map<string, string>, path: string) =>
@@ -256,6 +274,7 @@ Effect.andThen(ping), Effect.timeoutOrElse({ duration: PING_INTERVAL_MS + PING_T
 orElse: () => Effect.fail(new ConnectionTransientError({ reason: "timeout", ...translatableDetail(msg`${{ host: prepared.label }} stopped responding.`) })), }),
 Effect.forever, Effect.catch(fail), )); const methods = makeFalqMethods({
 client, store, terminals, delivered: environment.delivered, openThread: threads.open, run,
+socketRpc: (method, params) => socket.call(method, params),
 onEvent: (listener) => void eventStops.push(store.listenEvents(listener)), saveSettings: (settings) => {
 writeFalqSettings(environment.storage, prepared.environmentId, settings);
 run(client.saveSettings(encodeFalqSettingsJson(settings)).pipe(Effect.ignore)); }, saveProjectFields: (fields, changedProjectId) => {

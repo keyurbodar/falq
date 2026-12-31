@@ -173,8 +173,65 @@ const prAcc = <T extends { readonly ok: boolean; readonly error: string; readonl
 accepted(parse, pr(op), { method: "POST", json });
 const wsQ = (path: string, cwd?: string, extra?: FalqQuery): FalqQuery => ({ ...extra, path, ...(cwd ? { cwd } : {}) });
 const route = interpolateFalqPath;
+let nextRpcId = 1;
+const parseRustHealth = (raw: unknown): Wire.FalqHealth => {
+  const obj = rawObj(raw);
+  if (obj.ok === true && (typeof obj.service === "string" || typeof obj.version === "string" || typeof obj.epoch === "string")) {
+    return {
+      status: "ok",
+      engine: typeof obj.engine === "string" ? obj.engine : typeof obj.service === "string" ? obj.service : "falq",
+      version: typeof obj.version === "string" ? obj.version : "",
+      environment_id: typeof obj.environment_id === "string" ? obj.environment_id : "",
+      hostname: typeof obj.hostname === "string" ? obj.hostname : "",
+      os: typeof obj.os === "string" ? obj.os : "linux",
+      ...(typeof obj.tailscale_peer === "boolean" ? { tailscale_peer: obj.tailscale_peer } : {}),
+    };
+  }
+  return Wire.decodeOrThrow(Wire.parseFalqHealth, raw);
+};
+const health: Effect.Effect<Wire.FalqHealth, FalqRequestError> =
+  request(parseRustHealth, "/api/v1/health").pipe(
+    Effect.catchIf(isMissingRoute, () => request(parseRustHealth, "/health")),
+  );
+const probe: Effect.Effect<Record<string, unknown>, FalqRequestError> = request(rawObj, "/api/v1/probe");
+const requestWsTicket = (useKind?: string): Effect.Effect<Record<string, unknown>, FalqRequestError> =>
+  postJ(useKind ? `/api/auth/websocket-ticket/${segment(useKind)}` : "/api/auth/websocket-ticket");
+const rpcCall = (
+  method: string,
+  params?: unknown,
+  id?: number | string,
+): Effect.Effect<unknown, FalqRequestError> =>
+  request(rawObj, "/api/rpc", {
+    method: "POST",
+    json: { method, params: params ?? {}, id: id ?? nextRpcId++ },
+  }).pipe(
+    Effect.flatMap((envelope) => {
+      if (envelope.error !== null && typeof envelope.error === "object") {
+        const err = envelope.error as Record<string, unknown>;
+        const code = typeof err.code === "string" && err.code !== ""
+          ? err.code
+          : typeof err.code === "number"
+            ? `rpc_${err.code}`
+            : "rpc_error";
+        const message = typeof err.message === "string" && err.message !== ""
+          ? err.message
+          : typeof err.detail === "string" && err.detail !== ""
+            ? err.detail
+            : `Falq refused ${method}.`;
+        const reason = typeof err.reason === "string" && err.reason !== "" ? err.reason : undefined;
+        return Effect.fail(new FalqRequestError({
+          path: "/api/rpc",
+          status: 200,
+          code,
+          message,
+          ...(reason !== undefined ? { reason } : {}),
+        }));
+      }
+      return Effect.succeed("result" in envelope ? envelope.result : envelope);
+    }),
+  );
 type ProjectPatch = { readonly name?: string; readonly root_path?: string; readonly default_model?: string; readonly default_harness?: string; readonly ui_meta_json?: string };
-return { coalescer, route, ...makeGeneratedFalqEndpoints({ httpBaseUrl: options.httpBaseUrl, blobUploadPath: FALQ_BLOB_UPLOAD_PATH, blobHeaders: falqBlobHeaders, blobPath: falqBlobPath, segment, pr, thread, git, projWs, wsQ, send, request, accepted, optional, getJ, postJ, patchJ, putJ, delJ, okPost, okDel, gitPost, prAcc }), }; }
+return { coalescer, route, ...makeGeneratedFalqEndpoints({ httpBaseUrl: options.httpBaseUrl, blobUploadPath: FALQ_BLOB_UPLOAD_PATH, blobHeaders: falqBlobHeaders, blobPath: falqBlobPath, segment, pr, thread, git, projWs, wsQ, send, request, accepted, optional, getJ, postJ, patchJ, putJ, delJ, okPost, okDel, gitPost, prAcc }), health, probe, requestWsTicket, rpcCall, }; }
 export type FalqClient = ReturnType<typeof makeFalqClient>; export const FALQ_BLOB_UPLOAD_PATH = "/api/v1/blobs/raw";
 export const FALQ_BLOB_MAX_BYTES = 25 * 1024 * 1024; export const FALQ_CHAT_THUMBNAIL_MAX_EDGE = 1600;
 export const falqBlobHeaders = (input: { readonly name: string; readonly mimeType: string }) =>

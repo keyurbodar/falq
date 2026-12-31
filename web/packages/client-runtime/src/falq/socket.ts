@@ -116,7 +116,7 @@ inboundFrames = 0;
 /** Binary `bind.Pack` frames decoded so far. */
 inboundBinaryFrames = 0;
 /** Whether a call went out after the last frame came in. */
-awaitingReply = false; readonly #socket: FalqWebSocket; readonly #calls = new Map<number, PendingCall>();
+awaitingReply = false; readonly #socket: FalqWebSocket; readonly #calls = new Map<number | string, PendingCall>();
 readonly #listeners = new Map<string, FalqChannelListener>(); #nextId = 1; #closeError: FalqSocketClosedError | null = null;
 readonly #callWaiters = new Set<() => void>(); #removePageHideListener: (() => void) | null = null;
 constructor(options: FalqWsTransportOptions) { this.cursors = options.cursors ?? new Map(); this.encoding = options.encoding ?? "json";
@@ -162,10 +162,10 @@ this.#dispatch(message.params); return; }
 if ( typeof message.channel === "string" && typeof message.epoch === "string" && typeof message.offset === "number" &&
 typeof message.event === "string"
 ) { this.#dispatch(message); return; }
-if (typeof message.id !== "number") return; const call = this.#calls.get(message.id); if (call === undefined) return;
+if (typeof message.id !== "number" && typeof message.id !== "string") return; const call = this.#calls.get(message.id); if (call === undefined) return;
 this.#calls.delete(message.id); if (isRecord(message.error)) { const { code, message: detail } = message.error; call.reject(
 new FalqRpcError({ method: call.method, code: typeof code === "number" ? code : 0,
-message: typeof detail === "string" ? detail : `Falq refused ${call.method}.`, }), ); } else { call.resolve(message.result); }
+message: typeof detail === "string" && detail !== "" ? detail : typeof code === "string" && code !== "" ? code : `Falq refused ${call.method}.`, }), ); } else { call.resolve(message.result); }
 }
 #dispatch(frame: Record<string, unknown>): void { const { channel, epoch, offset, event, data } = frame; if ( typeof channel !== "string" ||
 typeof epoch !== "string" || typeof offset !== "number" || typeof event !== "string"

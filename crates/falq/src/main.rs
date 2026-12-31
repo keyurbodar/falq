@@ -7,12 +7,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use falq_api::{AppState, build_router, openapi::build_openapi_doc};
+use falq_api::{AppState, build_router_with_web_dir, openapi::build_openapi_doc};
 use falq_harnesses::HarnessWatcher;
 use falq_store::{Store, StoreOptions};
 use tokio_util::sync::CancellationToken;
@@ -34,6 +36,9 @@ enum Commands {
         /// Persistent data directory for falq.db, cache.db, blobs, and vault.key.
         #[arg(long, env = "FALQ_DATA_DIR")]
         data_dir: Option<PathBuf>,
+        /// Optional built Web UI dist directory to serve as SPA fallback.
+        #[arg(long, env = "FALQ_WEB_DIST")]
+        web_dist: Option<PathBuf>,
     },
     /// Print the OpenAPI 3.1 specification as JSON.
     Openapi,
@@ -74,9 +79,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }))?
             );
         }
-        Commands::Serve { bind, data_dir } => {
+        Commands::Serve {
+            bind,
+            data_dir,
+            web_dist,
+        } => {
             let resolved_dir = data_dir.or_else(|| {
                 std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".falq"))
+            });
+            // Single-instance advisory lockfile (Rust std File::try_lock — zero unsafe).
+            let _instance_lock = if let Some(dir) = resolved_dir.as_ref() {
+                std::fs::create_dir_all(dir)?;
+                let lock_path = dir.join("falq.lock");
+                let mut lock_file = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&lock_path)?;
+                if lock_file.try_lock().is_err() {
+                    return Err(format!(
+                        "another falq serve instance already holds lockfile {}",
+                        lock_path.display()
+                    )
+                    .into());
+                }
+                let _ = lock_file.set_len(0);
+                let _ = writeln!(lock_file, "{}", std::process::id());
+                Some(lock_file)
+            } else {
+                None
+            };
+            let resolved_web_dist = web_dist.or_else(|| {
+                let candidate = PathBuf::from("web/apps/web/dist");
+                candidate.is_dir().then_some(candidate)
             });
             let store = Store::open(StoreOptions {
                 data_dir: resolved_dir.clone(),
@@ -123,7 +159,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 HarnessWatcher::start(cwd, Vec::new(), std::sync::Arc::clone(&state.hub)).ok()
             });
 
-            let app = build_router(state);
+            let app = build_router_with_web_dir(state, resolved_web_dist);
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(%bind, "falq control plane listening");
 

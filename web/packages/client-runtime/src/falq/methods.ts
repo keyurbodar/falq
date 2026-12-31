@@ -25,7 +25,7 @@ import { cacheFalqInlineSyntax, FALQ_BLOB_UPLOAD_PATH, falqBlobPath, type FalqCl
 import { agentHandlers } from "./agents.ts"; import { cloneHandlers } from "./clones.ts";
 import { asObj, arr, str, strArr, strOr } from "./coerce.ts";
 import { createFalqWorktree, dispatchFalqCommand, type FalqCommandContext, launchFalqThread, moveFalqThread } from "./commands.ts";
-import { diagnosticsHandlers } from "./diagnostics.ts"; import { falqRejection, falqUnsupported, isUnsupportedError } from "./errors.ts";
+import { diagnosticsHandlers } from "./diagnostics.ts"; import { falqRejection, type FalqRequestError, falqUnsupported, isMissingRoute, isUnsupportedError } from "./errors.ts";
 import { falqVcsStatusFromRich, hasRichGitFields, readFalqBranchCommits, readFalqDiffContents, readFalqDiffSources,
 readFalqRefs, readFalqUpstream, readFalqVcsStatus, splitRemoteBranch, } from "./git.ts";
 import { githubIssueHandlers } from "./githubIssues.ts";
@@ -44,7 +44,8 @@ export interface FalqMethodContext extends FalqCommandContext { readonly client:
 readonly terminals: FalqTerminals; readonly openThread: (threadId: string) => Effect.Effect<boolean, Error>;
 readonly assetUrl: (path: string) => Effect.Effect<string, Error>; readonly run: (effect: Effect.Effect<unknown>) => unknown;
 readonly onEvent: (listener: (event: FalqEvent) => void) => void; readonly saveSettings: (settings: FalqSettings) => void;
-readonly saveProjectFields: (fields: FalqProjectFieldsById, changedProjectId?: string) => void; }
+readonly saveProjectFields: (fields: FalqProjectFieldsById, changedProjectId?: string) => void;
+readonly socketRpc?: (method: string, params?: Readonly<Record<string, unknown>>) => Promise<unknown>; }
 const ASSET_URL_TTL_MS = 60 * 60_000; const UPLOAD_URL_TTL_MS = 10 * 60_000; const PENDING_UPLOAD_PREFIX = "pending-";
 const SEARCH_ENTRY_LIMIT = 200; const PARTIAL_FILE_BYTES = 1024 * 1024; const VCS_SETTLE_MS = 300; const SNIPPET_CHARS = 240;
 const IGNORED_FILE_LIMIT = 2_000; const MAX_SEARCH_NAVIGATION_ENTRIES = 17;
@@ -809,6 +810,23 @@ const merged: Record<string, unknown> = {
   ...(handlers as Record<string, unknown>),
   ...orcaParityHandlers(context),
 };
+const callViaRpc = (method: string, params?: unknown): Effect.Effect<unknown, FalqRequestError> => {
+  const httpFallback = () =>
+    client.rpcCall(method, params).pipe(
+      Effect.catchIf(
+        (err) => isMissingRoute(err) || err.code === "unknown_rpc_method",
+        () => Effect.fail(falqUnsupported(method)),
+      ),
+    );
+  const wsRpc = context.socketRpc;
+  if (wsRpc !== undefined && (params === undefined || (typeof params === "object" && params !== null && !Array.isArray(params)))) {
+    return Effect.tryPromise({
+      try: () => wsRpc(method, params as Readonly<Record<string, unknown>> | undefined),
+      catch: () => null,
+    }).pipe(Effect.catch(() => httpFallback()));
+  }
+  return httpFallback();
+};
 for (const method of Object.values(WS_METHODS)) {
   if (!(method in merged)) {
     const isStream = method.includes("ubscribe") || method.includes("Stream") || method.includes("stream");
@@ -817,7 +835,7 @@ for (const method of Object.values(WS_METHODS)) {
         ? () => Stream.never
         : () => Stream.fail(falqUnsupported(method));
     } else {
-      merged[method] = () => Effect.fail(falqUnsupported(method));
+      merged[method] = (params?: unknown) => callViaRpc(method, params);
     }
   }
 }

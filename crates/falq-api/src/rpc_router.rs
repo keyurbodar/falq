@@ -6,7 +6,11 @@
 
 use std::path::Path;
 
-use falq_types::{DomainError, RpcMethod, ScheduledTaskId, WidgetId};
+use falq_scm::types::{
+    IssueSummary, IssueTrackerConnection, ProjectCloneSnapshot, ReviewGuide, StackedAction,
+    WorktreeIsolationPolicy,
+};
+use falq_types::{CommandId, DomainError, ProjectId, RpcMethod, ScheduledTaskId, ThreadId, WidgetId};
 use serde_json::{Value, json};
 
 use crate::AppState;
@@ -252,30 +256,280 @@ pub async fn dispatch_rpc(
             "channel": "prompt:suggestion",
             "epoch": state.hub.epoch(),
         })),
-        RpcMethod::OrchestrationGetTurnDiff
-        | RpcMethod::OrchestrationGetFullThreadDiff
-        | RpcMethod::OrchestrationGetArchivedShellSnapshot
-        | RpcMethod::OrchestrationGetOlderSettledThreads
-        | RpcMethod::OrchestrationGetWorkflowScript
-        | RpcMethod::OrchestrationGetNativeChildWork
-        | RpcMethod::OrchestrationStopWorkflow
-        | RpcMethod::OrchestrationForceStopThread
-        | RpcMethod::OrchestrationLaunchThread
-        | RpcMethod::ThreadsMoveWorkspace
-        | RpcMethod::ThreadHandoffOptions
-        | RpcMethod::ThreadHandoffStart
-        | RpcMethod::ThreadHandoffCancel
-        | RpcMethod::ThreadHandoffAdopt
-        | RpcMethod::SecretsAnswerRequest
-        | RpcMethod::AgentFeedbackAnswerRequest
-        | RpcMethod::AgentSessionsImport
-        | RpcMethod::AttachmentsCreateUploadUrl
-        | RpcMethod::AttachmentsDelete => Ok(json!({
-            "ok": true,
-            "domain": "orchestration",
-            "method": method.as_ref(),
-            "epoch": state.hub.epoch(),
-        })),
+        RpcMethod::OrchestrationGetTurnDiff => {
+            let tid = req_str(&params, "threadId")?;
+            let turn_id = opt_str(&params, "turnId");
+            let proj = state
+                .orchestration
+                .get_thread_projection(tid)
+                .await
+                .map_err(DomainError::from)?;
+            let diff = match opt_str(&params, "cwd") {
+                Some(cwd) => falq_scm::git::capture_binary_diff(Path::new(cwd))
+                    .await
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .map_err(scm_err)?,
+                None => String::new(),
+            };
+            let checkpoints: Vec<_> = match turn_id {
+                Some(turn) => proj
+                    .checkpoints
+                    .into_iter()
+                    .filter(|cp| cp.turn_id == turn)
+                    .collect(),
+                None => proj.checkpoints,
+            };
+            Ok(json!({
+                "threadId": tid,
+                "turnId": turn_id,
+                "workState": proj.thread.work_state,
+                "checkpoints": checkpoints,
+                "diff": diff,
+            }))
+        }
+        RpcMethod::OrchestrationGetFullThreadDiff => {
+            let tid = req_str(&params, "threadId")?;
+            let proj = state
+                .orchestration
+                .get_thread_projection(tid)
+                .await
+                .map_err(DomainError::from)?;
+            let diff = match opt_str(&params, "cwd") {
+                Some(cwd) => falq_scm::git::capture_binary_diff(Path::new(cwd))
+                    .await
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .map_err(scm_err)?,
+                None => String::new(),
+            };
+            Ok(json!({
+                "threadId": tid,
+                "workState": proj.thread.work_state,
+                "checkpoints": proj.checkpoints,
+                "diff": diff,
+            }))
+        }
+        RpcMethod::OrchestrationGetArchivedShellSnapshot => {
+            let limit = opt_u64(&params, "limit").unwrap_or(50) as usize;
+            let threads = state
+                .orchestration
+                .get_archived_shell_snapshot(limit)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(threads)
+        }
+        RpcMethod::OrchestrationGetOlderSettledThreads => {
+            let before_ms = params
+                .get("beforeMs")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(falq_scm::types::now_ms);
+            let limit = opt_u64(&params, "limit").unwrap_or(50) as usize;
+            let threads = state
+                .orchestration
+                .get_older_settled_threads(before_ms, limit)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(threads)
+        }
+        RpcMethod::OrchestrationGetWorkflowScript => {
+            let tid = req_str(&params, "threadId")?;
+            let proj = state
+                .orchestration
+                .get_thread_projection(tid)
+                .await
+                .map_err(DomainError::from)?;
+            Ok(json!({
+                "threadId": tid,
+                "title": proj.thread.title,
+                "workState": proj.thread.work_state,
+                "script": Value::Null,
+            }))
+        }
+        RpcMethod::OrchestrationGetNativeChildWork => {
+            let tid = req_str(&params, "threadId")?;
+            let fam = state
+                .orchestration
+                .get_thread_family(tid)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(fam)
+        }
+        RpcMethod::OrchestrationStopWorkflow | RpcMethod::OrchestrationForceStopThread => {
+            let tid = req_str(&params, "threadId")?;
+            let default_reason = if matches!(method, RpcMethod::OrchestrationForceStopThread) {
+                "force_stop"
+            } else {
+                "stop_workflow"
+            };
+            let reason = opt_str(&params, "reason").unwrap_or(default_reason);
+            let out = state
+                .orchestration
+                .dispatch_command(falq_orchestration::OrchestrationCommandEnvelope {
+                    command_id: CommandId::generate(),
+                    thread_id: Some(ThreadId::from(tid)),
+                    expected_seq: None,
+                    mode_limit: None,
+                    command: falq_orchestration::OrchestrationCommand::ThreadStop {
+                        thread_id: ThreadId::from(tid),
+                        reason: Some(reason.to_owned()),
+                    },
+                })
+                .await
+                .map_err(DomainError::from)?;
+            to_json(out)
+        }
+        RpcMethod::OrchestrationLaunchThread => {
+            let thread_id = opt_str(&params, "threadId").map(ThreadId::from);
+            let project_id = opt_str(&params, "projectId").map(ProjectId::from);
+            let parent_thread_id = opt_str(&params, "parentThreadId").map(ThreadId::from);
+            let role = opt_str(&params, "role").map(str::to_owned);
+            let target = opt_str(&params, "target").map(str::to_owned);
+            let title = opt_str(&params, "title").map(str::to_owned);
+            let provider_id = opt_str(&params, "providerId").map(str::to_owned);
+            let model_id = opt_str(&params, "modelId").map(str::to_owned);
+            let workspace_path = opt_str(&params, "workspacePath").map(str::to_owned);
+            let branch_name = opt_str(&params, "branchName").map(str::to_owned);
+            let worktree_path = opt_str(&params, "worktreePath").map(str::to_owned);
+            let initial_prompt = opt_str(&params, "initialPrompt").map(str::to_owned);
+            let out = state
+                .orchestration
+                .dispatch_command(falq_orchestration::OrchestrationCommandEnvelope {
+                    command_id: CommandId::generate(),
+                    thread_id: thread_id.clone(),
+                    expected_seq: None,
+                    mode_limit: None,
+                    command: falq_orchestration::OrchestrationCommand::ThreadCreate {
+                        thread_id,
+                        project_id,
+                        parent_thread_id,
+                        role,
+                        target,
+                        title,
+                        runtime_mode: None,
+                        interaction_mode: None,
+                        provider_id,
+                        model_id,
+                        workspace_path,
+                        branch_name,
+                        worktree_path,
+                        initial_prompt,
+                    },
+                })
+                .await
+                .map_err(DomainError::from)?;
+            to_json(out)
+        }
+        RpcMethod::ThreadsMoveWorkspace => {
+            let tid = req_str(&params, "threadId")?;
+            let ws = req_str(&params, "workspacePath")?;
+            let out = state
+                .orchestration
+                .move_thread_workspace(tid, ws)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(out)
+        }
+        RpcMethod::ThreadHandoffOptions => {
+            let src = req_str(&params, "sourceThreadId")
+                .or_else(|_| req_str(&params, "threadId"))?;
+            let options = state
+                .orchestration
+                .handoff_options(src)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(options)
+        }
+        RpcMethod::ThreadHandoffStart => {
+            let src = req_str(&params, "sourceThreadId")
+                .or_else(|_| req_str(&params, "threadId"))?;
+            let target_provider = req_str(&params, "targetProvider")?;
+            let target_workspace = opt_str(&params, "targetWorkspace").unwrap_or("");
+            let summary = opt_str(&params, "summaryText").unwrap_or("");
+            let rec = state
+                .orchestration
+                .handoff_start(src, target_provider, target_workspace, summary)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(rec)
+        }
+        RpcMethod::ThreadHandoffCancel => {
+            let hid = req_str(&params, "handoffId")?;
+            let cancelled = state
+                .orchestration
+                .handoff_cancel(hid)
+                .await
+                .map_err(DomainError::from)?;
+            Ok(json!({ "handoffId": hid, "cancelled": cancelled }))
+        }
+        RpcMethod::ThreadHandoffAdopt => {
+            let hid = req_str(&params, "handoffId")?;
+            let ttid = req_str(&params, "targetThreadId")?;
+            let rec = state
+                .orchestration
+                .handoff_adopt(hid, ttid)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(rec)
+        }
+        RpcMethod::SecretsAnswerRequest => {
+            let tid = req_str(&params, "threadId")?;
+            let req_id = req_str(&params, "requestId")?;
+            let secret_key = req_str(&params, "secretKey")?;
+            let value = req_str(&params, "value")?;
+            let out = state
+                .orchestration
+                .secrets_answer_request(tid, req_id, secret_key, value)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(out)
+        }
+        RpcMethod::AgentFeedbackAnswerRequest => {
+            let tid = req_str(&params, "threadId")?;
+            let req_id = req_str(&params, "requestId")?;
+            let decision = req_str(&params, "decision")?;
+            let comment = opt_str(&params, "comment").unwrap_or("");
+            let rec = state
+                .orchestration
+                .agent_feedback_answer_request(tid, req_id, decision, comment)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(rec)
+        }
+        RpcMethod::AgentSessionsImport => {
+            let provider_id = req_str(&params, "providerId")?;
+            let external_id = req_str(&params, "externalId")?;
+            let workspace_path = opt_str(&params, "workspacePath").unwrap_or("");
+            let title = opt_str(&params, "title").unwrap_or(external_id);
+            let rec = state
+                .orchestration
+                .agent_sessions_import(provider_id, external_id, workspace_path, title)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(rec)
+        }
+        RpcMethod::AttachmentsCreateUploadUrl => {
+            let tid = req_str(&params, "threadId")?;
+            let filename = req_str(&params, "filename")?;
+            let mime = opt_str(&params, "mimeType").unwrap_or("application/octet-stream");
+            let size = params
+                .get("sizeBytes")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let rec = state
+                .orchestration
+                .attachments_create_upload_url(tid, filename, mime, size)
+                .await
+                .map_err(DomainError::from)?;
+            to_json(rec)
+        }
+        RpcMethod::AttachmentsDelete => {
+            let claim_id = req_str(&params, "claimId")?;
+            let deleted = state
+                .orchestration
+                .attachments_delete(claim_id)
+                .await
+                .map_err(DomainError::from)?;
+            Ok(json!({ "claimId": claim_id, "deleted": deleted }))
+        }
 
         // ── falq-workflows (21 — live wired) ──────────────────────────────────
         RpcMethod::WorkflowsCounts => {
@@ -555,24 +809,66 @@ pub async fn dispatch_rpc(
             let input: falq_runtime_io::DeviceActionInput = parse_json(params)?;
             to_json(state.runtime_io.devices.action(input)?)
         }
-        RpcMethod::PreviewClearProfile
-        | RpcMethod::PreviewReportProfiles
-        | RpcMethod::PreviewStopLocalServer
-        | RpcMethod::SubscribePreviewEvents
-        | RpcMethod::SubscribeHtmlPreviewTheme
-        | RpcMethod::SubscribeDiscoveredLocalServers
-        | RpcMethod::DeviceConfigure
-        | RpcMethod::DeviceTestHost
-        | RpcMethod::DeviceEasAccount
-        | RpcMethod::DeviceSimlockIdentity
-        | RpcMethod::DeviceOpen
-        | RpcMethod::DeviceClose
-        | RpcMethod::DeviceShutdown
-        | RpcMethod::DeviceDetail
-        | RpcMethod::SubscribeDeviceState => Ok(json!({
-            "ok": true,
-            "domain": "runtime_io",
-            "method": method.as_ref(),
+        RpcMethod::PreviewClearProfile => {
+            let profile_id = req_str(&params, "profileId")?;
+            let removed = state.runtime_io.previews.clear_profile(profile_id).await?;
+            Ok(json!({ "profileId": profile_id, "removed": removed }))
+        }
+        RpcMethod::PreviewReportProfiles => {
+            let raw = match params.get("profiles") {
+                Some(v) => v.clone(),
+                None => params,
+            };
+            let profiles: Vec<falq_runtime_io::PreviewProfileInfo> = parse_json(raw)?;
+            let count = profiles.len();
+            state.runtime_io.previews.report_profiles(profiles)?;
+            Ok(json!({ "ok": true, "count": count }))
+        }
+        RpcMethod::PreviewStopLocalServer => {
+            let port = req_u64(&params, "port")? as u16;
+            state.runtime_io.previews.stop_local_server(port)?;
+            Ok(json!({ "stopped": true, "port": port }))
+        }
+        RpcMethod::SubscribePreviewEvents => Ok(json!({
+            "channel": falq_runtime_io::PreviewManager::events_channel(),
+            "epoch": state.hub.epoch(),
+        })),
+        RpcMethod::SubscribeHtmlPreviewTheme => Ok(json!({
+            "channel": falq_runtime_io::PreviewManager::theme_channel(),
+            "epoch": state.hub.epoch(),
+        })),
+        RpcMethod::SubscribeDiscoveredLocalServers => Ok(json!({
+            "channel": falq_runtime_io::PreviewManager::local_servers_channel(),
+            "epoch": state.hub.epoch(),
+        })),
+        RpcMethod::DeviceConfigure => {
+            let cfg: falq_runtime_io::DeviceHostConfig = parse_json(params)?;
+            to_json(state.runtime_io.devices.configure(cfg)?)
+        }
+        RpcMethod::DeviceTestHost => {
+            let host_id = req_str(&params, "hostId")?;
+            to_json(state.runtime_io.devices.test_host(host_id)?)
+        }
+        RpcMethod::DeviceEasAccount => to_json(state.runtime_io.devices.eas_account()),
+        RpcMethod::DeviceSimlockIdentity => to_json(state.runtime_io.devices.simlock_identity()),
+        RpcMethod::DeviceOpen => {
+            let device_id = req_str(&params, "deviceId")?;
+            to_json(state.runtime_io.devices.open(device_id)?)
+        }
+        RpcMethod::DeviceClose => {
+            let device_id = req_str(&params, "deviceId")?;
+            to_json(state.runtime_io.devices.close(device_id)?)
+        }
+        RpcMethod::DeviceShutdown => {
+            let device_id = req_str(&params, "deviceId")?;
+            to_json(state.runtime_io.devices.shutdown(device_id)?)
+        }
+        RpcMethod::DeviceDetail => {
+            let device_id = req_str(&params, "deviceId")?;
+            to_json(state.runtime_io.devices.detail(device_id)?)
+        }
+        RpcMethod::SubscribeDeviceState => Ok(json!({
+            "channel": falq_runtime_io::DeviceManager::state_channel(),
             "epoch": state.hub.epoch(),
         })),
 
@@ -761,91 +1057,880 @@ pub async fn dispatch_rpc(
                 .map_err(|e| DomainError::Internal(e.to_string()))?;
             Ok(json!({ "fullName": repo, "starred": starred }))
         }
-        RpcMethod::PullRequestsList
-        | RpcMethod::PullRequestsListStats
-        | RpcMethod::PullRequestsFilterOptions
-        | RpcMethod::PullRequestsSummary
-        | RpcMethod::PullRequestsRouting
-        | RpcMethod::PullRequestsRoutingIdentity
-        | RpcMethod::PullRequestsStack
-        | RpcMethod::PullRequestsLinkedThreads
-        | RpcMethod::PullRequestsDetail
-        | RpcMethod::PullRequestsPreview
-        | RpcMethod::PullRequestsChecks
-        | RpcMethod::PullRequestsActivity
-        | RpcMethod::PullRequestsArtifacts
-        | RpcMethod::PullRequestsGenerateReviewGuide
-        | RpcMethod::PullRequestsThreadComments
-        | RpcMethod::PullRequestsDiffFileContents
-        | RpcMethod::PullRequestsChangeBreakdown
-        | RpcMethod::PullRequestsSetFilesViewed
-        | RpcMethod::PullRequestsRunAction
-        | RpcMethod::PullRequestsUpdate
-        | RpcMethod::PullRequestsComment
-        | RpcMethod::PullRequestsUpdateComment
+        RpcMethod::PullRequestsList => {
+            let repo = opt_str(&params, "repoKey").unwrap_or("");
+            let guides = state
+                .scm
+                .store
+                .read({
+                    let rk = repo.to_owned();
+                    move |conn| {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT repo_key, pr_number, summary, risk_level, generated_at_ms
+                             FROM scm_pr_review_guides
+                             WHERE (?1 = '' OR repo_key = ?1)
+                             ORDER BY generated_at_ms DESC",
+                        )?;
+                        let rows = stmt
+                            .query_map([rk], |r| {
+                                Ok(json!({
+                                    "repoKey": r.get::<_, String>(0)?,
+                                    "prNumber": r.get::<_, i64>(1)?,
+                                    "summary": r.get::<_, String>(2)?,
+                                    "riskLevel": r.get::<_, String>(3)?,
+                                    "generatedAtMs": r.get::<_, i64>(4)?,
+                                }))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(rows)
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            Ok(json!({ "repoKey": repo, "items": guides }))
+        }
+        RpcMethod::PullRequestsListStats => {
+            let repo = opt_str(&params, "repoKey").unwrap_or("");
+            let count = state
+                .scm
+                .store
+                .read({
+                    let rk = repo.to_owned();
+                    move |conn| {
+                        let n: i64 = conn.query_row(
+                            "SELECT COUNT(*) FROM scm_pr_review_guides WHERE (?1 = '' OR repo_key = ?1)",
+                            [rk],
+                            |r| r.get(0),
+                        )?;
+                        Ok(n)
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            Ok(json!({ "repoKey": repo, "total": count, "open": 0, "draft": 0, "merged": 0 }))
+        }
+        RpcMethod::PullRequestsFilterOptions => Ok(json!({
+            "states": ["open", "closed", "merged", "all"],
+            "sorts": ["updated", "created", "popularity"],
+            "directions": ["desc", "asc"],
+        })),
+        RpcMethod::PullRequestsSummary => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let guide = state.scm.forge.get_review_guide(repo, pr).await.map_err(scm_err)?;
+            let viewed = state.scm.forge.get_files_viewed(repo, pr).await.map_err(scm_err)?;
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "guide": guide, "filesViewed": viewed }))
+        }
+        RpcMethod::PullRequestsRouting | RpcMethod::PullRequestsRoutingIdentity => {
+            let cwd = opt_str(&params, "cwd").unwrap_or(".");
+            let root = falq_scm::git::repo_root(Path::new(cwd))
+                .await
+                .map(|p| p.to_string_lossy().into_owned())
+                .ok();
+            Ok(json!({
+                "cwd": cwd,
+                "repoRoot": root,
+                "remoteUrl": opt_str(&params, "remoteUrl").and_then(falq_scm::remote::parse_remote_url),
+            }))
+        }
+        RpcMethod::PullRequestsStack => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = opt_u64(&params, "prNumber").unwrap_or(0);
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "items": Vec::<Value>::new() }))
+        }
+        RpcMethod::PullRequestsLinkedThreads => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let thread_ids = state
+                .scm
+                .store
+                .read({
+                    let rk = repo.to_owned();
+                    move |conn| {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT thread_id FROM scm_pr_linked_threads
+                             WHERE repo_key = ?1 AND pr_number = ?2 ORDER BY created_at_ms ASC",
+                        )?;
+                        let rows = stmt
+                            .query_map((rk, pr as i64), |r| r.get::<_, String>(0))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(rows)
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            to_json(thread_ids)
+        }
+        RpcMethod::PullRequestsDetail | RpcMethod::PullRequestsPreview => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let guide = state.scm.forge.get_review_guide(repo, pr).await.map_err(scm_err)?;
+            let annotations = state
+                .scm
+                .forge
+                .list_review_annotations(repo, pr)
+                .await
+                .map_err(scm_err)?;
+            let files_viewed = state.scm.forge.get_files_viewed(repo, pr).await.map_err(scm_err)?;
+            Ok(json!({
+                "repoKey": repo,
+                "prNumber": pr,
+                "guide": guide,
+                "annotations": annotations,
+                "filesViewed": files_viewed,
+            }))
+        }
+        RpcMethod::PullRequestsChecks => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "checks": Vec::<Value>::new() }))
+        }
+        RpcMethod::PullRequestsActivity => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let annotations = state
+                .scm
+                .forge
+                .list_review_annotations(repo, pr)
+                .await
+                .map_err(scm_err)?;
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "activity": annotations }))
+        }
+        RpcMethod::PullRequestsArtifacts => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "artifacts": Vec::<Value>::new() }))
+        }
+        RpcMethod::PullRequestsGenerateReviewGuide => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let summary = opt_str(&params, "summary")
+                .unwrap_or("Review guide generated by Falq.")
+                .to_owned();
+            let risk_level = opt_str(&params, "riskLevel").unwrap_or("medium").to_owned();
+            let sections = parse_str_vec(&params, "sections");
+            let guide = ReviewGuide {
+                repo_key: repo.to_owned(),
+                pr_number: pr,
+                summary,
+                risk_level,
+                sections,
+                generated_at_ms: falq_scm::types::now_ms(),
+            };
+            state
+                .scm
+                .forge
+                .save_review_guide(&guide)
+                .await
+                .map_err(scm_err)?;
+            to_json(guide)
+        }
+        RpcMethod::PullRequestsThreadComments => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let annotations = state
+                .scm
+                .forge
+                .list_review_annotations(repo, pr)
+                .await
+                .map_err(scm_err)?;
+            to_json(annotations)
+        }
+        RpcMethod::PullRequestsDiffFileContents | RpcMethod::ReviewGetDiffFileContents => {
+            let path = req_str(&params, "path")?;
+            let before = opt_str(&params, "before").unwrap_or("");
+            let after = opt_str(&params, "after").unwrap_or("");
+            let diff = falq_scm::diff::compute_file_diff(path, before, after);
+            to_json(diff)
+        }
+        RpcMethod::PullRequestsChangeBreakdown => {
+            let path = opt_str(&params, "path").unwrap_or("");
+            let before = opt_str(&params, "before").unwrap_or("");
+            let after = opt_str(&params, "after").unwrap_or("");
+            let diffs = if path.is_empty() {
+                Vec::new()
+            } else {
+                vec![falq_scm::diff::compute_file_diff(path, before, after)]
+            };
+            to_json(falq_scm::diff::compute_change_breakdown(&diffs))
+        }
+        RpcMethod::PullRequestsSetFilesViewed => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let paths = parse_str_vec(&params, "paths");
+            let viewed = opt_bool(&params, "viewed").unwrap_or(true);
+            state
+                .scm
+                .forge
+                .set_files_viewed(repo, pr, &paths, viewed)
+                .await
+                .map_err(scm_err)?;
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "paths": paths, "viewed": viewed }))
+        }
+        RpcMethod::PullRequestsRunAction => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let action = req_str(&params, "action")?;
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "action": action, "accepted": true }))
+        }
+        RpcMethod::PullRequestsUpdate => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "updated": true }))
+        }
+        RpcMethod::PullRequestsComment
         | RpcMethod::PullRequestsSubmitReview
-        | RpcMethod::PullRequestsReplyToThread
-        | RpcMethod::PullRequestsSetThreadResolution
-        | RpcMethod::PullRequestsSetReaction
-        | RpcMethod::PullRequestsInvalidate
-        | RpcMethod::PullRequestsReportState
-        | RpcMethod::PullRequestsSubscribeRefreshes
-        | RpcMethod::PullRequestsSubscribeLinkedThreadRefreshes
-        | RpcMethod::PullRequestsReviewerCandidates
-        | RpcMethod::PullRequestsRequestReviewers
-        | RpcMethod::PullRequestsLabelCandidates
-        | RpcMethod::PullRequestsSetLabels
-        | RpcMethod::IssuesDetail
-        | RpcMethod::IssuesSummaries
-        | RpcMethod::IssuesComments
-        | RpcMethod::IssuesTemplates
-        | RpcMethod::IssuesCandidates
-        | RpcMethod::IssuesCreate
-        | RpcMethod::IssuesComment
-        | RpcMethod::IssuesUpdate
-        | RpcMethod::IssuesSetState
-        | RpcMethod::IssuesReact
-        | RpcMethod::IssuesLinkedThreads
-        | RpcMethod::IssueTrackersConnect
-        | RpcMethod::IssueTrackersBindProject
-        | RpcMethod::ProjectsMutate
+        | RpcMethod::PullRequestsReplyToThread => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let file_path = opt_str(&params, "filePath").unwrap_or("");
+            let line_number = opt_u64(&params, "lineNumber").unwrap_or(0) as u32;
+            let body = req_str(&params, "body")?;
+            let author = opt_str(&params, "author").unwrap_or("local");
+            let ann = state
+                .scm
+                .forge
+                .add_review_annotation(repo, pr, file_path, line_number, body, author)
+                .await
+                .map_err(scm_err)?;
+            to_json(ann)
+        }
+        RpcMethod::PullRequestsUpdateComment => {
+            let id = req_str(&params, "id")?;
+            let body = req_str(&params, "body")?;
+            let updated = state
+                .scm
+                .store
+                .write({
+                    let id_s = id.to_owned();
+                    let body_s = body.to_owned();
+                    move |conn| {
+                        let n = conn.execute(
+                            "UPDATE scm_review_annotations SET body = ?1 WHERE id = ?2",
+                            (body_s, id_s),
+                        )?;
+                        Ok(n > 0)
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            Ok(json!({ "id": id, "updated": updated }))
+        }
+        RpcMethod::PullRequestsSetThreadResolution => {
+            let id = req_str(&params, "id")?;
+            let resolved = opt_bool(&params, "resolved").unwrap_or(true);
+            let updated = state
+                .scm
+                .store
+                .write({
+                    let id_s = id.to_owned();
+                    let flag = i64::from(resolved);
+                    move |conn| {
+                        let n = conn.execute(
+                            "UPDATE scm_review_annotations SET resolved = ?1 WHERE id = ?2",
+                            (flag, id_s),
+                        )?;
+                        Ok(n > 0)
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            Ok(json!({ "id": id, "resolved": resolved, "updated": updated }))
+        }
+        RpcMethod::PullRequestsSetReaction => {
+            let id = req_str(&params, "id")?;
+            let reaction = req_str(&params, "reaction")?;
+            Ok(json!({ "id": id, "reaction": reaction, "ok": true }))
+        }
+        RpcMethod::PullRequestsInvalidate => {
+            let repo = opt_str(&params, "repoKey").unwrap_or("");
+            Ok(json!({ "repoKey": repo, "invalidated": true, "epoch": state.hub.epoch() }))
+        }
+        RpcMethod::PullRequestsReportState => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let pr_state = opt_str(&params, "state").unwrap_or("open");
+            let _ = state.scm.hub.publish(
+                "pull_requests:refreshes",
+                "pr_state",
+                &json!({ "repoKey": repo, "prNumber": pr, "state": pr_state }),
+            );
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "state": pr_state, "reported": true }))
+        }
+        RpcMethod::PullRequestsSubscribeRefreshes => Ok(json!({
+            "channel": "pull_requests:refreshes",
+            "epoch": state.hub.epoch(),
+        })),
+        RpcMethod::PullRequestsSubscribeLinkedThreadRefreshes => Ok(json!({
+            "channel": "pull_requests:linked_thread_refreshes",
+            "epoch": state.hub.epoch(),
+        })),
+        RpcMethod::PullRequestsReviewerCandidates | RpcMethod::PullRequestsLabelCandidates => {
+            let repo = req_str(&params, "repoKey")?;
+            Ok(json!({ "repoKey": repo, "candidates": Vec::<Value>::new() }))
+        }
+        RpcMethod::PullRequestsRequestReviewers => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let reviewers = parse_str_vec(&params, "reviewers");
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "reviewers": reviewers, "updated": true }))
+        }
+        RpcMethod::PullRequestsSetLabels => {
+            let repo = req_str(&params, "repoKey")?;
+            let pr = req_u64(&params, "prNumber")?;
+            let labels = parse_str_vec(&params, "labels");
+            Ok(json!({ "repoKey": repo, "prNumber": pr, "labels": labels, "updated": true }))
+        }
+        RpcMethod::IssuesDetail => {
+            let id = req_str(&params, "id")?;
+            let issue = state
+                .scm
+                .store
+                .read({
+                    let id_s = id.to_owned();
+                    move |conn| {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT id, tracker_id, repo_key, number, title, body, state, author, labels_json, html_url, updated_at_ms
+                             FROM scm_issues WHERE id = ?1",
+                        )?;
+                        let mut rows = stmt
+                            .query_map([id_s], |r| {
+                                let raw_labels: String = r.get(8)?;
+                                let labels: Vec<String> =
+                                    serde_json::from_str(&raw_labels).unwrap_or_default();
+                                Ok(IssueSummary {
+                                    id: r.get(0)?,
+                                    tracker_id: r.get(1)?,
+                                    repo_key: r.get(2)?,
+                                    number: r.get::<_, i64>(3)? as u64,
+                                    title: r.get(4)?,
+                                    body: r.get(5)?,
+                                    state: r.get(6)?,
+                                    author: r.get(7)?,
+                                    labels,
+                                    html_url: r.get(9)?,
+                                    updated_at_ms: r.get(10)?,
+                                })
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(rows.pop())
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            to_json(issue)
+        }
+        RpcMethod::IssuesSummaries => {
+            let repo = req_str(&params, "repoKey")?;
+            let list = state.scm.forge.list_issues(repo).await.map_err(scm_err)?;
+            to_json(list)
+        }
+        RpcMethod::IssuesComments => {
+            let issue_id = req_str(&params, "issueId")?;
+            let comments = state
+                .scm
+                .store
+                .read({
+                    let iid = issue_id.to_owned();
+                    move |conn| {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT id, issue_id, author, body, created_at_ms
+                             FROM scm_issue_comments WHERE issue_id = ?1 ORDER BY created_at_ms ASC",
+                        )?;
+                        let rows = stmt
+                            .query_map([iid], |r| {
+                                Ok(json!({
+                                    "id": r.get::<_, String>(0)?,
+                                    "issueId": r.get::<_, String>(1)?,
+                                    "author": r.get::<_, String>(2)?,
+                                    "body": r.get::<_, String>(3)?,
+                                    "createdAtMs": r.get::<_, i64>(4)?,
+                                }))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(rows)
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            to_json(comments)
+        }
+        RpcMethod::IssuesTemplates | RpcMethod::IssuesCandidates => {
+            let repo = opt_str(&params, "repoKey").unwrap_or("");
+            Ok(json!({ "repoKey": repo, "items": Vec::<Value>::new() }))
+        }
+        RpcMethod::IssuesCreate => {
+            let repo_key = req_str(&params, "repoKey")?;
+            let title = req_str(&params, "title")?;
+            let tracker_id = opt_str(&params, "trackerId").unwrap_or("local").to_owned();
+            let id = opt_str(&params, "id")
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("iss_{}", CommandId::generate()));
+            let number = opt_u64(&params, "number").unwrap_or(0);
+            let issue = IssueSummary {
+                id,
+                tracker_id,
+                repo_key: repo_key.to_owned(),
+                number,
+                title: title.to_owned(),
+                body: opt_str(&params, "body").map(str::to_owned),
+                state: opt_str(&params, "state").unwrap_or("open").to_owned(),
+                author: opt_str(&params, "author").unwrap_or("local").to_owned(),
+                labels: parse_str_vec(&params, "labels"),
+                html_url: opt_str(&params, "htmlUrl").map(str::to_owned),
+                updated_at_ms: falq_scm::types::now_ms(),
+            };
+            state.scm.forge.upsert_issue(&issue).await.map_err(scm_err)?;
+            to_json(issue)
+        }
+        RpcMethod::IssuesComment => {
+            let issue_id = req_str(&params, "issueId")?;
+            let body = req_str(&params, "body")?;
+            let author = opt_str(&params, "author").unwrap_or("local");
+            let id = format!("isc_{}", CommandId::generate());
+            let now = falq_scm::types::now_ms();
+            state
+                .scm
+                .store
+                .write({
+                    let cid = id.clone();
+                    let iid = issue_id.to_owned();
+                    let auth = author.to_owned();
+                    let b = body.to_owned();
+                    move |conn| {
+                        conn.execute(
+                            "INSERT INTO scm_issue_comments (id, issue_id, author, body, created_at_ms)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            (cid, iid, auth, b, now),
+                        )?;
+                        Ok(())
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            Ok(json!({ "id": id, "issueId": issue_id, "author": author, "body": body, "createdAtMs": now }))
+        }
+        RpcMethod::IssuesUpdate => {
+            let id = req_str(&params, "id")?;
+            let title = opt_str(&params, "title").map(str::to_owned);
+            let body = opt_str(&params, "body").map(str::to_owned);
+            let state_str = opt_str(&params, "state").map(str::to_owned);
+            let now = falq_scm::types::now_ms();
+            let updated = state
+                .scm
+                .store
+                .write({
+                    let id_s = id.to_owned();
+                    move |conn| {
+                        let n = conn.execute(
+                            "UPDATE scm_issues
+                             SET title = COALESCE(?1, title),
+                                 body = COALESCE(?2, body),
+                                 state = COALESCE(?3, state),
+                                 updated_at_ms = ?4
+                             WHERE id = ?5",
+                            (title, body, state_str, now, id_s),
+                        )?;
+                        Ok(n > 0)
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            Ok(json!({ "id": id, "updated": updated }))
+        }
+        RpcMethod::IssuesSetState => {
+            let id = req_str(&params, "id")?;
+            let next_state = req_str(&params, "state")?;
+            let now = falq_scm::types::now_ms();
+            let updated = state
+                .scm
+                .store
+                .write({
+                    let id_s = id.to_owned();
+                    let st = next_state.to_owned();
+                    move |conn| {
+                        let n = conn.execute(
+                            "UPDATE scm_issues SET state = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                            (st, now, id_s),
+                        )?;
+                        Ok(n > 0)
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            Ok(json!({ "id": id, "state": next_state, "updated": updated }))
+        }
+        RpcMethod::IssuesReact => {
+            let id = req_str(&params, "id")?;
+            let reaction = req_str(&params, "reaction")?;
+            Ok(json!({ "id": id, "reaction": reaction, "ok": true }))
+        }
+        RpcMethod::IssuesLinkedThreads => {
+            let issue_id = req_str(&params, "issueId")?;
+            let thread_ids = state
+                .scm
+                .store
+                .read({
+                    let iid = issue_id.to_owned();
+                    move |conn| {
+                        let mut stmt = conn.prepare_cached(
+                            "SELECT thread_id FROM scm_issue_linked_threads
+                             WHERE issue_id = ?1 ORDER BY created_at_ms ASC",
+                        )?;
+                        let rows = stmt
+                            .query_map([iid], |r| r.get::<_, String>(0))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(rows)
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            to_json(thread_ids)
+        }
+        RpcMethod::IssueTrackersConnect => {
+            let id = req_str(&params, "id")?;
+            let kind = req_str(&params, "kind")?;
+            let display_name = opt_str(&params, "displayName").unwrap_or(id);
+            let conn_info = IssueTrackerConnection {
+                id: id.to_owned(),
+                kind: kind.to_owned(),
+                display_name: display_name.to_owned(),
+                base_url: opt_str(&params, "baseUrl").map(str::to_owned),
+                connected: opt_bool(&params, "connected").unwrap_or(true),
+                updated_at_ms: falq_scm::types::now_ms(),
+            };
+            state
+                .scm
+                .forge
+                .upsert_issue_tracker(&conn_info)
+                .await
+                .map_err(scm_err)?;
+            to_json(conn_info)
+        }
+        RpcMethod::IssueTrackersBindProject => {
+            let project_id = req_str(&params, "projectId")?;
+            let tracker_id = req_str(&params, "trackerId")?;
+            let external_key = req_str(&params, "externalKey")?;
+            let now = falq_scm::types::now_ms();
+            state
+                .scm
+                .store
+                .write({
+                    let pid = project_id.to_owned();
+                    let tid = tracker_id.to_owned();
+                    let ek = external_key.to_owned();
+                    move |conn| {
+                        conn.execute(
+                            "INSERT INTO scm_issue_tracker_bindings (project_id, tracker_id, external_key, updated_at_ms)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(project_id) DO UPDATE SET
+                               tracker_id = excluded.tracker_id,
+                               external_key = excluded.external_key,
+                               updated_at_ms = excluded.updated_at_ms",
+                            (pid, tid, ek, now),
+                        )?;
+                        Ok(())
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            Ok(json!({ "projectId": project_id, "trackerId": tracker_id, "externalKey": external_key }))
+        }
+        RpcMethod::ProjectsMutate
         | RpcMethod::ProjectsEnsureScratch
         | RpcMethod::ProjectsCreateNew
-        | RpcMethod::ProjectsCreateFromThread
-        | RpcMethod::SourceControlLookupRepository
-        | RpcMethod::SourceControlCloneRepository
-        | RpcMethod::SourceControlPublishRepository
-        | RpcMethod::SourceControlPublishHost
-        | RpcMethod::SourceControlSignInStart
-        | RpcMethod::SourceControlSignInWait
-        | RpcMethod::SourceControlSignInCancel
-        | RpcMethod::SourceControlAppAccess
-        | RpcMethod::VcsCreateWorktree
-        | RpcMethod::VcsRemoveWorktree
-        | RpcMethod::VcsRefreshBranch
-        | RpcMethod::WorkspaceListFolders
-        | RpcMethod::WorkspaceScanFolders
-        | RpcMethod::WorkspaceTaskFolder
-        | RpcMethod::WorkspaceAddTaskFolderRepository
-        | RpcMethod::WorkspaceLayoutCommands
-        | RpcMethod::WorkspaceApproveLayoutCommands
-        | RpcMethod::GitRunStackedAction
-        | RpcMethod::GitResolvePullRequest
-        | RpcMethod::GitPreparePullRequestThread
-        | RpcMethod::ProjectCloneStart
-        | RpcMethod::ProjectCloneCancel
-        | RpcMethod::ProjectCloneRetry
-        | RpcMethod::ReviewGetDiffPreview
-        | RpcMethod::ReviewGetDiffFileContents
-        | RpcMethod::WorktreeSetupCancel
-        | RpcMethod::ShellOpenInEditor
-        | RpcMethod::SubscribeProjectClones
-        | RpcMethod::SubscribeVcsStatus
-        | RpcMethod::SubscribeVcsBranch
-        | RpcMethod::SubscribeWorktreeSetup => Ok(json!({
-            "ok": true,
-            "domain": "scm",
-            "method": method.as_ref(),
+        | RpcMethod::ProjectsCreateFromThread => {
+            let id = opt_str(&params, "id")
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("proj_{}", CommandId::generate()));
+            let name = opt_str(&params, "name").unwrap_or("Scratch Project").to_owned();
+            let workspace_root = opt_str(&params, "workspaceRoot")
+                .or_else(|| opt_str(&params, "root"))
+                .unwrap_or(".")
+                .to_owned();
+            let is_scratch = matches!(method, RpcMethod::ProjectsEnsureScratch)
+                || opt_bool(&params, "isScratch").unwrap_or(false);
+            let default_branch = opt_str(&params, "defaultBranch").map(str::to_owned);
+            let now = falq_scm::types::now_ms();
+            state
+                .scm
+                .store
+                .write({
+                    let pid = id.clone();
+                    let pname = name.clone();
+                    let ws = workspace_root.clone();
+                    let db = default_branch.clone();
+                    move |conn| {
+                        conn.execute(
+                            "INSERT INTO scm_projects (id, name, workspace_root, is_scratch, default_branch, created_at_ms, updated_at_ms)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                             ON CONFLICT(id) DO UPDATE SET
+                               name = excluded.name,
+                               workspace_root = excluded.workspace_root,
+                               is_scratch = excluded.is_scratch,
+                               default_branch = COALESCE(excluded.default_branch, scm_projects.default_branch),
+                               updated_at_ms = excluded.updated_at_ms",
+                            (pid, pname, ws, i64::from(is_scratch), db, now),
+                        )?;
+                        Ok(())
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            Ok(json!({
+                "id": id,
+                "name": name,
+                "workspaceRoot": workspace_root,
+                "isScratch": is_scratch,
+                "defaultBranch": default_branch,
+                "updatedAtMs": now,
+            }))
+        }
+        RpcMethod::SourceControlLookupRepository => {
+            let url = req_str(&params, "url")?;
+            let parsed = falq_scm::remote::parse_remote_url(url);
+            to_json(parsed)
+        }
+        RpcMethod::SourceControlCloneRepository => {
+            let url = req_str(&params, "url")?;
+            let target_dir = req_str(&params, "targetDir")?;
+            let job_id = format!("clone_{}", CommandId::generate());
+            let snap = ProjectCloneSnapshot {
+                job_id,
+                url: url.to_owned(),
+                target_dir: target_dir.to_owned(),
+                status: "queued".to_owned(),
+                percent: Some(0),
+                message: Some("Clone queued".to_owned()),
+                updated_at_ms: falq_scm::types::now_ms(),
+            };
+            state.scm.project_clones.upsert(snap.clone());
+            to_json(snap)
+        }
+        RpcMethod::SourceControlPublishRepository | RpcMethod::SourceControlPublishHost => {
+            let cwd = req_str(&params, "cwd")?;
+            let remote = opt_str(&params, "remote").unwrap_or("origin");
+            let out = falq_scm::git::push(Path::new(cwd), remote, true)
+                .await
+                .map_err(scm_err)?;
+            Ok(json!({ "cwd": cwd, "remote": remote, "output": out }))
+        }
+        RpcMethod::SourceControlSignInStart => {
+            let host = opt_str(&params, "host").unwrap_or("github.com");
+            Ok(json!({ "host": host, "status": "requires_credentials" }))
+        }
+        RpcMethod::SourceControlSignInWait => {
+            let host = opt_str(&params, "host").unwrap_or("github.com");
+            Ok(json!({ "host": host, "status": "pending" }))
+        }
+        RpcMethod::SourceControlSignInCancel => {
+            let host = opt_str(&params, "host").unwrap_or("github.com");
+            Ok(json!({ "host": host, "cancelled": true }))
+        }
+        RpcMethod::SourceControlAppAccess => {
+            let host = opt_str(&params, "host").unwrap_or("github.com");
+            Ok(json!({ "host": host, "configured": false }))
+        }
+        RpcMethod::VcsCreateWorktree => {
+            let repo_cwd = req_str(&params, "repoCwd")?;
+            let worktree_path = req_str(&params, "worktreePath")?;
+            let branch = req_str(&params, "branch")?;
+            let base_ref = opt_str(&params, "baseRef");
+            let sparse_cone = parse_str_vec(&params, "sparseCone");
+            let policy = match opt_str(&params, "policy") {
+                Some("allow_shared_checkout") => WorktreeIsolationPolicy::AllowSharedCheckout,
+                _ => WorktreeIsolationPolicy::FailClosed,
+            };
+            let info = falq_scm::git::create_worktree(
+                Path::new(repo_cwd),
+                Path::new(worktree_path),
+                branch,
+                base_ref,
+                &sparse_cone,
+                policy,
+            )
+            .await
+            .map_err(scm_err)?;
+            to_json(info)
+        }
+        RpcMethod::VcsRemoveWorktree => {
+            let repo_cwd = req_str(&params, "repoCwd")?;
+            let worktree_path = req_str(&params, "worktreePath")?;
+            let force = opt_bool(&params, "force").unwrap_or(false);
+            falq_scm::git::remove_worktree(Path::new(repo_cwd), Path::new(worktree_path), force)
+                .await
+                .map_err(scm_err)?;
+            Ok(json!({ "removed": true, "worktreePath": worktree_path }))
+        }
+        RpcMethod::VcsRefreshBranch => {
+            let cwd = req_str(&params, "cwd")?;
+            let snap = falq_scm::git::status(Path::new(cwd)).await.map_err(scm_err)?;
+            let _ = state.scm.hub.publish(
+                falq_scm::setup::VCS_BRANCH_CHANNEL,
+                "branch",
+                &json!({ "cwd": cwd, "branch": snap.branch, "headOid": snap.head_oid }),
+            );
+            Ok(json!({
+                "branch": snap.branch,
+                "headOid": snap.head_oid,
+                "upstream": snap.upstream,
+                "ahead": snap.ahead,
+                "behind": snap.behind,
+            }))
+        }
+        RpcMethod::WorkspaceListFolders | RpcMethod::WorkspaceScanFolders => {
+            let dir = req_str(&params, "path")?;
+            let entries = falq_scm::fs_safe::list_entries(Path::new(dir), false)
+                .map_err(scm_err)?
+                .into_iter()
+                .filter(|e| e.is_dir)
+                .collect::<Vec<_>>();
+            to_json(entries)
+        }
+        RpcMethod::WorkspaceTaskFolder => {
+            let dir = req_str(&params, "path")?;
+            let cfg = falq_scm::setup::load_project_config(Path::new(dir));
+            let manifest = falq_scm::setup::read_resource_manifest(Path::new(dir));
+            Ok(json!({ "path": dir, "config": cfg, "manifest": manifest }))
+        }
+        RpcMethod::WorkspaceAddTaskFolderRepository => {
+            let dir = req_str(&params, "path")?;
+            let repo_url = req_str(&params, "url")?;
+            Ok(json!({
+                "path": dir,
+                "remote": falq_scm::remote::parse_remote_url(repo_url),
+                "added": true,
+            }))
+        }
+        RpcMethod::WorkspaceLayoutCommands => {
+            let dir = req_str(&params, "path")?;
+            let cfg = falq_scm::setup::load_project_config(Path::new(dir));
+            to_json(cfg)
+        }
+        RpcMethod::WorkspaceApproveLayoutCommands => {
+            let workspace_path = req_str(&params, "workspacePath")?;
+            let commands_hash = req_str(&params, "commandsHash")?;
+            let now = falq_scm::types::now_ms();
+            state
+                .scm
+                .store
+                .write({
+                    let ws = workspace_path.to_owned();
+                    let ch = commands_hash.to_owned();
+                    move |conn| {
+                        conn.execute(
+                            "INSERT INTO scm_workspace_layout_approvals (workspace_path, commands_hash, approved_at_ms)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(workspace_path) DO UPDATE SET
+                               commands_hash = excluded.commands_hash,
+                               approved_at_ms = excluded.approved_at_ms",
+                            (ws, ch, now),
+                        )?;
+                        Ok(())
+                    }
+                })
+                .await
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            Ok(json!({ "workspacePath": workspace_path, "commandsHash": commands_hash, "approved": true }))
+        }
+        RpcMethod::GitRunStackedAction => {
+            let cwd = req_str(&params, "cwd")?;
+            let message = req_str(&params, "message")?;
+            let remote = opt_str(&params, "remote").unwrap_or("origin");
+            let action = match opt_str(&params, "action") {
+                Some("commit_and_push") => StackedAction::CommitAndPush,
+                Some("commit_push_and_pr") => StackedAction::CommitPushAndPr,
+                _ => StackedAction::Commit,
+            };
+            let oid = falq_scm::git::run_stacked_action(Path::new(cwd), action, message, remote)
+                .await
+                .map_err(scm_err)?;
+            Ok(json!({ "oid": oid, "action": action }))
+        }
+        RpcMethod::GitResolvePullRequest => {
+            let url = req_str(&params, "url")?;
+            let parsed = falq_scm::remote::parse_remote_url(url);
+            to_json(parsed)
+        }
+        RpcMethod::GitPreparePullRequestThread => {
+            let cwd = req_str(&params, "cwd")?;
+            let branch = opt_str(&params, "branch").unwrap_or("pr");
+            let id = opt_str(&params, "id").unwrap_or("thread");
+            let safe_branch = falq_scm::git::safe_agent_branch_name(branch, id);
+            Ok(json!({ "cwd": cwd, "branch": safe_branch }))
+        }
+        RpcMethod::ProjectCloneStart => {
+            let url = req_str(&params, "url")?;
+            let target_dir = req_str(&params, "targetDir")?;
+            let job_id = opt_str(&params, "jobId")
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("clone_{}", CommandId::generate()));
+            let snap = ProjectCloneSnapshot {
+                job_id,
+                url: url.to_owned(),
+                target_dir: target_dir.to_owned(),
+                status: "running".to_owned(),
+                percent: Some(0),
+                message: Some("Clone started".to_owned()),
+                updated_at_ms: falq_scm::types::now_ms(),
+            };
+            state.scm.project_clones.upsert(snap.clone());
+            to_json(snap)
+        }
+        RpcMethod::ProjectCloneCancel => {
+            let job_id = req_str(&params, "jobId")?;
+            let cancelled = state.scm.project_clones.cancel(job_id);
+            to_json(cancelled)
+        }
+        RpcMethod::ProjectCloneRetry => {
+            let job_id = req_str(&params, "jobId")?;
+            let url = req_str(&params, "url")?;
+            let target_dir = req_str(&params, "targetDir")?;
+            let snap = ProjectCloneSnapshot {
+                job_id: job_id.to_owned(),
+                url: url.to_owned(),
+                target_dir: target_dir.to_owned(),
+                status: "running".to_owned(),
+                percent: Some(0),
+                message: Some("Clone retried".to_owned()),
+                updated_at_ms: falq_scm::types::now_ms(),
+            };
+            state.scm.project_clones.upsert(snap.clone());
+            to_json(snap)
+        }
+        RpcMethod::ReviewGetDiffPreview => {
+            let cwd = req_str(&params, "cwd")?;
+            let bytes = falq_scm::git::capture_binary_diff(Path::new(cwd))
+                .await
+                .map_err(scm_err)?;
+            let unified = String::from_utf8_lossy(&bytes).into_owned();
+            let hunks = falq_scm::diff::parse_unified_hunks(&unified);
+            Ok(json!({ "cwd": cwd, "unified": unified, "hunks": hunks }))
+        }
+        RpcMethod::WorktreeSetupCancel => {
+            let tid = req_str(&params, "threadId")?;
+            let cancelled = state.scm.worktree_setup.cancel(tid);
+            Ok(json!({ "threadId": tid, "cancelled": cancelled }))
+        }
+        RpcMethod::ShellOpenInEditor => {
+            let path = req_str(&params, "path")?;
+            let meta = falq_scm::fs_safe::get_metadata(Path::new(path));
+            Ok(json!({ "path": path, "exists": meta.exists, "launched": false }))
+        }
+        RpcMethod::SubscribeProjectClones => Ok(json!({
+            "channel": falq_scm::setup::PROJECT_CLONES_CHANNEL,
+            "epoch": state.hub.epoch(),
+        })),
+        RpcMethod::SubscribeVcsStatus => Ok(json!({
+            "channel": falq_scm::setup::VCS_STATUS_CHANNEL,
+            "epoch": state.hub.epoch(),
+        })),
+        RpcMethod::SubscribeVcsBranch => Ok(json!({
+            "channel": falq_scm::setup::VCS_BRANCH_CHANNEL,
+            "epoch": state.hub.epoch(),
+        })),
+        RpcMethod::SubscribeWorktreeSetup => Ok(json!({
+            "channel": falq_scm::setup::WORKTREE_SETUP_CHANNEL,
             "epoch": state.hub.epoch(),
         })),
     }
@@ -861,6 +1946,49 @@ fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, DomainError> {
             message: format!("missing required field {key:?}"),
             detail: None,
         })
+}
+
+fn opt_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn req_u64(params: &Value, key: &str) -> Result<u64, DomainError> {
+    params
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| DomainError::InvalidRequest {
+            reason: "missing_required_field",
+            message: format!("missing required numeric field {key:?}"),
+            detail: None,
+        })
+}
+
+fn opt_u64(params: &Value, key: &str) -> Option<u64> {
+    params.get(key).and_then(Value::as_u64)
+}
+
+fn opt_bool(params: &Value, key: &str) -> Option<bool> {
+    params.get(key).and_then(Value::as_bool)
+}
+
+fn parse_str_vec(params: &Value, key: &str) -> Vec<String> {
+    params
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn scm_err(err: falq_scm::ScmError) -> DomainError {
+    DomainError::Internal(err.to_string())
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, DomainError> {

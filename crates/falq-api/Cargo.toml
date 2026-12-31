@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 axum.workspace = true
 bytes.workspace = true
+papaya.workspace = true
 falq-durable = { path = "../falq-durable" }
 falq-harnesses = { path = "../falq-harnesses" }
 falq-ops = { path = "../falq-ops" }
@@ -26,9 +27,12 @@ serde_json.workspace = true
 sonic-rs.workspace = true
 strum.workspace = true
 tokio.workspace = true
-tower-http = { version = "0.6", features = ["compression-gzip", "cors", "limit", "trace"] }
+tokio-util.workspace = true
+tower-http = { version = "0.6", features = ["compression-gzip", "cors", "fs", "limit", "trace"] }
 tracing.workspace = true
 utoipa.workspace = true
+uuid.workspace = true
+yawc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

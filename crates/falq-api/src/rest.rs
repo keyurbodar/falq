@@ -77,7 +77,7 @@ async fn well_known_environment(State(state): State<Arc<AppState>>) -> Json<Valu
 async fn auth_browser_session(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mut val = crate::build_local_session_json(&state);
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("expiresAt".to_owned(), json!("2027-12-31T23:59:59.000Z"));
+        obj.insert("expiresAt".to_owned(), json!(falq_wire::future_iso_utc(86_400)));
     }
     Json(val)
 }
@@ -98,7 +98,7 @@ async fn oauth_token(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "accessToken": ticket.ticket,
         "tokenType": "Bearer",
-        "expiresAt": "2027-12-31T23:59:59.000Z",
+        "expiresAt": falq_wire::future_iso_utc(86_400),
         "scopes": session.get("scopes").cloned().unwrap_or_else(|| json!([])),
         "permissions": session.get("permissions").cloned().unwrap_or_else(|| json!([])),
     }))
@@ -119,7 +119,7 @@ async fn auth_pairing_token(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "id": format!("pair-{}", &ticket.ticket[..ticket.ticket.len().min(8)]),
         "credential": ticket.ticket,
-        "expiresAt": "2027-12-31T23:59:59.000Z",
+        "expiresAt": falq_wire::future_iso_utc(3_600),
     }))
 }
 
@@ -307,7 +307,7 @@ async fn projects_snapshot(State(state): State<Arc<AppState>>) -> Json<Value> {
     let projects = rpc_router::list_projects_wire(&state).await;
     Json(json!({
         "projects": projects,
-        "updatedAt": "2026-12-31T00:00:00.000Z",
+        "updatedAt": falq_wire::now_iso_utc(),
     }))
 }
 
@@ -364,13 +364,12 @@ async fn projects_mutate(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    let now_iso = "2026-12-31T00:00:00.000Z";
-
+    let now_iso = falq_wire::now_iso_utc();
     let pid_db = project_id.clone();
     let title_db = title.clone();
     let root_db = workspace_root.clone();
     let deleted_at = if kind == "project.delete" {
-        Some(now_iso)
+        Some(now_iso.clone())
     } else {
         None
     };
@@ -557,21 +556,23 @@ async fn webhook_ingest(
     get,
     path = "/api/v1/health",
     tag = "health",
-    responses((status = 200, description = "Server health and environment identity", body = Value))
+    responses((status = 200, description = "Server health and environment identity", body = falq_wire::server::HealthResponseWire))
 )]
-async fn api_health_doc(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn api_health_doc(
+    State(state): State<Arc<AppState>>,
+) -> Json<falq_wire::server::HealthResponseWire> {
     let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "falq-host".to_owned());
-    Json(json!({
-        "ok": true,
-        "status": "ok",
-        "engine": "rust",
-        "service": "falq",
-        "version": env!("CARGO_PKG_VERSION"),
-        "epoch": state.hub.epoch(),
-        "environment_id": "falq-local",
-        "hostname": hostname,
-        "os": std::env::consts::OS,
-    }))
+    Json(falq_wire::server::HealthResponseWire {
+        ok: true,
+        status: "ok",
+        engine: "rust",
+        service: "falq",
+        version: env!("CARGO_PKG_VERSION"),
+        epoch: state.hub.epoch().to_owned(),
+        environment_id: "falq-local",
+        hostname,
+        os: std::env::consts::OS,
+    })
 }
 
 #[utoipa::path(
@@ -609,12 +610,12 @@ async fn api_auth_session_delete_doc() -> Json<Value> {
     path = "/api/auth/websocket-ticket/{use_kind}",
     tag = "auth",
     params(("use_kind" = String, Path, description = "Ticket purpose: rpc or media")),
-    responses((status = 200, description = "Single-use WebSocket upgrade ticket", body = Value))
+    responses((status = 200, description = "Single-use WebSocket upgrade ticket", body = falq_wire::server::AuthWebSocketTicketWire))
 )]
 async fn api_ws_ticket_doc(
     State(state): State<Arc<AppState>>,
     Path(use_kind): Path<String>,
-) -> Json<Value> {
+) -> Json<falq_wire::server::AuthWebSocketTicketWire> {
     let kind = match use_kind.as_str() {
         "media" => falq_ops::auth::WsTicketKind::Media,
         _ => falq_ops::auth::WsTicketKind::Rpc,
@@ -624,12 +625,10 @@ async fn api_ws_ticket_doc(
         .auth
         .issue_ws_ticket(kind, "local-session", Vec::new())
         .await;
-    Json(json!({
-        "ticket": ticket.ticket,
-        "use": use_kind,
-        "expiresAt": "2027-12-31T23:59:59.000Z",
-        "expiresAtMs": ticket.expires_at_ms,
-    }))
+    Json(falq_wire::server::AuthWebSocketTicketWire {
+        ticket: ticket.ticket,
+        expires_at: falq_wire::future_iso_utc(300),
+    })
 }
 
 #[utoipa::path(

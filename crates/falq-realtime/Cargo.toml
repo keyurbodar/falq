@@ -13,6 +13,7 @@ axum.workspace = true
 bytes.workspace = true
 eyeball-im.workspace = true
 falq-types.workspace = true
+falq-wire.workspace = true
 fossil-delta.workspace = true
 futures-util.workspace = true
 papaya.workspace = true

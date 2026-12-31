@@ -11,7 +11,6 @@ import { useEffect, useRef, useState } from "react";
 import { environmentCatalog } from "~/connection/catalog";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
-import { fetchFalqWorkspaceEntriesBatch } from "~/state/falqClient";
 import { projectEnvironment } from "~/state/projects";
 
 function readCachedDirectoryEntries(
@@ -71,53 +70,6 @@ export function useDirectoryEntries(
   const active = useRef(true);
   const running = useRef(0);
   const waiting = useRef<Array<() => void>>([]);
-
-  // Speculatively batch-prefetch immediate non-ignored child folders via Blood's <1ms
-  // POST /api/v1/workspace/entries/batch so clicking any folder expands at 0 ms with zero spinner.
-  const prefetchChildDirectories = (entries: readonly ProjectEntry[]) => {
-    const childDirs: string[] = [];
-    for (const entry of entries) {
-      if (entry.kind !== "directory" || entry.ignored) continue;
-      if (
-        listings.current.has(entry.path) ||
-        requests.current.has(entry.path) ||
-        prefetchedDirs.current.has(entry.path)
-      ) {
-        continue;
-      }
-      prefetchedDirs.current.add(entry.path);
-      childDirs.push(entry.path);
-      if (childDirs.length >= 24) break;
-    }
-    if (childDirs.length === 0) return;
-    void fetchFalqWorkspaceEntriesBatch({ environmentId, cwd, paths: childDirs }).then((batch) => {
-      if (!active.current || batch === null || batch.directories.length === 0) return;
-      const next = new Map(listings.current);
-      let changed = false;
-      for (const dir of batch.directories) {
-        const dirPath = dir.path;
-        if (next.has(dirPath)) continue;
-        const children: ProjectEntry[] = dir.entries
-          .filter(
-            (entry) =>
-              entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/"))) === dirPath,
-          )
-          .map((entry) => ({
-            path: entry.path,
-            kind: entry.kind === "dir" ? "directory" : "file",
-            ...(entry.ignored !== undefined ? { ignored: entry.ignored } : {}),
-          }));
-        next.set(dirPath, children);
-        loaded.current.add(dirPath);
-        requested.current.add(dirPath);
-        changed = true;
-      }
-      if (changed) {
-        listings.current = next;
-        setDirectories(next);
-      }
-    });
-  };
 
   const startRequest = (directoryPath: string, refresh: boolean): Promise<void> => {
     loaded.current.add(directoryPath);
@@ -203,7 +155,6 @@ export function useDirectoryEntries(
             listings.current = next;
             setDirectories(next);
           }
-          prefetchChildDirectories(children);
           if (removed.length > 0)
             setLoadingDirectories((previous) => {
               const remaining = new Set(previous);
@@ -263,8 +214,6 @@ export function useDirectoryEntries(
       return followUp;
     }
     if (!refresh && loaded.current.has(directoryPath)) {
-      const cachedChildren = listings.current.get(directoryPath);
-      if (cachedChildren) prefetchChildDirectories(cachedChildren);
       return Promise.resolve();
     }
     setPending((count) => count + 1);
@@ -275,41 +224,6 @@ export function useDirectoryEntries(
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts the root directory read on mount and marks the hook inactive so late reads are ignored
   useEffect(() => {
     active.current = true;
-    const uncachedInitial = (initialDirectories ?? []).filter(
-      (dir) => dir !== "" && !listings.current.has(dir) && !requests.current.has(dir),
-    );
-    if (uncachedInitial.length > 0) {
-      const batchPaths = hasSeededRoot ? uncachedInitial : ["", ...uncachedInitial];
-      void fetchFalqWorkspaceEntriesBatch({ environmentId, cwd, paths: batchPaths }).then(
-        (batch) => {
-          if (!active.current || batch === null || batch.directories.length === 0) return;
-          const next = new Map(listings.current);
-          let changed = false;
-          for (const dir of batch.directories) {
-            const dirPath = dir.path;
-            const children: ProjectEntry[] = dir.entries
-              .filter(
-                (entry) =>
-                  entry.path.slice(0, Math.max(0, entry.path.lastIndexOf("/"))) === dirPath,
-              )
-              .map((entry) => ({
-                path: entry.path,
-                kind: entry.kind === "dir" ? "directory" : "file",
-                ...(entry.ignored !== undefined ? { ignored: entry.ignored } : {}),
-              }));
-            if (!next.has(dirPath)) {
-              next.set(dirPath, children);
-              requested.current.add(dirPath);
-              changed = true;
-            }
-          }
-          if (changed) {
-            listings.current = next;
-            setDirectories(next);
-          }
-        },
-      );
-    }
     if (!requests.current.has("") && !loaded.current.has("")) {
       if (hasSeededRoot) setPending((count) => count + 1);
       void startRequest("", hasSeededRoot);

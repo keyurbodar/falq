@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/falq-types",
+    "crates/falq-wire",
     "crates/falq-store",
     "crates/falq-durable",
     "crates/falq-realtime",
@@ -75,6 +76,7 @@ fossil-delta = "0.2"
 semver = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+jiff = { version = "0.2", features = ["serde"] }
 sonic-rs = "0.5"
 ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 utoipa = { version = "5", features = ["axum_extras"] }
@@ -91,6 +93,7 @@ tempfile = "3"
 
 # Internal crates
 falq-types = { path = "crates/falq-types" }
+falq-wire = { path = "crates/falq-wire" }
 falq-store = { path = "crates/falq-store" }
 
 [profile.dev]

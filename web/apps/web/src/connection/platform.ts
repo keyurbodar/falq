@@ -14,7 +14,6 @@ import {
   PrimaryConnectionTarget,
   Wakeups,
 } from "@falq/client-runtime/connection";
-import { fetchFalqDescriptor } from "@falq/client-runtime/falq";
 import { clearIssueCommentDraftsEnvironment } from "@falq/client-runtime/state/issues";
 import { EnvironmentId } from "@falq/contracts/baseSchemas";
 import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@falq/contracts/ipc";
@@ -359,19 +358,57 @@ function migrateLegacyPrimaryStorage(httpBaseUrl: string, environmentId: Environ
   }
 }
 
+const fetchPrimaryEnvironmentDescriptor = Effect.fn(
+  "web.connectionPlatform.fetchPrimaryEnvironmentDescriptor",
+)(function* (httpBaseUrl: string) {
+  const url = `${httpBaseUrl.replace(/\/+$/, "")}/.well-known/t3/environment`;
+  const data = yield* Effect.tryPromise({
+    try: async () => {
+      const response = await fetch(url, {
+        method: "GET",
+        cache: "no-store",
+        credentials: "include",
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} fetching ${url}`);
+      }
+      return (await response.json()) as {
+        environmentId?: string;
+        label?: string;
+      };
+    },
+    catch: (cause) =>
+      new ConnectionTransientError({
+        reason: "remote-unavailable",
+        ...translatableDetail(
+          cause instanceof Error ? cause.message : "Failed to fetch environment descriptor",
+        ),
+      }),
+  });
+  const environmentId: EnvironmentId =
+    typeof data.environmentId === "string" && data.environmentId.trim().length > 0
+      ? EnvironmentId.make(data.environmentId.trim())
+      : EnvironmentId.make(PRIMARY_LOCAL_ENVIRONMENT_ID);
+  const label =
+    typeof data.label === "string" && data.label.trim().length > 0
+      ? data.label.trim()
+      : "falq";
+  return { environmentId, label };
+});
+
 const loadPrimaryConnectionRegistration = Effect.fn(
   "web.connectionPlatform.loadPrimaryConnectionRegistration",
 )(function* (resolved: PrimaryEnvironmentTarget) {
   const httpBaseUrl = resolved.target.httpBaseUrl;
   const cached = readCachedPrimaryDescriptor(httpBaseUrl);
-  // Always fetch the live descriptor first so an upgraded/restarted server's environmentId
-  // never gets shadowed by a stale localStorage entry; fall back to cache only if unreachable.
-  const fetched = yield* fetchFalqDescriptor(httpBaseUrl).pipe(Effect.option);
+  // Always fetch the live T3 canonical descriptor (`/.well-known/t3/environment`) first
+  // so an upgraded/restarted server's environmentId never gets shadowed by localStorage.
+  const fetched = yield* fetchPrimaryEnvironmentDescriptor(httpBaseUrl).pipe(Effect.option);
   const descriptor = Option.isSome(fetched)
     ? fetched.value
     : cached !== null
       ? { environmentId: cached.environmentId, label: cached.label }
-      : yield* fetchFalqDescriptor(httpBaseUrl);
+      : yield* fetchPrimaryEnvironmentDescriptor(httpBaseUrl);
   setPrimaryFalqEnvironmentId(descriptor.environmentId);
   writeCachedPrimaryDescriptor({
     environmentId: descriptor.environmentId,

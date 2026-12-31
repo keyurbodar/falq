@@ -1299,7 +1299,9 @@ dependencies = [
  "falq-scm",
  "falq-store",
  "falq-types",
+ "falq-wire",
  "falq-workflows",
+ "jiff 0.2.46",
  "papaya",
  "rusqlite",
  "serde",
@@ -1481,6 +1483,7 @@ dependencies = [
  "bytes",
  "eyeball-im",
  "falq-types",
+ "falq-wire",
  "fossil-delta",
  "futures-util",
  "papaya",
@@ -1597,6 +1600,17 @@ dependencies = [
  "ts-rs",
  "utoipa",
  "uuid",
+]
+
+[[package]]
+name = "falq-wire"
+version = "0.1.0"
+dependencies = [
+ "falq-types",
+ "jiff 0.2.46",
+ "serde",
+ "serde_json",
+ "utoipa",
 ]
 
 [[package]]

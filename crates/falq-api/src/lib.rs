@@ -176,20 +176,11 @@ pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>
         .merge(t3_rest)
         .route("/ws", get(ws_rpc_handler))
         .route("/health", get(health_handler))
-        .route("/api/v1/turns/pending", get(pending_turns_handler))
-        .route("/api/v1/bootstrap", get(bootstrap_handler))
-        .route("/api/v1/probe", get(probe_handler))
         .route("/openapi.json", get(openapi_handler))
         .route("/api/rpc", post(rpc_handler))
         .route("/api/v1/blobs/raw", post(blob_upload_handler))
         .route("/api/v1/blobs/{id}/raw", get(blob_download_handler))
         .route("/api/auth/websocket-ticket", post(ws_ticket_default_handler))
-        .route(
-            "/api/v1/auth/session",
-            get(auth_session_get_handler)
-                .post(auth_session_post_handler)
-                .delete(auth_session_delete_handler),
-        )
         .route(
             "/api/v1/projects/directory-status",
             get(directory_status_handler),
@@ -342,90 +333,6 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-async fn pending_turns_handler() -> Json<Value> {
-    Json(json!({ "pending": [], "turns": [] }))
-}
-
-async fn bootstrap_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "falq-host".to_owned());
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_owned());
-    let settings = state.ops.settings.snapshot().settings;
-    let settings_json = serde_json::to_string(&settings).unwrap_or_else(|_| "{}".to_owned());
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let epoch = state.hub.epoch().to_owned();
-    let env_id = format!("env-{epoch}");
-
-    // Detect installed external harnesses + live models so the UI picker is immediately populated.
-    let mut harnesses = Vec::new();
-    let mut models = Vec::new();
-    let opencode_bin = format!("{home}/.local/bin/opencode");
-    if std::path::Path::new(&opencode_bin).exists() {
-        harnesses.push(json!({
-            "id": "opencode",
-            "driver": "opencode",
-            "binary": opencode_bin,
-            "installed": true,
-            "path": opencode_bin,
-        }));
-        models.push(json!({
-            "id": "opencode/muse-ember-1.1-free",
-            "provider": "opencode",
-            "name": "Muse Ember 1.1 (Free)",
-            "harness_id": "opencode",
-        }));
-        models.push(json!({
-            "id": "opencode/deepseek-v4.1-flash-free",
-            "provider": "opencode",
-            "name": "DeepSeek V4.1 Flash (Free)",
-            "harness_id": "opencode",
-        }));
-    }
-    let muse_bin = format!("{home}/.local/bin/muse");
-    if std::path::Path::new(&muse_bin).exists() {
-        harnesses.push(json!({
-            "id": "muse",
-            "driver": "muse",
-            "binary": muse_bin,
-            "installed": true,
-            "path": muse_bin,
-        }));
-    }
-
-    Json(json!({
-        "epoch": epoch,
-        "server_time_ms": now_ms,
-        "sequence": 0,
-        "version": env!("CARGO_PKG_VERSION"),
-        "hostname": hostname,
-        "os": std::env::consts::OS,
-        "environment_id": env_id,
-        "scratch_workspace_root": format!("{home}/.falq/scratch"),
-        "projects_dir": format!("{home}/.falq/projects"),
-        "projects": [],
-        "project_identities": {},
-        "threads": [],
-        "child_threads": [],
-        "pending_turns": [],
-        "pending_requests": [],
-        "subagents": [],
-        "terminals": [],
-        "local_servers": [],
-        "thread_branches": {},
-        "branch_prs": {},
-        "project_t3_json": {},
-        "thread_pull_requests": [],
-        "waiting_thread_ids": [],
-        "machines": [],
-        "models": models,
-        "harnesses": harnesses,
-        "commands": [],
-        "settings_json": settings_json,
-    }))
-}
-
 async fn api_not_found_handler(method: axum::http::Method, uri: axum::http::Uri) -> Response {
     tracing::warn!(%method, path = %uri.path(), "unmatched /api route");
     domain_error_response(&DomainError::NotFound {
@@ -433,11 +340,6 @@ async fn api_not_found_handler(method: axum::http::Method, uri: axum::http::Uri)
         id: format!("{method} {}", uri.path()),
         code: "not_found",
     })
-}
-
-async fn probe_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let probe = state.ops.probe();
-    Json(serde_json::to_value(probe).unwrap_or_else(|_| json!({ "ok": true })))
 }
 
 async fn openapi_handler() -> Json<utoipa::openapi::OpenApi> {
@@ -570,7 +472,7 @@ async fn mint_ws_ticket(state: &AppState, use_kind: &str) -> Response {
     Json(json!({
         "ticket": ticket.ticket,
         "use": use_kind,
-        "expiresAt": "2027-12-31T23:59:59.000Z",
+        "expiresAt": falq_wire::future_iso_utc(300),
         "expiresAtMs": ticket.expires_at_ms,
     }))
     .into_response()
@@ -620,21 +522,6 @@ pub(crate) fn build_local_session_json(state: &AppState) -> Value {
             "serverUpdateScope": "environment:maintain",
         },
     })
-}
-
-async fn auth_session_get_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
-    Json(build_local_session_json(&state))
-}
-
-async fn auth_session_post_handler(State(state): State<Arc<AppState>>, _body: Bytes) -> Json<Value> {
-    Json(build_local_session_json(&state))
-}
-
-async fn auth_session_delete_handler() -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "authenticated": false,
-    }))
 }
 
 #[derive(Debug, Deserialize)]

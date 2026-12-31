@@ -456,9 +456,9 @@ async fn handle_effect_rpc_frame(
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
 
-            let is_stream = rpc_tag
-                .parse::<falq_types::RpcMethod>()
-                .is_ok_and(|m| m.is_stream());
+            let parsed_method = rpc_tag.parse::<falq_types::RpcMethod>().ok();
+            let is_stream =
+                parsed_method.is_some_and(|m| m.is_stream()) || rpc_tag == "terminal.attach";
             tracing::info!(rpc_tag = %rpc_tag, is_stream, "ws effect-rpc request");
 
             let Some(dispatch) = rpc_dispatch else {
@@ -467,7 +467,7 @@ async fn handle_effect_rpc_frame(
                     "requestId": req_id,
                     "exit": {
                         "_tag": "Failure",
-                        "cause": [{ "_tag": "Fail", "error": { "message": "rpc dispatcher unavailable" } }]
+                        "cause": [{ "_tag": "Fail", "error": { "_tag": "ServerRpcError", "code": "unavailable", "message": "rpc dispatcher unavailable" } }]
                     }
                 });
                 if let Ok(raw) = serde_json::to_string(&fail) {
@@ -476,43 +476,72 @@ async fn handle_effect_rpc_frame(
                 return Ok(());
             };
 
-            match dispatch(rpc_tag.clone(), rpc_payload).await {
-                Ok(value) => {
-                    if is_stream {
-                        let maybe_values = match value {
-                            serde_json::Value::Array(arr) if arr.is_empty() => None,
-                            serde_json::Value::Array(arr) => Some(arr),
-                            serde_json::Value::Null
-                            | serde_json::Value::Bool(_)
-                            | serde_json::Value::Number(_)
-                            | serde_json::Value::String(_)
-                            | serde_json::Value::Object(_) => Some(vec![value]),
-                        };
-                        if let Some(values) = maybe_values {
-                            let chunk = serde_json::json!({
-                                "_tag": "Chunk",
-                                "requestId": req_id,
-                                "values": values,
-                            });
-                            if let Ok(raw) = serde_json::to_string(&chunk) {
-                                socket.send(Frame::text(raw)).await?;
-                            }
-                        }
-                        // Keep stream open and forward live Hub updates on matching channel.
-                        let channel = format!("rpc:{rpc_tag}");
-                        let sub = hub.subscribe(&channel, None, None);
-                        let mut rx = sub.rx;
-                        let tx = raw_tx.clone();
-                        let rid = req_id.clone();
-                        let key = format!("effect:{req_id}");
-                        if let Some(prev) = forwarders.remove(&key) {
-                            prev.abort();
-                        }
-                        forwarders.insert(
-                            key,
-                            tokio::spawn(async move {
+            // Spawn each Effect v4 RPC request concurrently on Tokio so slow RPCs never
+            // block Ping/Pong or other requests on this WebSocket; Interrupt aborts cleanly.
+            let dispatch_fn = Arc::clone(dispatch);
+            let hub_clone = Arc::clone(hub);
+            let tx = raw_tx.clone();
+            let rid = req_id.clone();
+            let key = format!("effect:{req_id}");
+            if let Some(prev) = forwarders.remove(&key) {
+                prev.abort();
+            }
+            let stream_channel = if rpc_tag == "terminal.attach" {
+                let tid = rpc_payload
+                    .get("threadId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let term_id = rpc_payload
+                    .get("terminalId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                format!("terminal:{tid}:{term_id}")
+            } else {
+                format!("rpc:{rpc_tag}")
+            };
+            forwarders.insert(
+                key,
+                tokio::spawn(async move {
+                    match dispatch_fn(rpc_tag.clone(), rpc_payload).await {
+                        Ok(value) => {
+                            if is_stream {
+                                let maybe_values = match value {
+                                    serde_json::Value::Array(arr) if arr.is_empty() => None,
+                                    serde_json::Value::Array(arr) => Some(arr),
+                                    serde_json::Value::Null
+                                    | serde_json::Value::Bool(_)
+                                    | serde_json::Value::Number(_)
+                                    | serde_json::Value::String(_)
+                                    | serde_json::Value::Object(_) => Some(vec![value]),
+                                };
+                                if let Some(values) = maybe_values {
+                                    let chunk = serde_json::json!({
+                                        "_tag": "Chunk",
+                                        "requestId": rid,
+                                        "values": values,
+                                    });
+                                    if let Ok(raw) = serde_json::to_string(&chunk)
+                                        && tx.send(raw).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                let sub = hub_clone.subscribe(&stream_channel, None, None);
+                                let mut rx = sub.rx;
                                 while let Ok(ev) = rx.recv().await {
-                                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&ev.data) {
+                                    if let Ok(mut val) =
+                                        serde_json::from_slice::<serde_json::Value>(&ev.data)
+                                    {
+                                        // Normalize TerminalStreamEvent (`kind` -> `type`) for Effect TerminalAttachStreamEvent.
+                                        if rpc_tag == "terminal.attach"
+                                            && let Some(obj) = val.as_object_mut()
+                                            && obj.get("type").is_none()
+                                        {
+                                            let ev_type = obj
+                                                .remove("kind")
+                                                .unwrap_or_else(|| serde_json::json!(ev.event));
+                                            obj.insert("type".to_owned(), ev_type);
+                                        }
                                         let live_chunk = serde_json::json!({
                                             "_tag": "Chunk",
                                             "requestId": rid,
@@ -525,39 +554,54 @@ async fn handle_effect_rpc_frame(
                                         }
                                     }
                                 }
-                            }),
-                        );
-                    } else {
-                        let exit = serde_json::json!({
-                            "_tag": "Exit",
-                            "requestId": req_id,
-                            "exit": {
-                                "_tag": "Success",
-                                "value": value,
+                            } else {
+                                let exit = serde_json::json!({
+                                    "_tag": "Exit",
+                                    "requestId": rid,
+                                    "exit": {
+                                        "_tag": "Success",
+                                        "value": value,
+                                    }
+                                });
+                                if let Ok(raw) = serde_json::to_string(&exit) {
+                                    let _ = tx.send(raw).await;
+                                }
                             }
-                        });
-                        if let Ok(raw) = serde_json::to_string(&exit) {
-                            socket.send(Frame::text(raw)).await?;
+                        }
+                        Err(err) => {
+                            let tagged_err = match parsed_method {
+                                Some(m) => serde_json::to_value(
+                                    falq_wire::errors::RpcWireError::from_domain(m, &err),
+                                )
+                                .unwrap_or_else(|_| serde_json::json!({
+                                    "_tag": "ServerRpcError",
+                                    "code": err.to_wire_body(None).code,
+                                    "message": err.to_string(),
+                                })),
+                                None => serde_json::json!({
+                                    "_tag": "ServerRpcError",
+                                    "code": err.to_wire_body(None).code,
+                                    "message": err.to_string(),
+                                }),
+                            };
+                            let exit = serde_json::json!({
+                                "_tag": "Exit",
+                                "requestId": rid,
+                                "exit": {
+                                    "_tag": "Failure",
+                                    "cause": [{
+                                        "_tag": "Fail",
+                                        "error": tagged_err,
+                                    }]
+                                }
+                            });
+                            if let Ok(raw) = serde_json::to_string(&exit) {
+                                let _ = tx.send(raw).await;
+                            }
                         }
                     }
-                }
-                Err(err) => {
-                    let exit = serde_json::json!({
-                        "_tag": "Exit",
-                        "requestId": req_id,
-                        "exit": {
-                            "_tag": "Failure",
-                            "cause": [{
-                                "_tag": "Fail",
-                                "error": err.to_wire_body(None),
-                            }]
-                        }
-                    });
-                    if let Ok(raw) = serde_json::to_string(&exit) {
-                        socket.send(Frame::text(raw)).await?;
-                    }
-                }
-            }
+                }),
+            );
         }
         _ => {}
     }

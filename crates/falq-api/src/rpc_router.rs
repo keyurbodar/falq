@@ -43,8 +43,8 @@ pub async fn dispatch_rpc(
             let cwd = std::env::current_dir()
                 .ok()
                 .and_then(|p| p.to_str().map(ToOwned::to_owned))
-                .unwrap_or_else(|| "/home/ubuntu".to_owned());
-            let now = "2026-12-31T00:00:00.000Z".to_owned();
+                .unwrap_or_else(|| "/".to_owned());
+            let now = falq_wire::now_iso_utc();
             Ok(json!([
                 {
                     "version": 1,
@@ -165,13 +165,174 @@ pub async fn dispatch_rpc(
 
         // ── falq-orchestration (35) ───────────────────────────────────────────
         RpcMethod::OrchestrationDispatchCommand => {
-            let env: falq_orchestration::OrchestrationCommandEnvelope = parse_json(params)?;
+            let (env, requested_driver, requested_model) =
+                decode_orchestration_envelope(params)?;
+            let dispatch_turn_info = match &env.command {
+                falq_orchestration::OrchestrationCommand::MessageDispatch {
+                    thread_id,
+                    text,
+                    ..
+                } => Some((thread_id.to_string(), text.clone())),
+                falq_orchestration::OrchestrationCommand::ThreadCreate { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadStop { .. }
+                | falq_orchestration::OrchestrationCommand::RunInterrupt { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadArchive { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadGuestShareClose { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadGuestMessageDismiss { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadUnarchive { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadDelete { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadSettle { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadAutoSettle { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadUnsettle { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadSnooze { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadUnsnooze { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadAutoSettleSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPin { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadUnpin { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadTagSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadGroupSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadToolOverridesSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPinReorder { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadActiveReorder { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadVisit { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadMarkUnread { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadMetadataUpdate { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPullRequestLink { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPullRequestUnlink { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPullRequestLinkSync { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadIssueLink { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadIssueUnlink { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPullRequestWatch { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPullRequestSync { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadTitleRegenerationComplete { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadRuntimeModeSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadInteractionModeSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadModelSelectionSet { .. }
+                | falq_orchestration::OrchestrationCommand::ProviderSessionDetach { .. }
+                | falq_orchestration::OrchestrationCommand::PreparedRunRelease { .. }
+                | falq_orchestration::OrchestrationCommand::NotificationDeliveryAccept { .. }
+                | falq_orchestration::OrchestrationCommand::PreparedRunProgress { .. }
+                | falq_orchestration::OrchestrationCommand::PreparedRunFail { .. }
+                | falq_orchestration::OrchestrationCommand::PreparedRunRetry { .. }
+                | falq_orchestration::OrchestrationCommand::SubagentStop { .. }
+                | falq_orchestration::OrchestrationCommand::QueuedMessagePromoteToSteer { .. }
+                | falq_orchestration::OrchestrationCommand::QueueResume { .. }
+                | falq_orchestration::OrchestrationCommand::QueuedRunStart { .. }
+                | falq_orchestration::OrchestrationCommand::QueuedRunReorder { .. }
+                | falq_orchestration::OrchestrationCommand::QueuedRunCancel { .. }
+                | falq_orchestration::OrchestrationCommand::QueuedRunEdit { .. }
+                | falq_orchestration::OrchestrationCommand::RuntimeRequestRespond { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadUserInputDismiss { .. }
+                | falq_orchestration::OrchestrationCommand::CheckpointRollback { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadFork { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadMergeBack { .. }
+                | falq_orchestration::OrchestrationCommand::DelegatedTaskRequest { .. }
+                | falq_orchestration::OrchestrationCommand::DelegatedTaskWakePolicy { .. }
+                | falq_orchestration::OrchestrationCommand::DelegatedTaskCompletionDeliveryAcknowledge { .. }
+                | falq_orchestration::OrchestrationCommand::DelegatedTaskCompletionDeliveryDispose { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadCreatedRecord { .. }
+                | falq_orchestration::OrchestrationCommand::ProviderSwitch { .. } => None,
+            };
+            let cancel_tid = match &env.command {
+                falq_orchestration::OrchestrationCommand::RunInterrupt { thread_id, .. }
+                | falq_orchestration::OrchestrationCommand::ThreadStop { thread_id, .. } => {
+                    Some(thread_id.to_string())
+                }
+                falq_orchestration::OrchestrationCommand::ThreadCreate { .. }
+                | falq_orchestration::OrchestrationCommand::MessageDispatch { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadArchive { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadGuestShareClose { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadGuestMessageDismiss { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadUnarchive { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadDelete { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadSettle { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadAutoSettle { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadUnsettle { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadSnooze { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadUnsnooze { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadAutoSettleSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPin { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadUnpin { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadTagSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadGroupSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadToolOverridesSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPinReorder { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadActiveReorder { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadVisit { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadMarkUnread { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadMetadataUpdate { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPullRequestLink { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPullRequestUnlink { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPullRequestLinkSync { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadIssueLink { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadIssueUnlink { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPullRequestWatch { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadPullRequestSync { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadTitleRegenerationComplete { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadRuntimeModeSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadInteractionModeSet { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadModelSelectionSet { .. }
+                | falq_orchestration::OrchestrationCommand::ProviderSessionDetach { .. }
+                | falq_orchestration::OrchestrationCommand::PreparedRunRelease { .. }
+                | falq_orchestration::OrchestrationCommand::NotificationDeliveryAccept { .. }
+                | falq_orchestration::OrchestrationCommand::PreparedRunProgress { .. }
+                | falq_orchestration::OrchestrationCommand::PreparedRunFail { .. }
+                | falq_orchestration::OrchestrationCommand::PreparedRunRetry { .. }
+                | falq_orchestration::OrchestrationCommand::SubagentStop { .. }
+                | falq_orchestration::OrchestrationCommand::QueuedMessagePromoteToSteer { .. }
+                | falq_orchestration::OrchestrationCommand::QueueResume { .. }
+                | falq_orchestration::OrchestrationCommand::QueuedRunStart { .. }
+                | falq_orchestration::OrchestrationCommand::QueuedRunReorder { .. }
+                | falq_orchestration::OrchestrationCommand::QueuedRunCancel { .. }
+                | falq_orchestration::OrchestrationCommand::QueuedRunEdit { .. }
+                | falq_orchestration::OrchestrationCommand::RuntimeRequestRespond { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadUserInputDismiss { .. }
+                | falq_orchestration::OrchestrationCommand::CheckpointRollback { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadFork { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadMergeBack { .. }
+                | falq_orchestration::OrchestrationCommand::DelegatedTaskRequest { .. }
+                | falq_orchestration::OrchestrationCommand::DelegatedTaskWakePolicy { .. }
+                | falq_orchestration::OrchestrationCommand::DelegatedTaskCompletionDeliveryAcknowledge { .. }
+                | falq_orchestration::OrchestrationCommand::DelegatedTaskCompletionDeliveryDispose { .. }
+                | falq_orchestration::OrchestrationCommand::ThreadCreatedRecord { .. }
+                | falq_orchestration::OrchestrationCommand::ProviderSwitch { .. } => None,
+            };
             let out = state
                 .orchestration
                 .dispatch_command(env)
                 .await
                 .map_err(DomainError::from)?;
-            to_json(out)
+            if let Some(tid) = cancel_tid {
+                let _ = state.turn_runner.cancel_turn(&tid);
+            }
+            if let Some((tid, prompt)) = dispatch_turn_info {
+                let opts = falq_harnesses::HarnessOptions {
+                    model: requested_model,
+                    ..falq_harnesses::HarnessOptions::default()
+                };
+                let driver = requested_driver
+                    .as_deref()
+                    .and_then(|s| s.parse::<falq_harnesses::ProviderDriverKind>().ok());
+                let _ = state
+                    .turn_runner
+                    .start_turn(crate::turn_runner::StartTurnRequest {
+                        thread_id: tid,
+                        prompt,
+                        driver,
+                        options: opts,
+                        ..crate::turn_runner::StartTurnRequest::default()
+                    })
+                    .await;
+            }
+            Ok(json!({
+                "sequence": out.seq.max(0),
+                "commandId": out.command_id,
+                "threadId": out.thread_id,
+                "seq": out.seq,
+                "replayed": out.replayed,
+                "eventCount": out.event_count,
+                "workState": out.work_state,
+            }))
         }
         RpcMethod::OrchestrationGetThreadProjection => {
             let tid = req_str(&params, "threadId")?;
@@ -783,36 +944,133 @@ pub async fn dispatch_rpc(
 
         // ── falq-runtime-io (33 — live wired) ─────────────────────────────────
         RpcMethod::TerminalOpen => {
-            let input: falq_runtime_io::TerminalOpenInput = parse_json(params)?;
-            to_json(state.runtime_io.terminals.open(input)?)
+            let wire_in: falq_wire::terminals::TerminalOpenWireInput = parse_json(params)?;
+            let internal_in = falq_runtime_io::TerminalOpenInput {
+                thread_id: ThreadId::new(wire_in.thread_id.clone()),
+                terminal_id: Some(falq_types::TerminalId::new(wire_in.terminal_id.clone())),
+                cwd: Some(wire_in.cwd.clone()),
+                cols: wire_in.cols,
+                rows: wire_in.rows,
+                shell: None,
+                label: None,
+                env: wire_in.env,
+            };
+            let snap = state.runtime_io.terminals.open(internal_in)?;
+            let wire_out = falq_wire::terminals::TerminalSessionSnapshotWire {
+                thread_id: wire_in.thread_id,
+                terminal_id: snap.terminal_id.to_string(),
+                cwd: wire_in.cwd,
+                worktree_path: wire_in.worktree_path,
+                status: match snap.status {
+                    falq_runtime_io::TerminalStatus::Running => "running",
+                    falq_runtime_io::TerminalStatus::Exited
+                    | falq_runtime_io::TerminalStatus::Closed => "exited",
+                },
+                pid: snap.pid,
+                history: String::new(),
+                exit_code: snap.exit_code,
+                exit_signal: None,
+                label: snap.label.unwrap_or_else(|| "Terminal".to_owned()),
+                updated_at: falq_wire::now_iso_utc(),
+            };
+            to_json(wire_out)
         }
         RpcMethod::TerminalAttach => {
-            let input: falq_runtime_io::TerminalAttachInput = parse_json(params)?;
-            let handle = state.runtime_io.terminals.attach(input)?;
+            let cwd_opt = params.get("cwd").and_then(Value::as_str).map(str::to_owned);
+            let worktree_opt = params
+                .get("worktreePath")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let wire_in: falq_wire::terminals::TerminalAttachWireInput = parse_json(params)?;
+            let internal_in = falq_runtime_io::TerminalAttachInput {
+                thread_id: ThreadId::new(wire_in.thread_id.clone()),
+                terminal_id: falq_types::TerminalId::new(wire_in.terminal_id.clone()),
+                viewer_id: format!("web-{}", uuid::Uuid::new_v4().simple()),
+                cursor_epoch: None,
+                cursor_offset: None,
+            };
+            let handle = match state.runtime_io.terminals.attach(internal_in.clone()) {
+                Ok(h) => h,
+                Err(_) => {
+                    let _ = state.runtime_io.terminals.open(falq_runtime_io::TerminalOpenInput {
+                        thread_id: ThreadId::new(wire_in.thread_id.clone()),
+                        terminal_id: Some(falq_types::TerminalId::new(wire_in.terminal_id.clone())),
+                        cwd: cwd_opt.clone(),
+                        cols: None,
+                        rows: None,
+                        shell: None,
+                        label: None,
+                        env: std::collections::HashMap::new(),
+                    })?;
+                    state.runtime_io.terminals.attach(internal_in)?
+                }
+            };
+            let snap = handle.snapshot;
+            let snapshot_wire = falq_wire::terminals::TerminalSessionSnapshotWire {
+                thread_id: wire_in.thread_id,
+                terminal_id: snap.terminal_id.to_string(),
+                cwd: cwd_opt.unwrap_or_else(|| "/tmp".to_owned()),
+                worktree_path: worktree_opt,
+                status: match snap.status {
+                    falq_runtime_io::TerminalStatus::Running => "running",
+                    falq_runtime_io::TerminalStatus::Exited
+                    | falq_runtime_io::TerminalStatus::Closed => "exited",
+                },
+                pid: snap.pid,
+                history: snap.history,
+                exit_code: snap.exit_code,
+                exit_signal: None,
+                label: snap.label.unwrap_or_else(|| "Terminal".to_owned()),
+                updated_at: falq_wire::now_iso_utc(),
+            };
             Ok(json!({
-                "terminalId": handle.snapshot.terminal_id,
-                "electedQueryReplyOwner": handle.elected_query_reply_owner,
-                "epoch": handle.subscription.epoch,
+                "type": "snapshot",
+                "snapshot": snapshot_wire,
             }))
         }
         RpcMethod::TerminalWrite => {
-            let input: falq_runtime_io::TerminalWriteInput = parse_json(params)?;
-            state.runtime_io.terminals.write(input)?;
-            Ok(json!({ "ok": true }))
+            let wire_in: falq_wire::terminals::TerminalWriteWireInput = parse_json(params)?;
+            let internal_in = falq_runtime_io::TerminalWriteInput {
+                thread_id: ThreadId::new(wire_in.thread_id),
+                terminal_id: falq_types::TerminalId::new(wire_in.terminal_id),
+                data: wire_in.data,
+                expected_pid: wire_in.expected_pid,
+            };
+            state.runtime_io.terminals.write(internal_in)?;
+            Ok(Value::Null)
         }
         RpcMethod::TerminalResize => {
-            let input: falq_runtime_io::TerminalResizeInput = parse_json(params)?;
-            to_json(state.runtime_io.terminals.resize(input)?)
+            let wire_in: falq_wire::terminals::TerminalResizeWireInput = parse_json(params)?;
+            let internal_in = falq_runtime_io::TerminalResizeInput {
+                thread_id: ThreadId::new(wire_in.thread_id),
+                terminal_id: falq_types::TerminalId::new(wire_in.terminal_id),
+                cols: wire_in.cols,
+                rows: wire_in.rows,
+                expected_pid: wire_in.expected_pid,
+            };
+            let _ = state.runtime_io.terminals.resize(internal_in)?;
+            Ok(Value::Null)
         }
         RpcMethod::TerminalClear => {
-            let input: falq_runtime_io::TerminalClearInput = parse_json(params)?;
-            state.runtime_io.terminals.clear(input)?;
-            Ok(json!({ "ok": true }))
+            let wire_in: falq_wire::terminals::TerminalClearWireInput = parse_json(params)?;
+            let internal_in = falq_runtime_io::TerminalClearInput {
+                thread_id: ThreadId::new(wire_in.thread_id),
+                terminal_id: falq_types::TerminalId::new(wire_in.terminal_id),
+            };
+            state.runtime_io.terminals.clear(internal_in)?;
+            Ok(Value::Null)
         }
         RpcMethod::TerminalClose => {
-            let input: falq_runtime_io::TerminalCloseInput = parse_json(params)?;
-            state.runtime_io.terminals.close(input)?;
-            Ok(json!({ "ok": true }))
+            let wire_in: falq_wire::terminals::TerminalCloseWireInput = parse_json(params)?;
+            if let Some(tid) = wire_in.terminal_id {
+                let internal_in = falq_runtime_io::TerminalCloseInput {
+                    thread_id: ThreadId::new(wire_in.thread_id),
+                    terminal_id: falq_types::TerminalId::new(tid),
+                    expected_pid: wire_in.expected_pid,
+                };
+                state.runtime_io.terminals.close(internal_in)?;
+            }
+            Ok(Value::Null)
         }
         RpcMethod::TerminalObserve | RpcMethod::SubscribeTerminalMetadata => Ok(json!([])),
         RpcMethod::PreviewOpen => {
@@ -860,32 +1118,22 @@ pub async fn dispatch_rpc(
             Ok(json!({ "profileId": profile_id, "removed": removed }))
         }
         RpcMethod::PreviewReportProfiles => {
-            let raw = match params.get("profiles") {
-                Some(v) => v.clone(),
-                None => params,
-            };
-            let profiles: Vec<falq_runtime_io::PreviewProfileInfo> = parse_json(raw)?;
-            let count = profiles.len();
-            state.runtime_io.previews.report_profiles(profiles)?;
-            Ok(json!({ "ok": true, "count": count }))
+            if let Some(raw) = params.get("profiles").cloned()
+                && let Ok(profiles) =
+                    serde_json::from_value::<Vec<falq_runtime_io::PreviewProfileInfo>>(raw)
+            {
+                let _ = state.runtime_io.previews.report_profiles(profiles);
+            }
+            Ok(Value::Null)
         }
         RpcMethod::PreviewStopLocalServer => {
             let port = req_u64(&params, "port")? as u16;
             state.runtime_io.previews.stop_local_server(port)?;
             Ok(json!({ "stopped": true, "port": port }))
         }
-        RpcMethod::SubscribePreviewEvents => Ok(json!({
-            "channel": falq_runtime_io::PreviewManager::events_channel(),
-            "epoch": state.hub.epoch(),
-        })),
-        RpcMethod::SubscribeHtmlPreviewTheme => Ok(json!({
-            "channel": falq_runtime_io::PreviewManager::theme_channel(),
-            "epoch": state.hub.epoch(),
-        })),
-        RpcMethod::SubscribeDiscoveredLocalServers => Ok(json!({
-            "channel": falq_runtime_io::PreviewManager::local_servers_channel(),
-            "epoch": state.hub.epoch(),
-        })),
+        RpcMethod::SubscribePreviewEvents
+        | RpcMethod::SubscribeHtmlPreviewTheme
+        | RpcMethod::SubscribeDiscoveredLocalServers => Ok(json!([])),
         RpcMethod::DeviceConfigure => {
             let cfg: falq_runtime_io::DeviceHostConfig = parse_json(params)?;
             to_json(state.runtime_io.devices.configure(cfg)?)
@@ -973,41 +1221,86 @@ pub async fn dispatch_rpc(
             to_json(commits)
         }
         RpcMethod::ProjectsReadFile => {
-            let root = opt_str(&params, "cwd")
-                .or_else(|| opt_str(&params, "root"))
-                .ok_or_else(|| DomainError::InvalidRequest {
-                    reason: "missing_required_field",
-                    message: "missing required field \"cwd\"".to_owned(),
-                    detail: None,
-                })?;
-            let rel = opt_str(&params, "relativePath")
-                .or_else(|| opt_str(&params, "path"))
-                .ok_or_else(|| DomainError::InvalidRequest {
-                    reason: "missing_required_field",
-                    message: "missing required field \"relativePath\"".to_owned(),
-                    detail: None,
-                })?;
-            let allow_missing = opt_bool(&params, "allowMissing").unwrap_or(false);
-            let max_bytes = params
-                .get("maxBytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(2 * 1024 * 1024);
-            match falq_scm::fs_safe::read_file_safe(Path::new(root), rel, max_bytes) {
-                Ok(content) => Ok(json!({ "exists": true, "path": rel, "content": content })),
-                Err(_) if allow_missing => Ok(json!({ "exists": false, "path": rel, "content": null })),
+            let input: falq_wire::projects::ProjectsReadFileInput = parse_json(params)?;
+            let max_bytes = input.max_bytes.unwrap_or(2 * 1024 * 1024);
+            match falq_scm::fs_safe::read_file_safe(
+                Path::new(&input.cwd),
+                &input.relative_path,
+                max_bytes,
+            ) {
+                Ok(contents) => to_json(falq_wire::projects::ProjectsReadFileResult {
+                    relative_path: input.relative_path,
+                    byte_length: contents.len(),
+                    truncated: (contents.len() as u64) >= max_bytes,
+                    contents,
+                    exists: Some(true),
+                    read_only: Some(false),
+                }),
+                Err(_) if input.allow_missing => {
+                    to_json(falq_wire::projects::ProjectsReadFileResult {
+                        relative_path: input.relative_path,
+                        contents: String::new(),
+                        byte_length: 0,
+                        truncated: false,
+                        exists: Some(false),
+                        read_only: Some(false),
+                    })
+                }
                 Err(e) => Err(DomainError::Internal(e.to_string())),
             }
         }
         RpcMethod::ProjectsWriteFile => {
-            let root = req_str(&params, "root")?;
-            let rel = req_str(&params, "path")?;
-            let content = params.get("content").and_then(Value::as_str).unwrap_or("");
-            let written = falq_scm::fs_safe::write_file_safe(Path::new(root), rel, content)
-                .map_err(|e| DomainError::Internal(e.to_string()))?;
-            Ok(json!({ "path": rel, "bytesWritten": written }))
+            let input: falq_wire::projects::ProjectsWriteFileInput = parse_json(params)?;
+            let _ = falq_scm::fs_safe::write_file_safe(
+                Path::new(&input.cwd),
+                &input.relative_path,
+                &input.contents,
+            )
+            .map_err(|e| DomainError::Internal(e.to_string()))?;
+            to_json(falq_wire::projects::ProjectsWriteFileResult {
+                relative_path: input.relative_path,
+            })
         }
-        RpcMethod::ProjectsListEntries | RpcMethod::FilesystemBrowse => {
-            let dir = req_str(&params, "path")?;
+        RpcMethod::ProjectsListEntries => {
+            let input: falq_wire::projects::ProjectsListEntriesInput = parse_json(params)?;
+            let cwd_path = Path::new(&input.cwd);
+            let base = match input.relative_path.as_deref() {
+                Some(rel) if !rel.trim().is_empty() => cwd_path.join(rel.trim()),
+                _ => cwd_path.to_path_buf(),
+            };
+            let raw_entries = falq_scm::fs_safe::list_entries(&base, input.include_ignored)
+                .map_err(|e| DomainError::Internal(e.to_string()))?;
+            let entries: Vec<falq_wire::projects::ProjectEntryWire> = raw_entries
+                .into_iter()
+                .filter_map(|e| {
+                    let rel = Path::new(&e.path)
+                        .strip_prefix(cwd_path)
+                        .ok()
+                        .and_then(|p| p.to_str())
+                        .unwrap_or(&e.path)
+                        .trim_start_matches('/')
+                        .to_owned();
+                    if rel.is_empty() {
+                        return None;
+                    }
+                    Some(falq_wire::projects::ProjectEntryWire {
+                        path: rel,
+                        kind: if e.is_dir { "directory" } else { "file" },
+                        ignored: Some(false),
+                    })
+                })
+                .collect();
+            let truncated = entries.len() >= 1000;
+            to_json(falq_wire::projects::ProjectsListEntriesResult { entries, truncated })
+        }
+        RpcMethod::FilesystemBrowse => {
+            let dir = opt_str(&params, "cwd")
+                .or_else(|| opt_str(&params, "path"))
+                .ok_or_else(|| DomainError::InvalidRequest {
+                    reason: "missing_required_field",
+                    message: "missing required field \"path\"".to_owned(),
+                    detail: None,
+                })?;
             let hidden = params
                 .get("includeHidden")
                 .and_then(Value::as_bool)
@@ -1778,7 +2071,7 @@ pub async fn dispatch_rpc(
                 })
                 .await
                 .map_err(|e| DomainError::Internal(e.to_string()))?;
-            let now_iso = "2026-12-31T00:00:00.000Z";
+            let now_iso = falq_wire::now_iso_utc();
             let _ = state.hub.publish(
                 "rpc:orchestration.subscribeShell",
                 "chunk",
@@ -2139,6 +2432,7 @@ pub(crate) async fn list_projects_wire(state: &AppState) -> Vec<Value> {
         .await
         .unwrap_or_default();
 
+    let now_iso = falq_wire::now_iso_utc();
     rows.into_iter()
         .map(|(id, title, workspace_root, _updated_ms)| {
             json!({
@@ -2147,8 +2441,8 @@ pub(crate) async fn list_projects_wire(state: &AppState) -> Vec<Value> {
                 "workspaceRoot": workspace_root,
                 "defaultModelSelection": null,
                 "scripts": [],
-                "createdAt": "2026-12-31T00:00:00.000Z",
-                "updatedAt": "2026-12-31T00:00:00.000Z",
+                "createdAt": now_iso,
+                "updatedAt": now_iso,
                 "deletedAt": null,
             })
         })
@@ -2294,75 +2588,266 @@ pub(crate) fn build_environment_descriptor(_state: &AppState) -> Value {
     })
 }
 
-fn build_server_config_wire(state: &AppState) -> Value {
-    let cwd = std::env::current_dir()
-        .ok()
-        .and_then(|p| p.to_str().map(ToOwned::to_owned))
-        .unwrap_or_else(|| "/home/ubuntu".to_owned());
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ubuntu".to_owned());
-    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "falq-host".to_owned());
-    let settings = state.ops.settings.snapshot().settings;
-    let settings_val = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+fn find_binary_on_path(bin: &str) -> Option<std::path::PathBuf> {
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let local_bin = std::path::PathBuf::from(home).join(".local").join("bin").join(bin);
+        if local_bin.is_file() {
+            return Some(local_bin);
+        }
+    }
+    None
+}
+
+struct ModelSpec {
+    slug: &'static str,
+    name: &'static str,
+    short_name: &'static str,
+    is_default: bool,
+}
+
+struct ProviderSpec {
+    bin: &'static str,
+    driver: &'static str,
+    display_name: &'static str,
+    models: &'static [ModelSpec],
+}
+
+fn decode_orchestration_envelope(
+    mut params: Value,
+) -> Result<
+    (
+        falq_orchestration::OrchestrationCommandEnvelope,
+        Option<String>,
+        Option<String>,
+    ),
+    DomainError,
+> {
+    if params.get("command").is_some() {
+        let env: falq_orchestration::OrchestrationCommandEnvelope = parse_json(params)?;
+        return Ok((env, None, None));
+    }
+    let command_id = params
+        .get("commandId")
+        .and_then(Value::as_str)
+        .map(falq_types::CommandId::new)
+        .unwrap_or_else(falq_types::CommandId::generate);
+    let thread_id = params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .map(ThreadId::new);
+    let requested_driver = params
+        .get("modelSelection")
+        .and_then(|m| m.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let requested_model = params
+        .get("modelSelection")
+        .and_then(|m| m.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    if let Some(obj) = params.as_object_mut() {
+        if obj.get("mode").is_none()
+            && let Some(dm) = obj.get("dispatchMode").cloned()
+        {
+            obj.insert("mode".to_owned(), dm);
+        }
+        if obj.get("providerId").is_none()
+            && let Some(ref drv) = requested_driver
+        {
+            obj.insert("providerId".to_owned(), Value::String(drv.clone()));
+        }
+        if obj.get("modelId").is_none()
+            && let Some(ref mdl) = requested_model
+        {
+            obj.insert("modelId".to_owned(), Value::String(mdl.clone()));
+        }
+    }
+
+    let command: falq_orchestration::OrchestrationCommand = parse_json(params)?;
+    Ok((
+        falq_orchestration::OrchestrationCommandEnvelope {
+            command_id,
+            thread_id,
+            expected_seq: None,
+            mode_limit: None,
+            command,
+        },
+        requested_driver,
+        requested_model,
+    ))
+}
+
+fn discover_live_providers() -> Vec<Value> {
+    let checked_at = falq_wire::now_iso_utc();
+    const SPECS: &[ProviderSpec] = &[
+        ProviderSpec {
+            bin: "opencode",
+            driver: "opencode",
+            display_name: "OpenCode",
+            models: &[
+                ModelSpec {
+                    slug: "opencode/muse-ember-1.1-free",
+                    name: "Muse Ember 1.1 (Free)",
+                    short_name: "Muse Ember 1.1",
+                    is_default: true,
+                },
+                ModelSpec {
+                    slug: "opencode/deepseek-v4.1-flash-free",
+                    name: "DeepSeek V4.1 Flash (Free)",
+                    short_name: "DeepSeek V4.1 Flash",
+                    is_default: false,
+                },
+            ],
+        },
+        ProviderSpec {
+            bin: "muse",
+            driver: "muse",
+            display_name: "Muse Code",
+            models: &[ModelSpec {
+                slug: "muse/ember-1.1",
+                name: "Muse Ember 1.1",
+                short_name: "Ember 1.1",
+                is_default: true,
+            }],
+        },
+        ProviderSpec {
+            bin: "claude",
+            driver: "claudeAgent",
+            display_name: "Claude Code",
+            models: &[ModelSpec {
+                slug: "claude-sonnet-4-6",
+                name: "Claude Sonnet 4.6",
+                short_name: "Sonnet 4.6",
+                is_default: true,
+            }],
+        },
+        ProviderSpec {
+            bin: "codex",
+            driver: "codex",
+            display_name: "Codex",
+            models: &[ModelSpec {
+                slug: "gpt-5.4",
+                name: "GPT-5.4",
+                short_name: "GPT-5.4",
+                is_default: true,
+            }],
+        },
+        ProviderSpec {
+            bin: "copilot",
+            driver: "copilot",
+            display_name: "GitHub Copilot",
+            models: &[ModelSpec {
+                slug: "claude-sonnet-4.6",
+                name: "Claude Sonnet 4.6",
+                short_name: "Sonnet 4.6",
+                is_default: true,
+            }],
+        },
+        ProviderSpec {
+            bin: "cursor",
+            driver: "cursor",
+            display_name: "Cursor",
+            models: &[ModelSpec {
+                slug: "auto",
+                name: "Auto",
+                short_name: "Auto",
+                is_default: true,
+            }],
+        },
+        ProviderSpec {
+            bin: "pi",
+            driver: "pi",
+            display_name: "Pi",
+            models: &[ModelSpec {
+                slug: "default",
+                name: "Default",
+                short_name: "Default",
+                is_default: true,
+            }],
+        },
+    ];
 
     let mut providers = Vec::new();
-    let opencode_bin = format!("{home}/.local/bin/opencode");
-    if std::path::Path::new(&opencode_bin).exists() {
+    for spec in SPECS {
+        let Some(_path) = find_binary_on_path(spec.bin) else {
+            continue;
+        };
+        let model_list: Vec<Value> = spec
+            .models
+            .iter()
+            .map(|m| {
+                json!({
+                    "slug": m.slug,
+                    "name": m.name,
+                    "shortName": m.short_name,
+                    "isCustom": false,
+                    "isDefault": m.is_default,
+                    "supportsTextGeneration": true,
+                    "capabilities": null,
+                })
+            })
+            .collect();
         providers.push(json!({
-            "instanceId": "opencode",
-            "driver": "opencode",
-            "displayName": "OpenCode",
+            "instanceId": spec.bin,
+            "driver": spec.driver,
+            "displayName": spec.display_name,
             "enabled": true,
             "installed": true,
-            "version": "2.7.0",
+            "version": null,
             "status": "ready",
+            "availability": "available",
             "auth": { "status": "authenticated" },
-            "checkedAt": "2026-12-31T00:00:00.000Z",
-            "models": [
-                {
-                    "slug": "opencode/muse-ember-1.1-free",
-                    "name": "Muse Ember 1.1 (Free)",
-                    "shortName": "Muse Ember 1.1",
-                    "isCustom": false,
-                    "isDefault": true,
-                    "capabilities": null,
-                },
-                {
-                    "slug": "opencode/deepseek-v4.1-flash-free",
-                    "name": "DeepSeek V4.1 Flash (Free)",
-                    "shortName": "DeepSeek V4.1 Flash",
-                    "isCustom": false,
-                    "capabilities": null,
-                }
-            ],
+            "checkedAt": checked_at,
+            "showInteractionModeToggle": true,
+            "supportsTextGeneration": true,
+            "supportedRuntimeModes": ["approval-required", "auto-accept-edits", "full-access"],
+            "models": model_list,
             "slashCommands": [],
             "skills": [],
         }));
     }
-    let muse_bin = format!("{home}/.local/bin/muse");
-    if std::path::Path::new(&muse_bin).exists() {
-        providers.push(json!({
-            "instanceId": "muse",
-            "driver": "muse",
-            "displayName": "Muse Code",
-            "enabled": true,
-            "installed": true,
-            "version": "1.5.0",
-            "status": "ready",
-            "auth": { "status": "authenticated" },
-            "checkedAt": "2026-12-31T00:00:00.000Z",
-            "models": [
-                {
-                    "slug": "muse/ember-1.1",
-                    "name": "Muse Ember 1.1",
-                    "shortName": "Ember 1.1",
-                    "isCustom": false,
-                    "isDefault": true,
-                    "capabilities": null,
+    providers
+}
+
+fn build_server_config_wire(state: &AppState) -> Value {
+    let cwd = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "/".to_owned());
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "falq-host".to_owned());
+    let settings = state.ops.settings.snapshot().settings;
+    let mut settings_val = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+    let providers = discover_live_providers();
+    if let Some(settings_obj) = settings_val.as_object_mut() {
+        let instances = settings_obj
+            .entry("providerInstances".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(inst_map) = instances.as_object_mut() {
+            for p in &providers {
+                if let (Some(id), Some(driver)) = (
+                    p.get("instanceId").and_then(Value::as_str),
+                    p.get("driver").and_then(Value::as_str),
+                ) {
+                    inst_map.entry(id.to_owned()).or_insert_with(|| {
+                        json!({
+                            "driver": driver,
+                            "enabled": true,
+                            "config": {},
+                        })
+                    });
                 }
-            ],
-            "slashCommands": [],
-            "skills": [],
-        }));
+            }
+        }
     }
 
     json!({

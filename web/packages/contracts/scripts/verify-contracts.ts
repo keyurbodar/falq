@@ -1,10 +1,8 @@
 #!/usr/bin/env bun
 /**
  * Live Rust <-> TypeScript contract verification gate.
- * Verifies:
- * 1. Strict HTTP Cache-Control headers (`no-store` on SPA shell + APIs, `immutable` on `/assets/*`).
- * 2. OpenAPI 3.1 spec exported from `utoipa-axum` (`>= 25` paths).
- * 3. Every core HTTP + Effect v4 WS RPC payload decodes cleanly through `@falq/contracts` Effect Schemas.
+ * Verifies HTTP Cache-Control, OpenAPI 3.1 export, and Effect v4 Schema decoding
+ * across HTTP + WS (config/providers, files, terminals, errors, shell).
  */
 import * as Schema from "effect/Schema";
 import { AuthSessionState, AuthWebSocketTicketResult } from "../src/auth.ts";
@@ -13,9 +11,15 @@ import {
   OrchestrationV2ShellHttpSnapshot,
   OrchestrationV2ShellStreamItemBase,
 } from "../src/orchestrationV2.ts";
-import { ProjectSnapshot } from "../src/project.ts";
+import {
+  ProjectListEntriesResult,
+  ProjectReadFileResult,
+  ProjectSnapshot,
+  ProjectWriteFileResult,
+} from "../src/project.ts";
 import { ServerConfigStreamEvent, ServerLifecycleStreamEvent } from "../src/server.ts";
 import { EnvironmentSpeechStatus } from "../src/speech.ts";
+import { TerminalSessionSnapshot } from "../src/terminal.ts";
 
 const BASE = process.env.FALQ_URL ?? "http://127.0.0.1:4242";
 const WS_BASE = BASE.replace(/^http/, "ws");
@@ -54,7 +58,7 @@ const openapi = (await (await fetch(`${BASE}/openapi.json`)).json()) as { paths?
 const pathCount = Object.keys(openapi.paths ?? {}).length;
 assert(pathCount >= 25, `GET /openapi.json exports ${pathCount} utoipa-axum paths (>= 25)`);
 
-// 3. Real @falq/contracts Effect Schema decoding (HTTP)
+// 3. HTTP Effect Schemas
 decode("ExecutionEnvironmentDescriptor", ExecutionEnvironmentDescriptor, await (await fetch(`${BASE}/.well-known/t3/environment`)).json());
 decode("AuthSessionState", AuthSessionState, await (await fetch(`${BASE}/api/auth/session`)).json());
 decode("AuthWebSocketTicketResult", AuthWebSocketTicketResult, await (await fetch(`${BASE}/api/auth/websocket-ticket/rpc`, { method: "POST" })).json());
@@ -62,39 +66,95 @@ decode("OrchestrationV2ShellHttpSnapshot", OrchestrationV2ShellHttpSnapshot, awa
 decode("ProjectSnapshot", ProjectSnapshot, await (await fetch(`${BASE}/api/projects`)).json());
 decode("EnvironmentSpeechStatus", EnvironmentSpeechStatus, await (await fetch(`${BASE}/api/voice/status`)).json());
 
-// 4. Real @falq/contracts Effect Schema decoding (Effect v4 WS RPC)
+// 4. Effect v4 WS RPC Streams + Unary Typed File/Terminal/Error Contracts
 await new Promise<void>((resolve) => {
   const ws = new WebSocket(`${WS_BASE}/ws`);
-  let received = 0;
+  const done = new Set<string>();
+  const expected = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
   ws.onopen = () => {
     ws.send(JSON.stringify({ _tag: "Ping" }));
     ws.send(JSON.stringify({ _tag: "Request", id: "1", tag: "subscribeServerConfig", payload: {}, headers: [] }));
     ws.send(JSON.stringify({ _tag: "Request", id: "2", tag: "subscribeServerLifecycle", payload: {}, headers: [] }));
     ws.send(JSON.stringify({ _tag: "Request", id: "3", tag: "orchestration.subscribeShell", payload: {}, headers: [] }));
+    ws.send(JSON.stringify({ _tag: "Request", id: "4", tag: "projects.listEntries", payload: { cwd: "/tmp" }, headers: [] }));
+    ws.send(JSON.stringify({ _tag: "Request", id: "5", tag: "projects.writeFile", payload: { cwd: "/tmp", relativePath: "falq-contract-test.txt", contents: "hello falq" }, headers: [] }));
+    ws.send(JSON.stringify({ _tag: "Request", id: "7", tag: "terminal.open", payload: { threadId: "thr-contract-1", terminalId: "term-contract-1", cwd: "/tmp" }, headers: [] }));
+    ws.send(JSON.stringify({ _tag: "Request", id: "8", tag: "projects.listEntries", payload: { cwd: "/nonexistent-falq-dir-xyz" }, headers: [] }));
+    ws.send(JSON.stringify({
+      _tag: "Request",
+      id: "9",
+      tag: "orchestration.dispatchCommand",
+      payload: {
+        type: "thread.create",
+        commandId: `cmd-${Date.now()}`,
+        threadId: `thr-contract-${Date.now()}`,
+        projectId: "proj-contract",
+        title: "Contract test thread",
+        createdBy: "user",
+        creationSource: "web",
+        modelSelection: { provider: "opencode", model: "opencode/muse-ember-1.1-free" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      },
+      headers: [],
+    }));
   };
+
   ws.onmessage = (ev) => {
-    const msg = JSON.parse(String(ev.data)) as { _tag?: string; requestId?: string; values?: unknown[] };
+    const msg = JSON.parse(String(ev.data)) as {
+      _tag?: string;
+      requestId?: string;
+      values?: unknown[];
+      exit?: { _tag?: string; value?: unknown; cause?: Array<{ error?: { _tag?: string } }> };
+    };
     if (msg._tag === "Pong") {
       console.log("PASS: WS Effect RPC Ping -> Pong");
       return;
     }
+    const rid = String(msg.requestId ?? "");
     if (msg._tag === "Chunk" && Array.isArray(msg.values)) {
       for (const v of msg.values) {
-        if (msg.requestId === "1") decode("WS ServerConfigStreamEvent", ServerConfigStreamEvent, v);
-        if (msg.requestId === "2") decode("WS ServerLifecycleStreamEvent", ServerLifecycleStreamEvent, v);
-        if (msg.requestId === "3") decode("WS OrchestrationV2ShellStreamItemBase", OrchestrationV2ShellStreamItemBase, v);
+        if (rid === "1") {
+          decode("WS ServerConfigStreamEvent", ServerConfigStreamEvent, v);
+          const providers = ((v as { config?: { providers?: unknown[] } })?.config?.providers ?? []);
+          assert(providers.length >= 1, `Live providers discovered (${providers.length})`);
+        }
+        if (rid === "2") decode("WS ServerLifecycleStreamEvent", ServerLifecycleStreamEvent, v);
+        if (rid === "3") decode("WS OrchestrationV2ShellStreamItemBase", OrchestrationV2ShellStreamItemBase, v);
       }
-      if (++received >= 3) {
-        ws.close();
-        resolve();
+      done.add(rid);
+    } else if (msg._tag === "Exit" && msg.exit) {
+      if (rid === "4") decode("WS projects.listEntries", ProjectListEntriesResult, msg.exit.value);
+      if (rid === "5") {
+        decode("WS projects.writeFile", ProjectWriteFileResult, msg.exit.value);
+        ws.send(JSON.stringify({ _tag: "Request", id: "6", tag: "projects.readFile", payload: { cwd: "/tmp", relativePath: "falq-contract-test.txt" }, headers: [] }));
       }
+      if (rid === "6") decode("WS projects.readFile", ProjectReadFileResult, msg.exit.value);
+      if (rid === "7") decode("WS terminal.open", TerminalSessionSnapshot, msg.exit.value);
+      if (rid === "8") {
+        const errTag = msg.exit.cause?.[0]?.error?._tag;
+        assert(errTag === "ProjectListEntriesError", `WS error carries exact _tag=ProjectListEntriesError (got ${String(errTag)})`);
+      }
+      if (rid === "9") {
+        const seq = (msg.exit.value as { sequence?: unknown })?.sequence;
+        assert(typeof seq === "number", `WS orchestration.dispatchCommand (flat thread.create) returned sequence=${String(seq)}`);
+      }
+      done.add(rid);
+    }
+    if (expected.every((k) => done.has(k))) {
+      ws.close();
+      resolve();
     }
   };
+
   setTimeout(() => {
-    assert(received >= 3, `WS streams responded (${received}/3)`);
+    assert(done.size === expected.length, `All WS contracts answered (${done.size}/${expected.length})`);
     ws.close();
     resolve();
-  }, 3000);
+  }, 4000);
 });
 
 if (failures > 0) {

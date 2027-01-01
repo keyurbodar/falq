@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use falq_realtime::Hub;
+use falq_types::StreamTopic;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
@@ -19,9 +20,9 @@ use crate::types::{
 use crate::ScmError;
 
 /// Realtime hub channel name for worktree setup events (`subscribeWorktreeSetup`).
-pub const WORKTREE_SETUP_CHANNEL: &str = "worktree:setup";
+pub const WORKTREE_SETUP_CHANNEL: &str = "worktreeSetup";
 /// Realtime hub channel name for project clone events (`subscribeProjectClones`).
-pub const PROJECT_CLONES_CHANNEL: &str = "project:clones";
+pub const PROJECT_CLONES_CHANNEL: &str = "projectClones";
 /// Realtime hub channel name for VCS status events (`subscribeVcsStatus`).
 pub const VCS_STATUS_CHANNEL: &str = "vcs:status";
 /// Realtime hub channel name for VCS branch events (`subscribeVcsBranch`).
@@ -333,11 +334,10 @@ impl WorktreeSetupTracker {
     }
 
     fn publish(&self, snap: &WorktreeSetupSnapshot) {
-        let _ = self
-            .hub
-            .publish(WORKTREE_SETUP_CHANNEL, "worktree_setup_snapshot", snap);
-        let _ = self.hub.publish(
-            &format!("{WORKTREE_SETUP_CHANNEL}:{}", snap.thread_id),
+        let _ = self.hub.publish_topic(
+            &StreamTopic::WorktreeSetup {
+                thread_id: snap.thread_id.clone(),
+            },
             "worktree_setup_snapshot",
             snap,
         );
@@ -437,7 +437,7 @@ impl ProjectCloneTracker {
         }
         let _ = self
             .hub
-            .publish(PROJECT_CLONES_CHANNEL, "project_clone_snapshot", &snap);
+            .publish_topic(&StreamTopic::ProjectClones, "project_clone_snapshot", &snap);
     }
 
     /// Cancels a clone job by ID.
@@ -451,7 +451,7 @@ impl ProjectCloneTracker {
         };
         let _ = self
             .hub
-            .publish(PROJECT_CLONES_CHANNEL, "project_clone_snapshot", &snap);
+            .publish_topic(&StreamTopic::ProjectClones, "project_clone_snapshot", &snap);
         Some(snap)
     }
 
@@ -473,7 +473,13 @@ mod tests {
     #[tokio::test]
     async fn six_stage_tracker_publishes_to_realtime_hub_and_loads_config() {
         let hub = Hub::new();
-        let sub = hub.subscribe(WORKTREE_SETUP_CHANNEL, None, None);
+        let sub = hub.subscribe_topic(
+            &StreamTopic::WorktreeSetup {
+                thread_id: "thr-1".to_owned(),
+            },
+            None,
+            None,
+        );
         let tracker = WorktreeSetupTracker::new(Arc::clone(&hub));
 
         let snap = tracker.begin("thr-1", Some("agent/feat/1".into()), Some("main".into()));

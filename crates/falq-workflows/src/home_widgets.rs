@@ -482,7 +482,9 @@ impl HomeWidgetService {
             created_at_ms: saved.3,
             updated_at_ms: saved.4,
         };
-        let _ = self.hub.publish(HOME_WIDGETS_CHANNEL, "upserted", &widget);
+        let _ = self
+            .hub
+            .publish_topic(&falq_types::StreamTopic::HomeWidgets, "upserted", &widget);
         Ok(widget)
     }
 
@@ -500,14 +502,19 @@ impl HomeWidgetService {
             return Err(WorkflowError::NotFound(format!("widget {id}")));
         }
         let res = HomeWidgetDeleteResult { id: id.clone() };
-        let _ = self.hub.publish(HOME_WIDGETS_CHANNEL, "deleted", &res);
+        let _ = self
+            .hub
+            .publish_topic(&falq_types::StreamTopic::HomeWidgets, "deleted", &res);
         Ok(res)
     }
 
     /// `homeWidgets.subscribe`
     #[must_use]
     pub fn subscribe(&self, cursor_epoch: Option<&str>, cursor_offset: Option<u64>) -> Subscription {
-        self.hub
-            .subscribe(HOME_WIDGETS_CHANNEL, cursor_epoch, cursor_offset)
+        self.hub.subscribe_topic(
+            &falq_types::StreamTopic::HomeWidgets,
+            cursor_epoch,
+            cursor_offset,
+        )
     }
 }

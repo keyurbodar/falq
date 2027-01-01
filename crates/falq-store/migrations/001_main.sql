@@ -174,3 +174,9 @@ CREATE TABLE IF NOT EXISTS durable_command_receipts (
     created_at_ms     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_command_receipts_agg ON durable_command_receipts(aggregate_id, created_at_ms DESC);
+
+-- Persistent Machine Identity (environment_id, local_session_id, host_label)
+CREATE TABLE IF NOT EXISTS server_identity (
+    key               TEXT PRIMARY KEY,
+    value             TEXT NOT NULL
+);

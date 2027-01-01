@@ -119,14 +119,144 @@ pub struct McpSignInStartResponse {
     pub state_token: String,
 }
 
+/// Sign-in / authorization grant state for an MCP tool caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum GrantStatus {
+    Active,
+    Revoked,
+}
+
+/// Record representing an issued or revoked MCP access grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantRecord {
+    pub grant_id: String,
+    pub server_name: String,
+    pub subject: String,
+    pub status: GrantStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_reason: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Tracks active and revoked MCP grants in memory so revoked grants immediately
+/// fail subsequent tool calls.
+#[derive(Debug, Default)]
+pub struct GrantState {
+    grants: std::sync::RwLock<BTreeMap<String, McpGrantRecord>>,
+}
+
+impl GrantState {
+    /// Creates an empty [`GrantState`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Issues (or reactivates) an MCP grant for `server_name` and `subject`.
+    pub fn issue(
+        &self,
+        grant_id: impl Into<String>,
+        server_name: impl Into<String>,
+        subject: impl Into<String>,
+    ) -> McpGrantRecord {
+        let record = McpGrantRecord {
+            grant_id: grant_id.into(),
+            server_name: server_name.into(),
+            subject: subject.into(),
+            status: GrantStatus::Active,
+            revoked_reason: None,
+            updated_at_ms: now_ms(),
+        };
+        let mut guard = self.grants.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(record.grant_id.clone(), record.clone());
+        record
+    }
+
+    /// Revokes a specific grant immediately.
+    pub fn revoke(&self, grant_id: &str, reason: impl Into<String>) -> Option<McpGrantRecord> {
+        let mut guard = self.grants.write().unwrap_or_else(|e| e.into_inner());
+        let rec = guard.get_mut(grant_id)?;
+        rec.status = GrantStatus::Revoked;
+        rec.revoked_reason = Some(reason.into());
+        rec.updated_at_ms = now_ms();
+        Some(rec.clone())
+    }
+
+    /// Revokes all active grants belonging to `server_name` and returns the count revoked.
+    pub fn revoke_server(&self, server_name: &str, reason: impl Into<String>) -> usize {
+        let reason_str = reason.into();
+        let ts = now_ms();
+        let mut count = 0usize;
+        let mut guard = self.grants.write().unwrap_or_else(|e| e.into_inner());
+        for rec in guard.values_mut() {
+            if rec.server_name == server_name && rec.status == GrantStatus::Active {
+                rec.status = GrantStatus::Revoked;
+                rec.revoked_reason = Some(reason_str.clone());
+                rec.updated_at_ms = ts;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Looks up a grant record by ID.
+    #[must_use]
+    pub fn get(&self, grant_id: &str) -> Option<McpGrantRecord> {
+        let guard = self.grants.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(grant_id).cloned()
+    }
+
+    /// Returns `true` only when the grant exists and is still [`GrantStatus::Active`].
+    #[must_use]
+    pub fn is_active(&self, grant_id: &str) -> bool {
+        self.get(grant_id)
+            .is_some_and(|g| g.status == GrantStatus::Active)
+    }
+
+    /// Verifies that `grant_id` is present and active before executing an MCP tool call.
+    pub fn ensure_active(&self, grant_id: &str) -> Result<McpGrantRecord, HarnessError> {
+        let Some(rec) = self.get(grant_id) else {
+            return Err(HarnessError::EscalationDenied {
+                reason: "mcp_grant_missing",
+                message: format!("MCP grant {grant_id} does not exist"),
+            });
+        };
+        match rec.status {
+            GrantStatus::Active => Ok(rec),
+            GrantStatus::Revoked => {
+                let reason = rec
+                    .revoked_reason
+                    .as_deref()
+                    .unwrap_or("grant revoked");
+                Err(HarnessError::EscalationDenied {
+                    reason: "mcp_grant_revoked",
+                    message: format!("MCP grant {grant_id} was revoked: {reason}"),
+                })
+            }
+        }
+    }
+
+    /// Returns a snapshot of all tracked grants ordered by ID.
+    #[must_use]
+    pub fn list(&self) -> Vec<McpGrantRecord> {
+        let guard = self.grants.read().unwrap_or_else(|e| e.into_inner());
+        guard.values().cloned().collect()
+    }
+}
+
 /// Persistent MCP Gateway backed by `falq-store`.
 pub struct McpGatewayStore {
     store: Arc<Store>,
+    grants: GrantState,
 }
 
 impl std::fmt::Debug for McpGatewayStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("McpGatewayStore").finish()
+        f.debug_struct("McpGatewayStore")
+            .field("grants", &self.grants)
+            .finish()
     }
 }
 
@@ -139,7 +269,16 @@ impl McpGatewayStore {
                 Ok(())
             })
             .await?;
-        Ok(Self { store })
+        Ok(Self {
+            store,
+            grants: GrantState::new(),
+        })
+    }
+
+    /// Returns the in-memory [`GrantState`] revocation tracker.
+    #[must_use]
+    pub const fn grants(&self) -> &GrantState {
+        &self.grants
     }
 
     /// Upserts an MCP server definition into SQLite.
@@ -229,6 +368,9 @@ impl McpGatewayStore {
                 Ok(n > 0)
             })
             .await?;
+        if deleted {
+            self.grants.revoke_server(name, "server deleted");
+        }
         Ok(deleted)
     }
 
@@ -360,6 +502,7 @@ impl McpGatewayStore {
                 name: name.to_owned(),
             });
         }
+        self.grants.revoke_server(name, "signed out");
         Ok(McpAuthState::SignInRequired)
     }
 
@@ -378,5 +521,41 @@ impl McpGatewayStore {
             })
             .await?;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_state_revokes_active_mcp_grants_cleanly() {
+        let grants = GrantState::new();
+        let g1 = grants.issue("grant_1", "github", "user_a");
+        let g2 = grants.issue("grant_2", "github", "user_b");
+        let g3 = grants.issue("grant_3", "linear", "user_a");
+        assert_eq!(g1.status, GrantStatus::Active);
+        assert!(grants.is_active(&g1.grant_id));
+        assert!(grants.ensure_active(&g1.grant_id).is_ok());
+
+        // Revoke single grant.
+        let revoked = grants.revoke(&g1.grant_id, "manual revoke").unwrap();
+        assert_eq!(revoked.status, GrantStatus::Revoked);
+        assert!(!grants.is_active(&g1.grant_id));
+        let err = grants.ensure_active(&g1.grant_id).unwrap_err();
+        assert!(matches!(
+            err,
+            HarnessError::EscalationDenied {
+                reason: "mcp_grant_revoked",
+                ..
+            }
+        ));
+
+        // Revoke remaining active grants for server.
+        assert_eq!(grants.revoke_server("github", "signed out"), 1);
+        assert!(!grants.is_active(&g2.grant_id));
+        assert!(grants.is_active(&g3.grant_id));
+        assert!(grants.ensure_active("unknown_grant").is_err());
     }
 }

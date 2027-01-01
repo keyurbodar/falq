@@ -15,6 +15,76 @@ use uuid::Uuid;
 use crate::reactive_tables::ReactiveTableManager;
 use crate::schema::{init_schema, now_ms};
 
+/// Actor attempting a consent-gated preview lifecycle transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConsentActor {
+    Human,
+    Agent,
+}
+
+/// Preview-until-Kept lifecycle state for a disposable preview session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewLifecycleState {
+    #[default]
+    Previewing,
+    Kept,
+    Discarded,
+}
+
+/// MCP tool descriptor for agent-authored theme & plugin inspection workflows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAuthoringToolDescriptor {
+    pub name: String,
+    pub description: String,
+    pub read_only: bool,
+    pub requires_human_consent_to_keep: bool,
+}
+
+/// Returns the canonical MCP agent-authoring tool descriptors for themes & plugins.
+#[must_use]
+pub fn agent_authoring_tools() -> Vec<AgentAuthoringToolDescriptor> {
+    vec![
+        AgentAuthoringToolDescriptor {
+            name: "list_themes".to_owned(),
+            description: "List installed and built-in themes with WCAG contrast summaries."
+                .to_owned(),
+            read_only: true,
+            requires_human_consent_to_keep: false,
+        },
+        AgentAuthoringToolDescriptor {
+            name: "create_theme".to_owned(),
+            description: "Create a preview theme from an OKLCH seed, VS Code JSON5, or .tmTheme."
+                .to_owned(),
+            read_only: false,
+            requires_human_consent_to_keep: true,
+        },
+        AgentAuthoringToolDescriptor {
+            name: "use_theme".to_owned(),
+            description: "Activate a theme inside an isolated preview session (Preview-until-Kept)."
+                .to_owned(),
+            read_only: false,
+            requires_human_consent_to_keep: true,
+        },
+        AgentAuthoringToolDescriptor {
+            name: "describe_elements".to_owned(),
+            description: "Describe the 25 declarative UI component kinds and 17 semantic $tokens."
+                .to_owned(),
+            read_only: true,
+            requires_human_consent_to_keep: false,
+        },
+        AgentAuthoringToolDescriptor {
+            name: "plugin_status".to_owned(),
+            description: "Report active plugin graph generation, hook mask, and safe-mode status."
+                .to_owned(),
+            read_only: true,
+            requires_human_consent_to_keep: false,
+        },
+    ]
+}
+
 /// Summary metadata for an active disposable preview session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +93,8 @@ pub struct PreviewSessionSummary {
     pub plugin_id: Option<String>,
     pub theme_seed: Option<String>,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub state: PreviewLifecycleState,
 }
 
 /// Live handle to an isolated in-memory preview session.
@@ -111,6 +183,7 @@ impl PreviewProjectionManager {
                 plugin_id,
                 theme_seed,
                 created_at_ms,
+                state: PreviewLifecycleState::Previewing,
             },
             store,
             hub,
@@ -140,12 +213,80 @@ impl PreviewProjectionManager {
         let mut guard = self.sessions.lock().await;
         guard.remove(preview_id).is_some()
     }
+
+    /// Promotes a preview session from `Previewing` to `Kept`.
+    ///
+    /// Enforces Preview-until-Kept human-only consent: [`ConsentActor::Agent`] is always
+    /// rejected with [`DomainError::Forbidden`].
+    pub async fn keep_preview(
+        &self,
+        preview_id: &str,
+        actor: ConsentActor,
+    ) -> Result<PreviewSessionSummary, DomainError> {
+        if actor != ConsentActor::Human {
+            return Err(DomainError::Forbidden {
+                code: "preview_keep_requires_human",
+                reason: "human_consent_required",
+                message: "Only a human operator can keep a previewed plugin or theme".to_owned(),
+            });
+        }
+        let mut guard = self.sessions.lock().await;
+        let session = guard.get_mut(preview_id).ok_or_else(|| DomainError::NotFound {
+            resource: "preview",
+            id: preview_id.to_owned(),
+            code: "preview_not_found",
+        })?;
+        session.summary.state = PreviewLifecycleState::Kept;
+        Ok(session.summary.clone())
+    }
+
+    /// Discards a preview session cleanly (allowed for both humans and agents).
+    pub async fn discard_preview(&self, preview_id: &str) -> bool {
+        self.close_preview(preview_id).await
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preview_until_kept_requires_human_consent() {
+        let previews = PreviewProjectionManager::new();
+        let session = previews
+            .create_preview(Some("theme.demo".to_owned()), Some("#61AFEF".to_owned()))
+            .await
+            .unwrap();
+        let id = session.summary.preview_id.clone();
+        assert_eq!(session.summary.state, PreviewLifecycleState::Previewing);
+
+        // Agent cannot self-approve / keep a preview.
+        let err = previews.keep_preview(&id, ConsentActor::Agent).await.unwrap_err();
+        assert_eq!(err.http_status(), 403);
+
+        // Human operator can promote it to Kept.
+        let kept = previews.keep_preview(&id, ConsentActor::Human).await.unwrap();
+        assert_eq!(kept.state, PreviewLifecycleState::Kept);
+
+        // MCP tool descriptors cover all 5 authoring tools.
+        let names: Vec<_> = agent_authoring_tools()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "list_themes",
+                "create_theme",
+                "use_theme",
+                "describe_elements",
+                "plugin_status"
+            ]
+        );
+
+        assert!(previews.discard_preview(&id).await);
+    }
 
     #[tokio::test]
     async fn preview_mutations_never_leak_into_live_store_or_hub() {

@@ -325,6 +325,16 @@ impl PluginManifest {
                 ))
             })?;
         }
+        if let Some(entry) = self.entry.as_deref() {
+            falq_guard::path::validate_relative_path(entry).map_err(|e| {
+                ExtError::InvalidManifest(format!("invalid plugin entry path '{entry}': {e}"))
+            })?;
+        }
+        for nested in &self.nested_plugins {
+            falq_guard::path::validate_relative_path(nested).map_err(|e| {
+                ExtError::InvalidManifest(format!("invalid nested plugin path '{nested}': {e}"))
+            })?;
+        }
         Ok(())
     }
 }

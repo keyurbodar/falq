@@ -18,15 +18,20 @@ use crate::types::{
 };
 use crate::ScmError;
 
-/// Runs a git subcommand inside `cwd` without invoking a shell.
+/// Runs a git subcommand inside `cwd` without invoking a shell, applying hardened
+/// `falq_guard::git` protocol/hook/fsmonitor flags and non-interactive environment.
 pub async fn run_git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, ScmError> {
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    cmd.args(falq_guard::git::HARDENED_GIT_FLAGS)
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .stderr(Stdio::piped());
+    for &(k, v) in falq_guard::git::HARDENED_GIT_ENV {
+        cmd.env(k, v);
+    }
+    let output = cmd
         .output()
         .await
         .map_err(|e| ScmError::Git(format!("failed to spawn git {:?}: {e}", args)))?;

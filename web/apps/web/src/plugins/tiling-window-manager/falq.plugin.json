@@ -1,0 +1,9 @@
+{
+  "id": "falq.tiling-window-manager",
+  "name": "Tiling Window Manager",
+  "version": "0.1.0",
+  "description": "Drag sidebar thread rows onto pane edges to split the workspace into tiling panes.",
+  "entry": "index.ts",
+  "defaultState": "on",
+  "uiSlots": ["workspace"]
+}

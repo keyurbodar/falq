@@ -11,19 +11,23 @@ use std::sync::Arc;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    ClientCapabilities, CreateTerminalRequest, CreateTerminalResponse, FileSystemCapabilities,
-    InitializeRequest, KillTerminalRequest, KillTerminalResponse, ReadTextFileRequest,
-    ReadTextFileResponse, TerminalExitStatus, TerminalOutputRequest, TerminalOutputResponse,
-    WriteTextFileRequest, WriteTextFileResponse,
+    CancelNotification, ClientCapabilities, ContentBlock, CreateTerminalRequest,
+    CreateTerminalResponse, FileSystemCapabilities, InitializeRequest, KillTerminalRequest,
+    KillTerminalResponse, LoadSessionRequest, NewSessionRequest, PromptRequest,
+    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome,
+    RequestPermissionResponse, SelectedPermissionOutcome, TerminalExitStatus,
+    TerminalOutputRequest, TerminalOutputResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use falq_types::RuntimeMode;
 use falq_types::ports::BoxFuture;
+use process_wrap::tokio::ChildWrapper;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, mpsc};
 
-use crate::driver::{HarnessStream, ProviderDriver, write_json_line};
+use crate::driver::{
+    HarnessStream, NdjsonFramer, ProviderDriver, spawn_managed_command, write_json_line,
+};
 use crate::error::HarnessError;
 use crate::types::{
     ApprovalDecision, DriverEvent, HarnessOptions, ProviderCapabilities, ProviderDriverKind,
@@ -71,7 +75,7 @@ impl AcpDriver {
 }
 
 struct ManagedTerminal {
-    child: tokio::process::Child,
+    child: Box<dyn ChildWrapper>,
     output: Arc<Mutex<Vec<u8>>>,
     output_byte_limit: usize,
     truncated: Arc<Mutex<bool>>,
@@ -269,15 +273,15 @@ async fn handle_reverse_request(
                 },
                 None => root,
             };
-            let mut cmd = Command::new(&req.command);
-            cmd.args(&req.args)
-                .current_dir(cwd)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            for env_var in &req.env {
-                cmd.env(&env_var.name, &env_var.value);
-            }
-            let mut child = match cmd.spawn() {
+            let mut child = match spawn_managed_command(&req.command, |cmd| {
+                cmd.args(&req.args)
+                    .current_dir(&cwd)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                for env_var in &req.env {
+                    cmd.env(&env_var.name, &env_var.value);
+                }
+            }) {
                 Ok(c) => c,
                 Err(e) => return Some(jsonrpc_err(id, -32603, format!("spawn failed: {e}"))),
             };
@@ -287,7 +291,7 @@ async fn handle_reverse_request(
                 .unwrap_or(1024 * 1024);
             let output = Arc::new(Mutex::new(Vec::<u8>::new()));
             let truncated = Arc::new(Mutex::new(false));
-            if let Some(mut stdout) = child.stdout.take() {
+            if let Some(mut stdout) = child.stdout().take() {
                 let buf = Arc::clone(&output);
                 let trunc = Arc::clone(&truncated);
                 tokio::spawn(async move {
@@ -348,7 +352,7 @@ async fn handle_reverse_request(
             let Some(term) = terminals.get_mut(&*req.terminal_id.0) else {
                 return Some(jsonrpc_err(id, -32602, "terminal not found"));
             };
-            let _ = term.child.kill().await;
+            let _ = Box::into_pin(term.child.kill()).await;
             match serde_json::to_value(KillTerminalResponse::new()) {
                 Ok(v) => Some(jsonrpc_ok(id, v)),
                 Err(e) => Some(jsonrpc_err(id, -32603, format!("serialize failed: {e}"))),
@@ -419,24 +423,26 @@ impl ProviderDriver for AcpDriver {
             });
             write_json_line(stream, &init).await?;
 
+            let cwd = self
+                .workspace_root
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
             let session_req = if let Some(ref sid) = request.options.resume_session_id {
+                let load_params = LoadSessionRequest::new(sid.clone(), cwd);
                 json!({
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "session/load",
-                    "params": {
-                        "sessionId": sid,
-                        "mcpServers": []
-                    }
+                    "params": serde_json::to_value(load_params)?
                 })
             } else {
+                let new_params = NewSessionRequest::new(cwd);
                 json!({
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "session/new",
-                    "params": {
-                        "mcpServers": []
-                    }
+                    "params": serde_json::to_value(new_params)?
                 })
             };
             write_json_line(stream, &session_req).await?;
@@ -449,34 +455,32 @@ impl ProviderDriver for AcpDriver {
                     request.prompt_prefix, request.dynamic_context, request.user_prompt
                 )
             };
+            let prompt_params = PromptRequest::new(
+                request
+                    .options
+                    .resume_session_id
+                    .clone()
+                    .unwrap_or_default(),
+                vec![ContentBlock::from(prompt_text)],
+            );
             let prompt_req = json!({
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "session/prompt",
-                "params": {
-                    "sessionId": request.options.resume_session_id,
-                    "prompt": [{ "type": "text", "text": prompt_text }]
-                }
+                "params": serde_json::to_value(prompt_params)?
             });
             write_json_line(stream, &prompt_req).await?;
 
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
+            let mut framer = NdjsonFramer::default();
             let mut terminals: BTreeMap<String, ManagedTerminal> = BTreeMap::new();
 
-            loop {
-                line.clear();
-                let bytes_read = reader.read_line(&mut line).await?;
-                if bytes_read == 0 {
-                    break;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+            while let Some(frame) = framer.next_line(stream).await? {
+                let Ok(trimmed) = std::str::from_utf8(&frame) else {
                     continue;
-                }
+                };
 
                 // Intercept bidirectional agent→client reverse JSON-RPC requests.
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                if let Ok(val) = sonic_rs::from_slice::<Value>(&frame)
                     && let Some(method) = val.get("method").and_then(Value::as_str)
                     && let Some(id) = val.get("id")
                     && let Some(response) = handle_reverse_request(
@@ -488,7 +492,7 @@ impl ProviderDriver for AcpDriver {
                     )
                     .await
                 {
-                    write_json_line(reader.get_mut(), &response).await?;
+                    write_json_line(stream, &response).await?;
                     continue;
                 }
 
@@ -524,28 +528,38 @@ impl ProviderDriver for AcpDriver {
             ApprovalDecision::AllowAlways => "allow_always",
             ApprovalDecision::Deny => "reject_once",
         };
-        Ok(serde_json::to_string(&json!({
+        let resp = RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+            SelectedPermissionOutcome::new(option_id),
+        ));
+        sonic_rs::to_string(&json!({
             "jsonrpc": "2.0",
             "id": request_id,
-            "result": {
-                "outcome": {
-                    "outcome": "selected",
-                    "optionId": option_id
-                }
-            }
-        }))?)
+            "result": serde_json::to_value(resp)?
+        }))
+        .map_err(|e| HarnessError::Protocol {
+            driver: self.agent_id.clone(),
+            message: format!("sonic-rs encode error: {e}"),
+        })
     }
 
     fn encode_interrupt(&self, session_or_turn_id: &str) -> Result<String, HarnessError> {
-        Ok(serde_json::to_string(&json!({
+        let cancel = CancelNotification::new(session_or_turn_id.to_owned());
+        sonic_rs::to_string(&json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
-            "params": { "sessionId": session_or_turn_id }
-        }))?)
+            "params": serde_json::to_value(cancel)?
+        }))
+        .map_err(|e| HarnessError::Protocol {
+            driver: self.agent_id.clone(),
+            message: format!("sonic-rs encode error: {e}"),
+        })
     }
 
     fn parse_line(&self, line: &str) -> Result<Vec<DriverEvent>, HarnessError> {
-        let val: Value = serde_json::from_str(line)?;
+        let val: Value = sonic_rs::from_str(line).map_err(|e| HarnessError::Protocol {
+            driver: self.agent_id.clone(),
+            message: format!("acp json parse error: {e}"),
+        })?;
         let mut out = Vec::new();
 
         // JSON-RPC notifications and agent-initiated permission requests from ACP agents.
@@ -751,7 +765,7 @@ impl ProviderDriver for AcpDriver {
 mod tests {
     use super::*;
     use falq_types::{InteractionMode, ThreadId};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[tokio::test]
     async fn acp_bidirectional_fs_read_update_and_permission_roundtrip() {

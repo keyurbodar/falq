@@ -12,6 +12,7 @@ pub mod docs;
 pub mod html_render;
 pub mod preview;
 pub mod terminal;
+pub mod terminal_predict;
 
 use std::sync::Arc;
 
@@ -40,6 +41,11 @@ pub use preview::{
     PreviewAdjustInput, PreviewCloseInput, PreviewEvent, PreviewListResult, PreviewManager,
     PreviewOpenInput, PreviewProfileInfo, PreviewReportStatusInput, PreviewResizeInput,
     PreviewSessionSnapshot, PreviewStatus, init_preview_schema, normalize_preview_url,
+    validate_outbound_preview_url,
+};
+pub use terminal_predict::{
+    DEFAULT_DEDUP_WINDOW, DEFAULT_MAX_PENDING_PREDICTIONS, EchoPrediction, EchoPredictor,
+    InputDeduplicator, ReconcileResult,
 };
 pub use terminal::{
     DEFAULT_COLS, DEFAULT_HISTORY_MAX_BYTES, DEFAULT_ROWS, TerminalAttachHandle,
@@ -244,8 +250,13 @@ mod tests {
         assert_eq!(listed.sessions.len(), 1);
         assert_eq!(listed.sessions[0].title, "Falq App");
 
-        // Reject unsupported scheme
+        // Reject unsupported scheme and SSRF targets
         assert!(normalize_preview_url("javascript:alert(1)").is_err());
+        assert!(normalize_preview_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(normalize_preview_url("http://10.0.0.1/internal").is_err());
+        assert!(normalize_preview_url("https://[::ffff:127.0.0.1]/").is_err());
+        assert!(normalize_preview_url("https://example.com/app").is_ok());
+        assert!(validate_outbound_preview_url("http://127.0.0.1:3000/", true).is_err());
 
         // Bind an ephemeral loopback listener and verify scanner finds it
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

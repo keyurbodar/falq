@@ -599,6 +599,14 @@ const SETTINGS_ROWS = [
     searchTerms: [msg("streaming screen sharing privacy secrets")],
   },
   {
+    id: "tiling-window-manager",
+    title: msg("Tiling window manager"),
+    to: "/settings/labs",
+    searchTerms: [
+      msg("beta tile tiling split pane panes window manager drag sidebar workspace layout"),
+    ],
+  },
+  {
     id: "thread-popout-windows",
     title: msg("Thread pop-out windows"),
     to: "/settings/labs",
@@ -2033,6 +2041,7 @@ const SETTINGS_SUBSECTIONS = {
     rows: [
       "thread-groups",
       "broadcast-mode",
+      "tiling-window-manager",
       "thread-popout-windows",
       "guest-links",
       "workflows-beta",

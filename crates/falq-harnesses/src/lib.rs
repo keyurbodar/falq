@@ -17,8 +17,11 @@ pub mod history_scan;
 pub mod mcp_apps;
 pub mod mcp_gateway;
 pub mod mcp_orchestrator;
+pub mod model_cache;
 pub mod prompt;
 pub mod registry;
+pub mod session_pool;
+pub mod turn_control;
 pub mod types;
 pub mod watcher;
 
@@ -34,10 +37,15 @@ pub use acp_registry::{
 pub use capabilities::{
     ModelContextBudget, SkillSpec, SlashCommandSpec, discover_skills, discover_slash_commands,
 };
-pub use watcher::{CATALOG_WATCH_CHANNEL, CatalogWatchEvent, HarnessWatcher};
+pub use watcher::{CatalogWatchEvent, HarnessWatcher, provider_watch_dirs};
 pub use driver::{
-    BoxedStream, ChildProcessStream, CombinedStream, HarnessStream, ProviderDriver,
-    pump_ndjson_events, write_json_line,
+    BoxedStream, ChildProcessStream, CombinedStream, DriverConfig, DriverHandle, HarnessStream,
+    NdjsonFramer, ProviderDriver, pump_ndjson_events, spawn_managed_command, spawn_piped_harness,
+    write_json_line,
+};
+pub use session_pool::{
+    PersistentSessionSpec, PoolMode, PooledFrame, PooledSession, SessionPool, SessionPoolConfig,
+    TurnLeaseGuard,
 };
 pub use drivers::{
     AcpDriver, ClaudeDriver, CodexDriver, CopilotDriver, CursorDriver, FxDriver, MuseDriver,
@@ -50,9 +58,11 @@ pub use mcp_apps::{
     McpAppToolInfo, McpAppsRegistry, inject_mcp_app_csp, render_csp_header,
 };
 pub use mcp_gateway::{
-    MCP_GATEWAY_PATH_PREFIX, McpAuthState, McpGatewayStore, McpServerIcon, McpServerRecord,
-    McpSignInStartResponse, McpTransport,
+    GrantState, GrantStatus, MCP_GATEWAY_PATH_PREFIX, McpAuthState, McpGatewayStore,
+    McpGrantRecord, McpServerIcon, McpServerRecord, McpSignInStartResponse, McpTransport,
 };
+pub use model_cache::{ModelCatalogSnapshot, ModelContext, compute_catalog_sha256};
+pub use turn_control::{TurnControl, TurnHandle};
 pub use mcp_orchestrator::{
     CallerModeCeiling, DelegateTaskInput, DelegatedTaskRecord, McpToolDescriptor,
     OrchestratorMcpServer, canonical_tool_catalog, resolve_delegated_interaction_mode,
@@ -365,7 +375,7 @@ mod tests {
             runtime_mode: RuntimeMode::ApprovalRequired,
             interaction_mode: InteractionMode::Default,
             options: HarnessOptions {
-                model: Some("claude-sonnet-4-5".to_owned()),
+                model: Some("claude-sonnet-4-6".to_owned()),
                 effort: Some(EffortLevel::High),
                 thinking: true,
                 fast_mode: true,
@@ -400,7 +410,7 @@ mod tests {
             assert!(l2.contains("Say hello"));
 
             let lines = [
-                r#"{"type":"system","subtype":"init","session_id":"s_1","model":"claude-sonnet-4-5"}"#,
+                r#"{"type":"system","subtype":"init","session_id":"s_1","model":"claude-sonnet-4-6"}"#,
                 r#"{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"hi "}}}"#,
                 r#"{"type":"control_request","request_id":"perm_1","request":{"subtype":"can_use_tool","tool_name":"bash","input":{"cmd":"ls"}}}"#,
                 r#"{"type":"result","subtype":"success","session_id":"s_1","usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":8}}"#,

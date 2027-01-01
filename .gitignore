@@ -1,4 +1,4 @@
-.blood/
+.falq/
 target/
 bin/
 node_modules/
@@ -6,14 +6,9 @@ web/apps/web/dist/
 web/bun.lock
 *.md
 !README.md
-!benchmark/README.md
-!docs/architecture.md
-benchmark/datasets/
-benchmark/results/
+!AGENTS.md
 __pycache__/
 *.pyc
-docs/*
-!docs/architecture.md
 *.db
 *.db-wal
 *.db-shm

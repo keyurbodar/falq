@@ -1,17 +1,17 @@
 //! Layer 3 Edge Composition (`crates/falq-api`):
 //! - `axum 0.8` HTTP router + `tower-http` Gzip/CORS/limit middleware
-//! - Exhaustive **285-variant `RpcMethod`** dispatcher (ZERO wildcard arms — compiler verified!)
+//! - Exhaustive **285-variant `RpcMethod`** dispatcher (`rpc/`, ZERO wildcard arms!)
+//! - Minimal REST router (`rest.rs`)
 //! - `yawc 0.5` `/ws` WebSocket mount (`falq.v1` + `?encoding=pack` `FPK\x01`)
 //! - `utoipa` OpenAPI 3.1 `/openapi.json` document generator
 //! - Blob upload/download (`25 MiB` cap, strong `ETag` + `If-None-Match` 304)
-//! - Single-use WS ticket minting & Guest Share routes
+//! - Single-use WS ticket minting & Extensions routes
 
 #![forbid(unsafe_code)]
 
 pub mod openapi;
 pub mod rest;
-pub mod rpc_router;
-pub mod turn_runner;
+pub mod rpc;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,15 +24,15 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use falq_durable::Kernel;
 use falq_ext::{ExtService, InstalledPluginRecord, theme::Oklch};
-use falq_harnesses::HarnessService;
+use falq_harnesses::{HarnessService, HarnessWatcher, provider_watch_dirs};
 use falq_ops::{OpsService, ServerAuthPolicy};
-use falq_orchestration::OrchestrationService;
+use falq_orchestration::{DurableTurnRunner, OrchestrationService};
 use falq_realtime::ws::{WsQuery, WsRpcDispatchFn, ws_upgrade_with_rpc};
 use falq_realtime::{Hub, PresenceHub};
 use falq_runtime_io::RuntimeIo;
 use falq_scm::ScmService;
 use falq_store::Store;
-use falq_types::{DomainError, RpcMethod, WireErrorBody};
+use falq_types::{DomainError, WireErrorBody};
 use falq_workflows::WorkflowsRuntime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,7 +45,7 @@ use yawc::IncomingUpgrade;
 /// Maximum raw blob upload size (25 MiB, Spec 02 §5).
 pub const MAX_BLOB_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 
-/// Shared application state holding Stage 1 kernel + all 6 Stage 2 vertical domain services.
+/// Shared application state holding Stage 1 kernel + all Stage 2 vertical domain services.
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
@@ -59,7 +59,23 @@ pub struct AppState {
     pub runtime_io: Arc<RuntimeIo>,
     pub ops: Arc<OpsService>,
     pub ext: Arc<ExtService>,
-    pub turn_runner: Arc<turn_runner::TurnRunner>,
+    pub turn_runner: Arc<DurableTurnRunner>,
+    pub session_pool: Arc<falq_harnesses::SessionPool>,
+    pub _model_watcher: Option<Arc<HarnessWatcher>>,
+    local_mcp_url: std::sync::OnceLock<String>,
+}
+
+impl AppState {
+    /// Records the bound local MCP endpoint URL (e.g. `http://127.0.0.1:4242/mcp`) once listening.
+    pub fn set_local_mcp_url(&self, url: String) {
+        let _ = self.local_mcp_url.set(url);
+    }
+
+    /// Returns the bound local MCP endpoint URL for injection into spawned harness CLIs.
+    #[must_use]
+    pub fn local_mcp_url(&self) -> Option<&str> {
+        self.local_mcp_url.get().map(String::as_str)
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -117,13 +133,62 @@ impl AppState {
         .await?;
         let ext_socket = std::env::temp_dir().join(format!("falq-bun-{}.sock", std::process::id()));
         let ext = ExtService::open(Arc::clone(&store), Arc::clone(&hub), ext_socket).await?;
-        let turn_runner = Arc::new(turn_runner::TurnRunner::new(
+        let turn_runner = Arc::new(DurableTurnRunner::new(
+            Arc::clone(&store),
+            Arc::clone(&kernel),
             Arc::clone(&orchestration),
-            Arc::clone(&harnesses),
             Arc::clone(&hub),
         ));
+        let _ = turn_runner.recover_interrupted_turns().await;
 
-        Ok(Arc::new(Self {
+        // Probe live provider binaries & model catalogs before serving the first snapshot.
+        let reg_init = Arc::clone(&harnesses.registry);
+        let _ = tokio::task::spawn_blocking(move || reg_init.refresh()).await;
+
+        // Keep kernel `notify` watcher alive inside AppState for zero-polling model & skill updates.
+        let watch_dirs = provider_watch_dirs();
+        let hub_for_watcher = Arc::clone(&hub);
+        let reg_for_watcher = Arc::clone(&harnesses.registry);
+        let ops_for_watcher = Arc::clone(&ops);
+        let _model_watcher = HarnessWatcher::start_provider_watcher(
+            watch_dirs,
+            reg_for_watcher,
+            move |catalog| {
+                let settings_snap = ops_for_watcher.settings.snapshot();
+                let providers =
+                    rpc::server::merge_provider_instances(&catalog, &settings_snap.settings);
+                let ev = json!({
+                    "version": 1,
+                    "type": "providerStatuses",
+                    "payload": { "providers": providers },
+                    "providers": providers,
+                });
+                let _ = hub_for_watcher.publish_topic(
+                    &falq_types::StreamTopic::ServerConfig,
+                    "providerStatuses",
+                    &ev,
+                );
+            },
+        )
+        .map(Arc::new)
+        .map_err(|e| tracing::warn!(error = %e, "provider model watcher failed to start"))
+        .ok();
+
+        let session_pool = Arc::new(falq_harnesses::SessionPool::default());
+        let reaper_pool = Arc::clone(&session_pool);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let reaped = reaper_pool.reap_idle();
+                if reaped > 0 {
+                    tracing::debug!(reaped, "reaped idle pooled harness sessions back to 0 MB");
+                }
+            }
+        });
+
+        let state = Arc::new(Self {
             store,
             kernel,
             hub,
@@ -136,7 +201,68 @@ impl AppState {
             ops,
             ext,
             turn_runner,
-        }))
+            session_pool,
+            _model_watcher,
+            local_mcp_url: std::sync::OnceLock::new(),
+        });
+
+        // Global Post-Commit ReactiveRouter: subscribes to `Store::subscribe_commits()`
+        // (emitted strictly AFTER `tx.commit() == Ok(())`) and automatically fans out
+        // affected `StreamTopic` snapshots with burst coalescing — zero forgotten publishes.
+        let reactive_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut rx = reactive_state.store.subscribe_commits();
+            while let Ok(first) = rx.recv().await {
+                let mut tables = first.tables;
+                let mut scopes = first.scopes;
+                // Coalesce rapid bursts committed within the same scheduling tick.
+                while let Ok(more) = rx.try_recv() {
+                    tables.extend(more.tables);
+                    scopes.extend(more.scopes);
+                }
+
+                let shell_dirty = tables.contains("threads")
+                    || tables.contains("turns")
+                    || tables.contains("projects")
+                    || scopes.contains(&falq_store::ScopeKey::Shell);
+                if shell_dirty
+                    && let Ok(shell) = falq_orchestration::build_canonical_shell_snapshot(
+                        &reactive_state.store,
+                        reactive_state.hub.epoch(),
+                    )
+                    .await
+                {
+                    let _ = reactive_state.hub.publish_topic(
+                        &falq_types::StreamTopic::OrchestrationShell,
+                        "snapshot",
+                        &shell,
+                    );
+                }
+
+                for scope in scopes {
+                    if let falq_store::ScopeKey::Thread(tid) = scope
+                        && let Ok(proj) = falq_orchestration::build_canonical_thread_projection(
+                            &reactive_state.store,
+                            &tid,
+                        )
+                        .await
+                    {
+                        let ev = json!({
+                            "kind": "snapshot",
+                            "snapshotSequence": jiff::Timestamp::now().as_millisecond(),
+                            "projection": proj,
+                        });
+                        let _ = reactive_state.hub.publish_topic(
+                            &falq_types::StreamTopic::OrchestrationThread { thread_id: tid },
+                            "snapshot",
+                            &ev,
+                        );
+                    }
+                }
+            }
+        });
+
+        Ok(state)
     }
 }
 
@@ -171,9 +297,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// Builds the complete `axum 0.8` edge router for `falq`, optionally serving a built SPA
 /// directory (`web/apps/web/dist`) with `index.html` fallback.
 pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>) -> Router {
-    let (t3_rest, _t3_openapi) = rest::t3_rest_router().split_for_parts();
+    let (falq_rest, _falq_openapi) = rest::falq_rest_router().split_for_parts();
     let mut router = Router::new()
-        .merge(t3_rest)
+        .merge(falq_rest)
         .route("/ws", get(ws_rpc_handler))
         .route("/health", get(health_handler))
         .route("/openapi.json", get(openapi_handler))
@@ -181,26 +307,11 @@ pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>
         .route("/api/v1/blobs/raw", post(blob_upload_handler))
         .route("/api/v1/blobs/{id}/raw", get(blob_download_handler))
         .route("/api/auth/websocket-ticket", post(ws_ticket_default_handler))
-        .route(
-            "/api/v1/projects/directory-status",
-            get(directory_status_handler),
-        )
-        .route(
-            "/api/v1/projects/recover-directory",
-            post(recover_directory_handler),
-        )
-        .route("/api/v1/workspace/raw", get(workspace_raw_handler))
-        .route("/api/preview-stream", get(preview_stream_handler))
-        .route("/api/preview/tunnel", get(preview_tunnel_handler))
         .route("/api/event-log/events", post(event_log_events_handler))
         .route(
             "/api/observability/v1/traces",
             post(observability_traces_handler),
         )
-        .route("/api/device-hub", get(device_hub_handler))
-        .route("/api/accessibility", get(accessibility_handler))
-        .route("/api/guest/{share_id}/render", get(guest_render_handler))
-        .route("/api/v1/guest/{share_id}/render", get(guest_render_handler))
         .route("/api/v1/extensions", get(extensions_overview_handler))
         .route("/api/v1/extensions/install", post(extensions_install_handler))
         .route(
@@ -256,11 +367,9 @@ pub fn build_router_with_web_dir(state: Arc<AppState>, web_dist: Option<PathBuf>
         .layer(CompressionLayer::new())
 }
 
-/// Enforces strict RFC 9111 cache discipline (T3 Code parity):
+/// Enforces strict RFC 9111 cache discipline:
 /// - Content-hashed `/assets/*` and `/extensions/ui/*`: `public, max-age=31536000, immutable`
-/// - SPA shell (`/`, `/index.html`, `/sw.js`, `/manifest.webmanifest`) and all `/api/*`,
-///   `/.well-known/*`, `/oauth/*`: `no-cache, no-store, must-revalidate` so browsers never
-///   serve a stale JS bundle or stale API response after a rebuild.
+/// - SPA shell and all `/api/*`, `/.well-known/*`, `/oauth/*`: `no-cache, no-store, must-revalidate`
 async fn cache_control_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -298,16 +407,7 @@ async fn ws_rpc_handler(
     let hub = Arc::clone(&state.hub);
     let dispatch: WsRpcDispatchFn = Arc::new(move |method_name: String, params: Value| {
         let st = Arc::clone(&state);
-        Box::pin(async move {
-            let Ok(method) = method_name.parse::<RpcMethod>() else {
-                return Err(DomainError::NotFound {
-                    resource: "rpc_method",
-                    id: method_name,
-                    code: "unknown_rpc_method",
-                });
-            };
-            rpc_router::dispatch_rpc(&st, method, params).await
-        })
+        Box::pin(async move { rpc::dispatch_rpc(st, method_name, params).await })
     });
     ws_upgrade_with_rpc(ws, headers, query, hub, Some(dispatch)).await
 }
@@ -327,7 +427,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
         "service": "falq",
         "version": env!("CARGO_PKG_VERSION"),
         "epoch": state.hub.epoch(),
-        "environment_id": "falq-local",
+        "environment_id": state.store.environment_id(),
         "hostname": hostname,
         "os": std::env::consts::OS,
     }))
@@ -350,16 +450,8 @@ async fn rpc_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RpcRequestBody>,
 ) -> Response {
-    let Ok(method) = req.method.parse::<RpcMethod>() else {
-        let err = DomainError::NotFound {
-            resource: "rpc_method",
-            id: req.method,
-            code: "unknown_rpc_method",
-        };
-        return domain_error_response(&err);
-    };
-
-    match rpc_router::dispatch_rpc(&state, method, req.params).await {
+    let epoch = state.hub.epoch().to_owned();
+    match rpc::dispatch_rpc(state, req.method, req.params).await {
         Ok(result) => {
             let mut resp = Json(RpcResponseBody {
                 jsonrpc: "2.0",
@@ -368,7 +460,7 @@ async fn rpc_handler(
                 error: None,
             })
             .into_response();
-            if let Ok(ep) = HeaderValue::from_str(state.hub.epoch()) {
+            if let Ok(ep) = HeaderValue::from_str(&epoch) {
                 resp.headers_mut().insert("x-falq-epoch", ep);
             }
             resp
@@ -459,7 +551,7 @@ async fn ws_ticket_default_handler(State(state): State<Arc<AppState>>) -> Respon
     mint_ws_ticket(&state, "rpc").await
 }
 
-async fn mint_ws_ticket(state: &AppState, use_kind: &str) -> Response {
+pub(crate) async fn mint_ws_ticket(state: &AppState, use_kind: &str) -> Response {
     let kind = match use_kind {
         "media" => falq_ops::auth::WsTicketKind::Media,
         _ => falq_ops::auth::WsTicketKind::Rpc,
@@ -467,7 +559,7 @@ async fn mint_ws_ticket(state: &AppState, use_kind: &str) -> Response {
     let ticket = state
         .ops
         .auth
-        .issue_ws_ticket(kind, "local-session", Vec::new())
+        .issue_ws_ticket(kind, state.store.local_session_id(), Vec::new())
         .await;
     Json(json!({
         "ticket": ticket.ticket,
@@ -478,301 +570,6 @@ async fn mint_ws_ticket(state: &AppState, use_kind: &str) -> Response {
     .into_response()
 }
 
-async fn guest_render_handler(
-    State(state): State<Arc<AppState>>,
-    Path(share_id): Path<String>,
-) -> Response {
-    match state.ops.guest.list(None).await {
-        Ok(shares) => match shares.into_iter().find(|s| s.id.as_str() == share_id) {
-            Some(share) => Json(share).into_response(),
-            None => domain_error_response(&DomainError::NotFound {
-                resource: "guest_share",
-                id: share_id,
-                code: "guest_share_not_found",
-            }),
-        },
-        Err(err) => domain_error_response(&err),
-    }
-}
-
-pub(crate) fn build_local_session_json(state: &AppState) -> Value {
-    let policy = state.ops.auth.policy();
-    let snapshot = falq_ops::auth::build_access_snapshot(
-        true,
-        Some("local-session".to_owned()),
-        policy.allowed_scopes.clone(),
-        None,
-        None,
-    );
-    let _ = policy;
-    json!({
-        "ok": true,
-        "authenticated": snapshot.authenticated,
-        "sessionMethod": "browser-session-cookie",
-        "sessionId": "local-session",
-        "role": "owner",
-        "subject": snapshot.subject,
-        "scopes": snapshot.scopes,
-        "permissions": snapshot.permissions,
-        "auth": {
-            "policy": "loopback-browser",
-            "bootstrapMethods": ["one-time-token"],
-            "sessionMethods": ["browser-session-cookie", "bearer-access-token"],
-            "sessionCookieName": "falq_session",
-            "serverUpdateScope": "environment:maintain",
-        },
-    })
-}
-
-#[derive(Debug, Deserialize)]
-struct DirectoryStatusQuery {
-    path: String,
-}
-
-async fn directory_status_handler(Query(query): Query<DirectoryStatusQuery>) -> Json<Value> {
-    let trimmed = query.path.trim();
-    let p = std::path::Path::new(trimmed);
-    let exists = !trimmed.is_empty() && p.is_dir();
-    let is_git_repo = exists && p.join(".git").exists();
-    Json(json!({
-        "exists": exists,
-        "missing": !exists,
-        "path": trimmed,
-        "isGitRepo": is_git_repo,
-    }))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RecoverDirectoryBody {
-    action: String,
-    path: String,
-    #[serde(alias = "new_path")]
-    new_path: Option<String>,
-    #[serde(alias = "init_git")]
-    init_git: Option<bool>,
-}
-
-async fn recover_directory_handler(Json(body): Json<RecoverDirectoryBody>) -> Response {
-    match body.action.as_str() {
-        "recreate" => {
-            let trimmed = body.path.trim();
-            if trimmed.is_empty() {
-                return domain_error_response(&DomainError::InvalidRequest {
-                    reason: "invalid_path",
-                    message: "path is required".to_owned(),
-                    detail: None,
-                });
-            }
-            let target = std::path::Path::new(trimmed);
-            if let Err(e) = std::fs::create_dir_all(target) {
-                return domain_error_response(&DomainError::Internal(format!(
-                    "failed to recreate directory: {e}"
-                )));
-            }
-            if body.init_git.unwrap_or(false)
-                && !target.join(".git").exists()
-                && let Err(e) = falq_scm::git::git_init(target, None).await
-            {
-                return domain_error_response(&DomainError::Internal(format!(
-                    "failed to initialize git repository: {e}"
-                )));
-            }
-            let is_git_repo = target.join(".git").exists();
-            Json(json!({
-                "ok": true,
-                "action": "recreate",
-                "path": trimmed,
-                "isGitRepo": is_git_repo,
-            }))
-            .into_response()
-        }
-        "relocate" => {
-            let Some(new_path) = body.new_path.as_deref().map(str::trim) else {
-                return domain_error_response(&DomainError::InvalidRequest {
-                    reason: "missing_new_path",
-                    message: "newPath is required for relocate".to_owned(),
-                    detail: None,
-                });
-            };
-            if new_path.is_empty() || !std::path::Path::new(new_path).is_dir() {
-                return domain_error_response(&DomainError::NotFound {
-                    resource: "directory",
-                    id: new_path.to_owned(),
-                    code: "directory_not_found",
-                });
-            }
-            Json(json!({
-                "ok": true,
-                "action": "relocate",
-                "path": new_path,
-                "newPath": new_path,
-                "new_path": new_path,
-            }))
-            .into_response()
-        }
-        other => domain_error_response(&DomainError::InvalidRequest {
-            reason: "invalid_action",
-            message: format!("unsupported directory recovery action: {other}"),
-            detail: None,
-        }),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct WorkspaceRawQuery {
-    root: String,
-    path: String,
-}
-
-fn guess_content_type(path: &std::path::Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("js" | "mjs" | "cjs") => "text/javascript; charset=utf-8",
-        Some("json") => "application/json",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("ico") => "image/x-icon",
-        Some("wasm") => "application/wasm",
-        Some("pdf") => "application/pdf",
-        Some("txt" | "md" | "rs" | "ts" | "tsx" | "toml" | "yaml" | "yml" | "sh") => {
-            "text/plain; charset=utf-8"
-        }
-        _ => "application/octet-stream",
-    }
-}
-
-fn compute_etag_hex(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("\"{hash:016x}-{}\"", bytes.len())
-}
-
-async fn workspace_raw_handler(
-    Query(query): Query<WorkspaceRawQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let root = query.root.trim();
-    let rel = query.path.trim();
-    if root.is_empty() || rel.is_empty() {
-        return domain_error_response(&DomainError::InvalidRequest {
-            reason: "invalid_workspace_path",
-            message: "root and path query parameters are required".to_owned(),
-            detail: None,
-        });
-    }
-
-    let rel_path = std::path::Path::new(rel);
-    if rel_path.is_absolute()
-        || rel_path.components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
-            )
-        })
-    {
-        return domain_error_response(&DomainError::Forbidden {
-            code: "path_traversal_denied",
-            reason: "path_traversal",
-            message: "workspace raw path must be relative and within root".to_owned(),
-        });
-    }
-
-    let root_path = std::path::Path::new(root);
-    let Ok(canon_root) = std::fs::canonicalize(root_path) else {
-        return domain_error_response(&DomainError::NotFound {
-            resource: "workspace_root",
-            id: root.to_owned(),
-            code: "workspace_root_not_found",
-        });
-    };
-
-    let candidate = canon_root.join(rel_path);
-    let Ok(canon_target) = std::fs::canonicalize(&candidate) else {
-        return domain_error_response(&DomainError::NotFound {
-            resource: "workspace_file",
-            id: rel.to_owned(),
-            code: "workspace_file_not_found",
-        });
-    };
-
-    if !canon_target.starts_with(&canon_root) {
-        return domain_error_response(&DomainError::Forbidden {
-            code: "path_traversal_denied",
-            reason: "path_escape",
-            message: "resolved path escapes workspace root".to_owned(),
-        });
-    }
-
-    if !canon_target.is_file() {
-        return domain_error_response(&DomainError::NotFound {
-            resource: "workspace_file",
-            id: rel.to_owned(),
-            code: "workspace_file_not_found",
-        });
-    }
-
-    match tokio::fs::read(&canon_target).await {
-        Ok(data) => {
-            let etag = compute_etag_hex(&data);
-            if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
-                && inm.trim() == etag
-            {
-                return StatusCode::NOT_MODIFIED.into_response();
-            }
-            let content_type = guess_content_type(&canon_target);
-            let mut resp = (StatusCode::OK, data).into_response();
-            resp.headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            if let Ok(et) = HeaderValue::from_str(&etag) {
-                resp.headers_mut().insert(header::ETAG, et);
-            }
-            resp
-        }
-        Err(e) => domain_error_response(&DomainError::Internal(format!(
-            "failed to read workspace file: {e}"
-        ))),
-    }
-}
-
-async fn preview_stream_handler(State(state): State<Arc<AppState>>) -> Response {
-    match state.runtime_io.previews.list(None).await {
-        Ok(list) => Json(json!({
-            "ok": true,
-            "epoch": state.hub.epoch(),
-            "previews": list,
-        }))
-        .into_response(),
-        Err(err) => domain_error_response(&err),
-    }
-}
-
-async fn preview_tunnel_handler(State(state): State<Arc<AppState>>) -> Response {
-    match state.runtime_io.previews.list(None).await {
-        Ok(list) => Json(json!({
-            "ok": true,
-            "epoch": state.hub.epoch(),
-            "tunnel": "local",
-            "previews": list,
-        }))
-        .into_response(),
-        Err(err) => domain_error_response(&err),
-    }
-}
-
 async fn event_log_events_handler(body: Bytes) -> (StatusCode, Json<Value>) {
     tracing::debug!(bytes = body.len(), "accepted client event log payload");
     (StatusCode::ACCEPTED, Json(json!({ "ok": true })))
@@ -781,24 +578,6 @@ async fn event_log_events_handler(body: Bytes) -> (StatusCode, Json<Value>) {
 async fn observability_traces_handler(body: Bytes) -> (StatusCode, Json<Value>) {
     tracing::debug!(bytes = body.len(), "accepted client trace payload");
     (StatusCode::ACCEPTED, Json(json!({ "ok": true })))
-}
-
-async fn device_hub_handler(State(state): State<Arc<AppState>>) -> Response {
-    match state.runtime_io.devices.list() {
-        Ok(devices) => Json(json!({
-            "ok": true,
-            "devices": devices,
-        }))
-        .into_response(),
-        Err(err) => domain_error_response(&err),
-    }
-}
-
-async fn accessibility_handler() -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "supported": true,
-    }))
 }
 
 async fn extensions_overview_handler(State(state): State<Arc<AppState>>) -> Response {
@@ -1120,12 +899,17 @@ mod tests {
         // 2. OpenAPI 3.1 JSON document
         let oa = app
             .clone()
-            .oneshot(Request::builder().uri("/openapi.json").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(oa.status(), StatusCode::OK);
 
-        // 3. RPC dispatch: server.probe
+        // 3. RPC dispatch: server.probe & server.searchAcpRegistry envelope
         let rpc_req = Request::builder()
             .method("POST")
             .uri("/api/rpc")
@@ -1135,12 +919,30 @@ mod tests {
         let rpc_resp = app.clone().oneshot(rpc_req).await.unwrap();
         assert_eq!(rpc_resp.status(), StatusCode::OK);
 
-        // 4. Hard-skipped cloud RPC returns explicit 403/unsupported (never 500 or http_404)
+        let acp_req = Request::builder()
+            .method("POST")
+            .uri("/api/rpc")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"method":"server.searchAcpRegistry","params":{},"id":2}"#,
+            ))
+            .unwrap();
+        let acp_resp = app.clone().oneshot(acp_req).await.unwrap();
+        assert_eq!(acp_resp.status(), StatusCode::OK);
+        let acp_bytes = axum::body::to_bytes(acp_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let acp_json: Value = serde_json::from_slice(&acp_bytes).unwrap();
+        assert!(acp_json["result"]["agents"].is_array());
+
+        // 4. Hard-skipped cloud RPC returns explicit 403/unsupported
         let skip_req = Request::builder()
             .method("POST")
             .uri("/api/rpc")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"method":"cloud.getRelayClientStatus","params":{},"id":2}"#))
+            .body(Body::from(
+                r#"{"method":"cloud.getRelayClientStatus","params":{},"id":3}"#,
+            ))
             .unwrap();
         let skip_resp = app.clone().oneshot(skip_req).await.unwrap();
         assert_eq!(skip_resp.status(), StatusCode::FORBIDDEN);
@@ -1154,7 +956,9 @@ mod tests {
             .unwrap();
         let up_resp = app.clone().oneshot(up_req).await.unwrap();
         assert_eq!(up_resp.status(), StatusCode::CREATED);
-        let up_bytes = axum::body::to_bytes(up_resp.into_body(), 65536).await.unwrap();
+        let up_bytes = axum::body::to_bytes(up_resp.into_body(), 65536)
+            .await
+            .unwrap();
         let up_json: Value = serde_json::from_slice(&up_bytes).unwrap();
         let blob_id = up_json["id"].as_str().unwrap().to_owned();
 
@@ -1173,69 +977,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_http_routes_directory_recovery_raw_and_telemetry() {
+    async fn rest_endpoints_and_live_settings_publish() {
         let store = Store::open(StoreOptions::default()).unwrap();
+        let expected_env_id = store.environment_id().to_owned();
         let state = AppState::init(store).await.unwrap();
+        let mut cfg_sub = state
+            .hub
+            .subscribe_topic(&falq_types::StreamTopic::ServerConfig, None, None);
         let app = build_router(state);
 
-        // 1. Directory status detects missing dir -> recover (recreate) creates it -> exists: true
-        let tmp = tempfile::tempdir().unwrap();
-        let missing_dir = tmp.path().join("recovered-proj");
-        let missing_str = missing_dir.to_string_lossy().into_owned();
-        let encoded = missing_str.replace('/', "%2F");
-
-        let status_before = app
+        // 1. /.well-known/t3-environment
+        let env_resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/v1/projects/directory-status?path={encoded}"))
+                    .uri("/.well-known/t3-environment")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(status_before.status(), StatusCode::OK);
-        let bytes_before = axum::body::to_bytes(status_before.into_body(), 16_384)
-            .await
-            .unwrap();
-        let json_before: Value = serde_json::from_slice(&bytes_before).unwrap();
-        assert_eq!(json_before["exists"], false);
-        assert_eq!(json_before["missing"], true);
-
-        let recover_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/projects/recover-directory")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({ "action": "recreate", "path": missing_str }).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(recover_resp.status(), StatusCode::OK);
-        assert!(missing_dir.is_dir());
-
-        let status_after = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/v1/projects/directory-status?path={encoded}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(status_after.status(), StatusCode::OK);
-        let bytes_after = axum::body::to_bytes(status_after.into_body(), 16_384)
-            .await
-            .unwrap();
-        let json_after: Value = serde_json::from_slice(&bytes_after).unwrap();
-        assert_eq!(json_after["exists"], true);
-        assert_eq!(json_after["missing"], false);
+        assert_eq!(env_resp.status(), StatusCode::OK);
+        let env_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(env_resp.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(env_json["environmentId"], expected_env_id);
 
         // 2. Auth session GET / POST / DELETE
         let sess_get = app
@@ -1249,10 +1018,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sess_get.status(), StatusCode::OK);
-        let sess_bytes = axum::body::to_bytes(sess_get.into_body(), 65_536)
-            .await
-            .unwrap();
-        let sess_json: Value = serde_json::from_slice(&sess_bytes).unwrap();
+        let sess_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(sess_get.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(sess_json["authenticated"], true);
 
         let sess_del = app
@@ -1268,40 +1039,22 @@ mod tests {
             .unwrap();
         assert_eq!(sess_del.status(), StatusCode::OK);
 
-        // 3. Workspace raw serves file with Content-Type & ETag, and rejects .. traversal
-        let sample_file = tmp.path().join("hello.txt");
-        std::fs::write(&sample_file, "hello workspace raw").unwrap();
-        let root_enc = tmp.path().to_string_lossy().replace('/', "%2F");
-
-        let raw_ok = app
+        // 3. Settings update emits live settingsUpdated event on StreamTopic::ServerConfig
+        let set_resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!(
-                        "/api/v1/workspace/raw?root={root_enc}&path=hello.txt"
-                    ))
-                    .body(Body::empty())
+                    .method("POST")
+                    .uri("/api/server/settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"telemetryTier":"off"}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(raw_ok.status(), StatusCode::OK);
-        assert!(raw_ok.headers().contains_key(header::ETAG));
-        assert!(raw_ok.headers().contains_key(header::CONTENT_TYPE));
-
-        let raw_traversal = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!(
-                        "/api/v1/workspace/raw?root={root_enc}&path=..%2Fetc%2Fpasswd"
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(raw_traversal.status(), StatusCode::FORBIDDEN);
+        assert_eq!(set_resp.status(), StatusCode::OK);
+        let frame = cfg_sub.rx.recv().await.unwrap();
+        assert_eq!(frame.event, "settingsUpdated");
 
         // 4. Event log & observability traces return 202 Accepted
         let ev_resp = app
@@ -1331,21 +1084,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tr_resp.status(), StatusCode::ACCEPTED);
-
-        // 5. Device hub, accessibility, preview-stream, preview/tunnel
-        for uri in [
-            "/api/device-hub",
-            "/api/accessibility",
-            "/api/preview-stream",
-            "/api/preview/tunnel",
-        ] {
-            let resp = app
-                .clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "failed route {uri}");
-        }
     }
 
     #[tokio::test]
@@ -1420,9 +1158,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(overview.status(), StatusCode::OK);
-        let ov_json: Value =
-            serde_json::from_slice(&axum::body::to_bytes(overview.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let ov_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(overview.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(ov_json["safeModeActive"], false);
         assert_eq!(ov_json["installed"].as_array().unwrap().len(), 0);
         assert_eq!(ov_json["marketplaces"].as_array().unwrap().len(), 0);
@@ -1460,9 +1201,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mp_list.status(), StatusCode::OK);
-        let mp_json: Value =
-            serde_json::from_slice(&axum::body::to_bytes(mp_list.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let mp_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(mp_list.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(mp_json.as_array().unwrap().len(), 1);
         assert_eq!(mp_json[0]["name"], "community");
 
@@ -1487,9 +1231,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(install.status(), StatusCode::CREATED);
-        let inst_json: Value =
-            serde_json::from_slice(&axum::body::to_bytes(install.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let inst_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(install.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(inst_json["enabled"], false);
 
         let toggle = app
@@ -1505,9 +1252,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(toggle.status(), StatusCode::OK);
-        let tog_json: Value =
-            serde_json::from_slice(&axum::body::to_bytes(toggle.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let tog_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(toggle.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(tog_json["enabled"], true);
 
         // 4. Reactive table upsert + list.
@@ -1542,9 +1292,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.status(), StatusCode::OK);
-        let rows_json: Value =
-            serde_json::from_slice(&axum::body::to_bytes(rows.into_body(), 16_384).await.unwrap())
-                .unwrap();
+        let rows_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(rows.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(rows_json.as_array().unwrap().len(), 1);
         assert_eq!(rows_json[0]["data"]["title"], "Hello Reactive");
 
@@ -1570,7 +1323,9 @@ mod tests {
             .unwrap();
         assert_eq!(theme_resp.status(), StatusCode::OK);
         let theme_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(theme_resp.into_body(), 32_768).await.unwrap(),
+            &axum::body::to_bytes(theme_resp.into_body(), 32_768)
+                .await
+                .unwrap(),
         )
         .unwrap();
         let primary_dark = theme_json["contrastReport"]["webDarkPrimary"]
@@ -1599,7 +1354,9 @@ mod tests {
             .unwrap();
         assert_eq!(preview_create.status(), StatusCode::CREATED);
         let prev_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(preview_create.into_body(), 16_384).await.unwrap(),
+            &axum::body::to_bytes(preview_create.into_body(), 16_384)
+                .await
+                .unwrap(),
         )
         .unwrap();
         let preview_id = prev_json["previewId"].as_str().unwrap();

@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   threadErrorText,
@@ -7,7 +7,6 @@ import {
   type ThreadSyncError,
   visibilityParentKey,
 } from "@t3tools/client-runtime/state/threads";
-import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
 import * as Atom from "effect/reactivity/Atom";
 import { Link, Navigate, useNavigate, useRouterState } from "@tanstack/react-router";
@@ -31,7 +30,6 @@ import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { useThreadPopout } from "../threadPopoutStore";
 import { useAnyEnvironmentHiding, useQuietThreadShell } from "../state/entities";
 import { environmentUnreachableAtom } from "../state/presentation";
-import { appAtomRegistry } from "../rpc/atomRegistry";
 import { serverEnvironment } from "../state/server";
 import { environmentShell, useEnvironmentShellStatus } from "../state/shell";
 import { environmentThreadShells, threadFamilies, useEnvironmentThread } from "../state/threads";
@@ -39,52 +37,18 @@ import {
   buildThreadRouteParams,
   isThreadRouteSnapshotAuthoritative,
   resolveThreadRouteRenderState,
-  type ThreadRouteRenderState,
   type ThreadRouteTarget,
 } from "../threadRoutes";
+import { useOpenThreadFamily, useThreadLoadFailure } from "./chat/threadRouteHooks";
+import { tilingWindowManagerPlugin, useFalqUiPluginEnabled } from "../plugins/registry";
+import { TilingDropTarget } from "../plugins/tiling-window-manager/TilingDropTarget";
+import { TilingWorkspace } from "../plugins/tiling-window-manager/TilingWorkspace";
+import { useTilingWindowManagerStore } from "../plugins/tiling-window-manager/store";
+import { reconcileLayout } from "../plugins/tiling-window-manager/tree";
 
 const NO_THREAD = Atom.make(undefined);
 
-/**
- * Keeps the family of an open thread the shell leaves out (an older settled thread) in the shell
- * rows until the route leaves it, so every reader of its shell row finds it.
- */
-export function useOpenThreadFamily(threadRef: ScopedThreadRef | null, missing: boolean) {
-  const key = threadRef === null ? null : scopedThreadKey(threadRef);
-  // Sticks to the route thread, so the row the family brings in does not release it.
-  const [mountedKey, setMountedKey] = useState<string | null>(null);
-  const nextKey = missing || mountedKey === key ? key : null;
-  if (nextKey !== mountedKey) setMountedKey(nextKey);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- holds the open thread's family in the thread family registry until the route leaves it
-  useEffect(() => {
-    const ref = mountedKey === null ? null : parseScopedThreadKey(mountedKey);
-    if (ref === null) return;
-    return threadFamilies.mount(appAtomRegistry, ref.environmentId, ref.threadId);
-  }, [mountedKey]);
-}
-
-/**
- * The load error of an unloaded thread, or null. Each retry clears the error while it runs, so
- * the failure stays until a retry succeeds or the thread changes.
- */
-export function useThreadLoadFailure(
-  threadRef: ScopedThreadRef | null,
-  renderState: ThreadRouteRenderState,
-  error: Option.Option<ThreadSyncError>,
-): ThreadSyncError | null {
-  const key = threadRef === null ? null : scopedThreadKey(threadRef);
-  const [last, setLast] = useState<{ key: string; error: ThreadSyncError } | null>(null);
-  const next =
-    renderState === "failed" && key !== null && Option.isSome(error)
-      ? last?.key === key && last.error.message === error.value.message
-        ? last
-        : { key, error: error.value }
-      : renderState === "loading" && last?.key === key
-        ? last
-        : null;
-  if (next !== last) setLast(next);
-  return next?.error ?? null;
-}
+export { useOpenThreadFamily, useThreadLoadFailure } from "./chat/threadRouteHooks";
 
 /**
  * Unkeyed so navigating between server threads reuses one ChatView. Rendered by the `_chat`
@@ -231,6 +195,36 @@ export function ThreadRouteView({
     unlistedThreadDetail.error,
   );
 
+  const tilingEnabled = useFalqUiPluginEnabled(tilingWindowManagerPlugin);
+  const tilingLayout = useTilingWindowManagerStore((store) => store.layout);
+  const tilingActivePaneId = useTilingWindowManagerStore((store) => store.activePaneId);
+  const tilingRouteRef = target.kind === "server" ? target.threadRef : null;
+  const showTilingWorkspace =
+    tilingEnabled &&
+    tilingRouteRef !== null &&
+    !poppedOut &&
+    tilingLayout !== null &&
+    (renderState === "ready" || (renderState === "loading" && serverThreadShell !== null));
+  const tilingReconciled =
+    showTilingWorkspace && tilingLayout !== null && tilingRouteRef !== null
+      ? reconcileLayout(tilingLayout, tilingActivePaneId, tilingRouteRef)
+      : null;
+  const tilingTree = tilingReconciled?.tree ?? null;
+  const tilingActivePane = tilingReconciled?.activePaneId ?? null;
+  const tilingLayoutChanged = tilingReconciled?.changed === true;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the tiled layout's active pane aligned with the routed thread
+  useEffect(() => {
+    if (
+      !showTilingWorkspace ||
+      !tilingLayoutChanged ||
+      tilingTree === null ||
+      tilingActivePane === null
+    ) {
+      return;
+    }
+    useTilingWindowManagerStore.getState().setLayout(tilingTree, tilingActivePane);
+  }, [showTilingWorkspace, tilingLayoutChanged, tilingTree, tilingActivePane]);
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears pending file drops and navigates the router home once a server thread is confirmed missing
   useEffect(() => {
     if (target.kind !== "server" || !bootstrapComplete) {
@@ -319,14 +313,29 @@ export function ThreadRouteView({
       </>
     );
   } else if (renderState === "ready" || (renderState === "loading" && serverThreadShell !== null)) {
-    view = (
-      <ChatView
-        key={nextHandoffKey?.key}
-        environmentId={target.threadRef.environmentId}
-        threadId={target.threadRef.threadId}
-        routeKind="server"
-      />
-    );
+    if (showTilingWorkspace && tilingTree !== null && tilingActivePane !== null) {
+      view = <TilingWorkspace tree={tilingTree} activePaneId={tilingActivePane} />;
+    } else {
+      const chat = (
+        <ChatView
+          key={nextHandoffKey?.key}
+          environmentId={target.threadRef.environmentId}
+          threadId={target.threadRef.threadId}
+          routeKind="server"
+        />
+      );
+      view = tilingEnabled ? (
+        <TilingDropTarget
+          paneId="primary"
+          environmentId={target.threadRef.environmentId}
+          primaryThread={target.threadRef}
+        >
+          {chat}
+        </TilingDropTarget>
+      ) : (
+        chat
+      );
+    }
   }
 
   return (

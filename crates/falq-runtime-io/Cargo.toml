@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 falq-types = { workspace = true }
+falq-guard = { workspace = true }
 falq-store = { workspace = true }
 falq-realtime = { path = "../falq-realtime" }
 

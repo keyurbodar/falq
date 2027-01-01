@@ -477,6 +477,385 @@ impl ForgeClient {
             .await
             .map_err(|e| ScmError::Store(e.to_string()))
     }
+    /// Runs a non-interactive `gh` CLI write command with a 10-second timeout.
+    ///
+    /// Returns `Some(stdout)` when `repo` looks like a real `owner/repo` and `gh` succeeds,
+    /// `None` when `repo` is empty/synthetic (e.g. local-only or test repo) or `gh` is
+    /// unavailable/unauthenticated so callers can fall back to local SQLite persistence cleanly.
+    async fn run_gh_write(&self, repo: &str, args: &[String]) -> Option<String> {
+        let trimmed = repo.trim();
+        if !trimmed.contains('/')
+            || trimmed.starts_with("local/")
+            || trimmed.contains("example")
+            || trimmed.contains(' ')
+        {
+            return None;
+        }
+        let mut cmd = tokio::process::Command::new("gh");
+        cmd.args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Creates a real GitHub issue via `gh issue create`, returning `(number, url)` on success.
+    pub async fn create_github_issue(
+        &self,
+        repo: &str,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Option<(u64, String)> {
+        let mut args = vec![
+            "issue".to_owned(),
+            "create".to_owned(),
+            "--repo".to_owned(),
+            repo.trim().to_owned(),
+            "--title".to_owned(),
+            title.to_owned(),
+            "--body".to_owned(),
+            body.to_owned(),
+        ];
+        for label in labels {
+            if !label.trim().is_empty() {
+                args.push("--label".to_owned());
+                args.push(label.trim().to_owned());
+            }
+        }
+        let out = self.run_gh_write(repo, &args).await?;
+        let url = out
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("http"))
+            .unwrap_or(&out)
+            .trim()
+            .to_owned();
+        let num = url
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())?;
+        Some((num, url))
+    }
+
+    /// Posts a comment on a GitHub PR or issue via `gh pr/issue comment`.
+    pub async fn comment_github(&self, is_pr: bool, repo: &str, number: u64, body: &str) -> bool {
+        if body.trim().is_empty() || number == 0 {
+            return false;
+        }
+        let kind = if is_pr { "pr" } else { "issue" };
+        let args = vec![
+            kind.to_owned(),
+            "comment".to_owned(),
+            number.to_string(),
+            "--repo".to_owned(),
+            repo.trim().to_owned(),
+            "--body".to_owned(),
+            body.to_owned(),
+        ];
+        self.run_gh_write(repo, &args).await.is_some()
+    }
+
+    /// Updates a GitHub PR or issue title/body via `gh pr/issue edit`.
+    pub async fn edit_github(
+        &self,
+        is_pr: bool,
+        repo: &str,
+        number: u64,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> bool {
+        if number == 0 || (title.is_none() && body.is_none()) {
+            return false;
+        }
+        let kind = if is_pr { "pr" } else { "issue" };
+        let mut args = vec![
+            kind.to_owned(),
+            "edit".to_owned(),
+            number.to_string(),
+            "--repo".to_owned(),
+            repo.trim().to_owned(),
+        ];
+        if let Some(t) = title {
+            args.push("--title".to_owned());
+            args.push(t.to_owned());
+        }
+        if let Some(b) = body {
+            args.push("--body".to_owned());
+            args.push(b.to_owned());
+        }
+        self.run_gh_write(repo, &args).await.is_some()
+    }
+
+    /// Closes or reopens a GitHub issue via `gh issue close/reopen`.
+    pub async fn set_github_issue_state(&self, repo: &str, number: u64, state: &str) -> bool {
+        if number == 0 {
+            return false;
+        }
+        let sub = match state.to_ascii_lowercase().as_str() {
+            "closed" | "close" | "done" | "completed" => "close",
+            "open" | "reopen" => "reopen",
+            _ => return false,
+        };
+        let args = vec![
+            "issue".to_owned(),
+            sub.to_owned(),
+            number.to_string(),
+            "--repo".to_owned(),
+            repo.trim().to_owned(),
+        ];
+        self.run_gh_write(repo, &args).await.is_some()
+    }
+
+    /// Submits a PR review via `gh pr review`.
+    pub async fn submit_github_pr_review(
+        &self,
+        repo: &str,
+        number: u64,
+        event: &str,
+        body: &str,
+    ) -> bool {
+        if number == 0 {
+            return false;
+        }
+        let flag = match event.to_ascii_lowercase().as_str() {
+            "approve" | "approved" => "--approve",
+            "request_changes" | "request-changes" | "changes_requested" => "--request-changes",
+            _ => "--comment",
+        };
+        let mut args = vec![
+            "pr".to_owned(),
+            "review".to_owned(),
+            number.to_string(),
+            "--repo".to_owned(),
+            repo.trim().to_owned(),
+            flag.to_owned(),
+        ];
+        if !body.trim().is_empty() {
+            args.push("--body".to_owned());
+            args.push(body.to_owned());
+        }
+        self.run_gh_write(repo, &args).await.is_some()
+    }
+
+    /// Requests PR reviewers or updates PR labels via `gh pr edit`.
+    pub async fn edit_github_pr_meta(
+        &self,
+        repo: &str,
+        number: u64,
+        add_reviewers: &[String],
+        add_labels: &[String],
+        remove_labels: &[String],
+    ) -> bool {
+        if number == 0
+            || (add_reviewers.is_empty() && add_labels.is_empty() && remove_labels.is_empty())
+        {
+            return false;
+        }
+        let mut args = vec![
+            "pr".to_owned(),
+            "edit".to_owned(),
+            number.to_string(),
+            "--repo".to_owned(),
+            repo.trim().to_owned(),
+        ];
+        for r in add_reviewers {
+            if !r.trim().is_empty() {
+                args.push("--add-reviewer".to_owned());
+                args.push(r.trim().to_owned());
+            }
+        }
+        for l in add_labels {
+            if !l.trim().is_empty() {
+                args.push("--add-label".to_owned());
+                args.push(l.trim().to_owned());
+            }
+        }
+        for l in remove_labels {
+            if !l.trim().is_empty() {
+                args.push("--remove-label".to_owned());
+                args.push(l.trim().to_owned());
+            }
+        }
+        self.run_gh_write(repo, &args).await.is_some()
+    }
+
+    /// Runs a PR lifecycle action (`merge`, `squash`, `rebase`, `close`, `reopen`, `ready`).
+    pub async fn run_github_pr_action(&self, repo: &str, number: u64, action: &str) -> bool {
+        if number == 0 {
+            return false;
+        }
+        let mut args = vec!["pr".to_owned()];
+        match action.to_ascii_lowercase().as_str() {
+            "merge" => {
+                args.push("merge".to_owned());
+                args.push(number.to_string());
+                args.push("--merge".to_owned());
+            }
+            "squash" | "squash_merge" => {
+                args.push("merge".to_owned());
+                args.push(number.to_string());
+                args.push("--squash".to_owned());
+            }
+            "rebase" | "rebase_merge" => {
+                args.push("merge".to_owned());
+                args.push(number.to_string());
+                args.push("--rebase".to_owned());
+            }
+            "close" => {
+                args.push("close".to_owned());
+                args.push(number.to_string());
+            }
+            "reopen" => {
+                args.push("reopen".to_owned());
+                args.push(number.to_string());
+            }
+            "ready" | "mark_ready" => {
+                args.push("ready".to_owned());
+                args.push(number.to_string());
+            }
+            _ => return false,
+        }
+        args.push("--repo".to_owned());
+        args.push(repo.trim().to_owned());
+        self.run_gh_write(repo, &args).await.is_some()
+    }
+
+    /// Creates a real GitLab issue via `glab issue create` when `glab` is installed & authenticated.
+    pub async fn create_gitlab_issue(
+        &self,
+        repo: &str,
+        title: &str,
+        body: &str,
+    ) -> Option<(u64, String)> {
+        let trimmed = repo.trim();
+        if !trimmed.contains('/') || trimmed.starts_with("local/") {
+            return None;
+        }
+        let mut cmd = tokio::process::Command::new("glab");
+        cmd.args([
+            "issue", "create", "--repo", trimmed, "--title", title, "--description", body,
+            "--no-editor",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+        let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let url = stdout
+            .lines()
+            .rev()
+            .find(|l| l.starts_with("http"))?
+            .trim()
+            .to_owned();
+        let num = url.rsplit('/').next()?.parse::<u64>().ok()?;
+        Some((num, url))
+    }
+
+    /// Creates a real Linear issue via GraphQL when `api_key` and `team_id` are provided.
+    pub async fn create_linear_issue(
+        &self,
+        api_key: &str,
+        team_id: &str,
+        title: &str,
+        description: &str,
+    ) -> Option<(String, String)> {
+        if api_key.trim().is_empty() || team_id.trim().is_empty() {
+            return None;
+        }
+        let query = serde_json::json!({
+            "query": "mutation IssueCreate($teamId: String!, $title: String!, $description: String) { issueCreate(input: { teamId: $teamId, title: $title, description: $description }) { success issue { identifier url } } }",
+            "variables": {
+                "teamId": team_id,
+                "title": title,
+                "description": description,
+            }
+        });
+        let resp = self
+            .http
+            .post("https://api.linear.app/graphql")
+            .header(AUTHORIZATION, api_key.trim())
+            .json(&query)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: serde_json::Value = resp.json().await.ok()?;
+        let ident = val
+            .pointer("/data/issueCreate/issue/identifier")
+            .and_then(serde_json::Value::as_str)?
+            .to_owned();
+        let url = val
+            .pointer("/data/issueCreate/issue/url")
+            .and_then(serde_json::Value::as_str)?
+            .to_owned();
+        Some((ident, url))
+    }
+
+    /// Creates a real Jira issue via REST API v3 when `base_url`, `auth_header`, and `project_key` are set.
+    pub async fn create_jira_issue(
+        &self,
+        base_url: &str,
+        auth_header: &str,
+        project_key: &str,
+        title: &str,
+        description: &str,
+    ) -> Option<(String, String)> {
+        let base = base_url.trim().trim_end_matches('/');
+        if base.is_empty() || auth_header.trim().is_empty() || project_key.trim().is_empty() {
+            return None;
+        }
+        let payload = serde_json::json!({
+            "fields": {
+                "project": { "key": project_key },
+                "summary": title,
+                "description": {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [{
+                        "type": "paragraph",
+                        "content": [{ "type": "text", "text": description }]
+                    }]
+                },
+                "issuetype": { "name": "Task" }
+            }
+        });
+        let resp = self
+            .http
+            .post(format!("{base}/rest/api/3/issue"))
+            .header(AUTHORIZATION, auth_header.trim())
+            .json(&payload)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: serde_json::Value = resp.json().await.ok()?;
+        let key = val.get("key").and_then(serde_json::Value::as_str)?.to_owned();
+        let url = format!("{base}/browse/{key}");
+        Some((key, url))
+    }
 }
 
 #[cfg(test)]

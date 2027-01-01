@@ -36,6 +36,7 @@ export function LabsSettingsPanel() {
       <SettingsSection {...subsection("beta")}>
         <ThreadGroupsRow />
         <BroadcastModeRow />
+        <TilingWindowManagerRow />
         {threadPopoutsSupported ? <ThreadPopoutWindowsRow /> : null}
         {/* Clerk is only mounted when this build has T3 Connect. */}
         {hasCloudPublicConfig() ? <GuestLinksRowWithSignIn /> : <GuestLinksRow />}
@@ -184,6 +185,29 @@ function KeepRunningInTrayRow() {
             aria-label={gt`Keep running in tray`}
           />
         </>
+      }
+    />
+  );
+}
+
+function TilingWindowManagerRow() {
+  const searchableSetting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  return (
+    <SettingsRow
+      {...searchableSetting("tiling-window-manager")}
+      devicePreference
+      description={gt`Drag sidebar threads onto a pane edge to split the workspace into tiling panes.`}
+      control={
+        <Switch
+          checked={settings.tilingWindowManagerEnabled}
+          onCheckedChange={(checked) =>
+            updateSettings({ tilingWindowManagerEnabled: Boolean(checked) })
+          }
+          aria-label={gt`Tiling window manager`}
+        />
       }
     />
   );

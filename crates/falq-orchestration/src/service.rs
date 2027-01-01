@@ -173,12 +173,18 @@ impl OrchestrationService {
 
                 // Publish live events onto thread:<id> and shell channels after commit.
                 for ev in &events {
-                    let _ = self.hub.publish(
-                        &format!("thread:{}", ev.thread_id),
+                    let _ = self.hub.publish_topic(
+                        &falq_types::StreamTopic::OrchestrationThread {
+                            thread_id: ev.thread_id.to_string(),
+                        },
                         ev.tag.as_ref(),
                         ev,
                     );
-                    let _ = self.hub.publish("shell", ev.tag.as_ref(), ev);
+                    let _ = self.hub.publish_topic(
+                        &falq_types::StreamTopic::OrchestrationShell,
+                        ev.tag.as_ref(),
+                        ev,
+                    );
                 }
 
                 // Propagate live WorkState up to parent_thread_id if this thread has a parent.
@@ -265,12 +271,18 @@ impl OrchestrationService {
                     .await?;
 
                 for ev in &events {
-                    let _ = self.hub.publish(
-                        &format!("thread:{}", ev.thread_id),
+                    let _ = self.hub.publish_topic(
+                        &falq_types::StreamTopic::OrchestrationThread {
+                            thread_id: ev.thread_id.to_string(),
+                        },
                         ev.tag.as_ref(),
                         ev,
                     );
-                    let _ = self.hub.publish("shell", ev.tag.as_ref(), ev);
+                    let _ = self.hub.publish_topic(
+                        &falq_types::StreamTopic::OrchestrationShell,
+                        ev.tag.as_ref(),
+                        ev,
+                    );
                 }
                 let _ = self.propagate_work_state(&outcome.thread_id).await;
                 Ok(outcome)
@@ -339,10 +351,18 @@ impl OrchestrationService {
             };
             last_state = next_ws;
             if let Some(ev) = maybe_ev {
-                let _ = self
-                    .hub
-                    .publish(&format!("thread:{}", ev.thread_id), ev.tag.as_ref(), &ev);
-                let _ = self.hub.publish("shell", ev.tag.as_ref(), &ev);
+                let _ = self.hub.publish_topic(
+                    &falq_types::StreamTopic::OrchestrationThread {
+                        thread_id: ev.thread_id.to_string(),
+                    },
+                    ev.tag.as_ref(),
+                    &ev,
+                );
+                let _ = self.hub.publish_topic(
+                    &falq_types::StreamTopic::OrchestrationShell,
+                    ev.tag.as_ref(),
+                    &ev,
+                );
             }
             if parent_id.is_empty() || parent_id == current {
                 break;
@@ -684,9 +704,13 @@ impl OrchestrationService {
             })
             .await?;
 
-        let _ = self
-            .hub
-            .publish(&format!("thread:{}", ev.thread_id), ev.tag.as_ref(), &ev);
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::OrchestrationThread {
+                thread_id: ev.thread_id.to_string(),
+            },
+            ev.tag.as_ref(),
+            &ev,
+        );
         Ok(rec)
     }
 
@@ -1259,7 +1283,10 @@ fn check_expected_seq(
 fn bump_seq(conn: &Connection, thread_id: &str, now: i64) -> Result<i64, StoreError> {
     let next: i64 = conn
         .query_row(
-            "SELECT last_seq + 1 FROM threads WHERE thread_id = ?1 LIMIT 1",
+            "SELECT MAX(
+                COALESCE((SELECT MAX(seq) FROM thread_events WHERE thread_id = ?1), 0),
+                COALESCE((SELECT last_seq FROM threads WHERE thread_id = ?1), 0)
+             ) + 1",
             [thread_id],
             |r| r.get(0),
         )
@@ -1502,13 +1529,26 @@ fn apply_client_command(
                 &mut events,
             )?
         }
-        OrchestrationCommand::ThreadSnooze { thread_id, until_ms } => {
+        OrchestrationCommand::ThreadSnooze {
+            thread_id,
+            until_ms,
+            snoozed_until,
+        } => {
             let t = thread_id.as_str();
             check_expected_seq(conn, t, expected_seq)?;
             let seq = bump_seq(conn, t, now)?;
+            let effective_until = if *until_ms > 0 {
+                *until_ms
+            } else {
+                snoozed_until
+                    .as_deref()
+                    .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                    .map(|ts| ts.as_millisecond())
+                    .unwrap_or(now + 3_600_000)
+            };
             conn.execute(
                 "UPDATE threads SET snoozed_until_ms = ?1, snoozed_at_ms = ?2, updated_at_ms = ?2 WHERE thread_id = ?3",
-                params![until_ms, now, t],
+                params![effective_until, now, t],
             )?;
             events.push(emit_event(
                 conn,
@@ -1516,7 +1556,7 @@ fn apply_client_command(
                 seq,
                 OrchestrationEventTag::ThreadSnoozed,
                 cmd_id,
-                &serde_json::json!({ "untilMs": until_ms }).to_string(),
+                &serde_json::json!({ "untilMs": effective_until, "snoozedUntil": snoozed_until }).to_string(),
                 now,
             )?);
             (t.to_owned(), seq, current_ws(conn, t), "{}".to_owned())
@@ -1576,11 +1616,37 @@ fn apply_client_command(
                 &mut events,
             )?
         }
-        OrchestrationCommand::ThreadTagSet { thread_id, tags } => {
+        OrchestrationCommand::ThreadTagSet {
+            thread_id,
+            tags,
+            tag,
+            tagged,
+        } => {
             let t = thread_id.as_str();
             check_expected_seq(conn, t, expected_seq)?;
             let seq = bump_seq(conn, t, now)?;
-            let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".to_owned());
+            let final_tags: Vec<String> = if let Some(single_tag) = tag.as_deref() {
+                let mut existing: Vec<String> = conn
+                    .query_row(
+                        "SELECT tags_json FROM threads WHERE thread_id = ?1",
+                        params![t],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                if tagged.unwrap_or(true) {
+                    if !existing.iter().any(|x| x == single_tag) {
+                        existing.push(single_tag.to_owned());
+                    }
+                } else {
+                    existing.retain(|x| x != single_tag);
+                }
+                existing
+            } else {
+                tags.clone()
+            };
+            let tags_json = serde_json::to_string(&final_tags).unwrap_or_else(|_| "[]".to_owned());
             conn.execute(
                 "UPDATE threads SET tags_json = ?1, updated_at_ms = ?2 WHERE thread_id = ?3",
                 params![tags_json, now, t],
@@ -1618,13 +1684,21 @@ fn apply_client_command(
         OrchestrationCommand::ThreadToolOverridesSet {
             thread_id,
             overrides_json,
+            tool_overrides,
         } => {
             let t = thread_id.as_str();
             check_expected_seq(conn, t, expected_seq)?;
             let seq = bump_seq(conn, t, now)?;
+            let effective_json = if let Some(val) = tool_overrides {
+                serde_json::to_string(val).unwrap_or_else(|_| "{}".to_owned())
+            } else if !overrides_json.is_empty() {
+                overrides_json.clone()
+            } else {
+                "{}".to_owned()
+            };
             conn.execute(
                 "UPDATE threads SET tool_overrides_json = ?1, updated_at_ms = ?2 WHERE thread_id = ?3",
-                params![overrides_json, now, t],
+                params![effective_json, now, t],
             )?;
             events.push(emit_event(
                 conn,
@@ -1632,12 +1706,16 @@ fn apply_client_command(
                 seq,
                 OrchestrationEventTag::ThreadToolOverridesUpdated,
                 cmd_id,
-                overrides_json,
+                &effective_json,
                 now,
             )?);
             (t.to_owned(), seq, current_ws(conn, t), "{}".to_owned())
         }
-        OrchestrationCommand::ThreadPinReorder { thread_id, order } => {
+        OrchestrationCommand::ThreadPinReorder {
+            thread_id,
+            order,
+            order_key,
+        } => {
             let t = thread_id.as_str();
             check_expected_seq(conn, t, expected_seq)?;
             let seq = bump_seq(conn, t, now)?;
@@ -1651,12 +1729,16 @@ fn apply_client_command(
                 seq,
                 OrchestrationEventTag::ThreadPinReordered,
                 cmd_id,
-                &serde_json::json!({ "order": order }).to_string(),
+                &serde_json::json!({ "order": order, "orderKey": order_key }).to_string(),
                 now,
             )?);
             (t.to_owned(), seq, current_ws(conn, t), "{}".to_owned())
         }
-        OrchestrationCommand::ThreadActiveReorder { thread_id, order } => {
+        OrchestrationCommand::ThreadActiveReorder {
+            thread_id,
+            order,
+            order_key,
+        } => {
             let t = thread_id.as_str();
             check_expected_seq(conn, t, expected_seq)?;
             let seq = bump_seq(conn, t, now)?;
@@ -1670,7 +1752,7 @@ fn apply_client_command(
                 seq,
                 OrchestrationEventTag::ThreadActiveReordered,
                 cmd_id,
-                &serde_json::json!({ "order": order }).to_string(),
+                &serde_json::json!({ "order": order, "orderKey": order_key }).to_string(),
                 now,
             )?);
             (t.to_owned(), seq, current_ws(conn, t), "{}".to_owned())
@@ -1932,13 +2014,35 @@ fn apply_client_command(
             thread_id,
             provider_id,
             model_id,
+            model_selection,
         } => {
             let t = thread_id.as_str();
             check_expected_seq(conn, t, expected_seq)?;
             let seq = bump_seq(conn, t, now)?;
+            let eff_provider = if !provider_id.is_empty() {
+                provider_id.as_str()
+            } else {
+                model_selection
+                    .as_ref()
+                    .and_then(|m| {
+                        m.get("instanceId")
+                            .or_else(|| m.get("providerInstanceId"))
+                            .or_else(|| m.get("provider"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .unwrap_or("")
+            };
+            let eff_model = if !model_id.is_empty() {
+                model_id.as_str()
+            } else {
+                model_selection
+                    .as_ref()
+                    .and_then(|m| m.get("model").and_then(serde_json::Value::as_str))
+                    .unwrap_or("")
+            };
             conn.execute(
                 "UPDATE threads SET provider_id = ?1, model_id = ?2, updated_at_ms = ?3 WHERE thread_id = ?4",
-                params![provider_id, model_id, now, t],
+                params![eff_provider, eff_model, now, t],
             )?;
             events.push(emit_event(
                 conn,
@@ -1946,7 +2050,7 @@ fn apply_client_command(
                 seq,
                 OrchestrationEventTag::ThreadModelSelectionUpdated,
                 cmd_id,
-                &serde_json::json!({ "providerId": provider_id, "modelId": model_id }).to_string(),
+                &serde_json::json!({ "providerId": eff_provider, "modelId": eff_model }).to_string(),
                 now,
             )?);
             (t.to_owned(), seq, current_ws(conn, t), "{}".to_owned())
@@ -1955,13 +2059,35 @@ fn apply_client_command(
             thread_id,
             provider_id,
             model_id,
+            model_selection,
         } => {
             let t = thread_id.as_str();
             check_expected_seq(conn, t, expected_seq)?;
             let seq = bump_seq(conn, t, now)?;
+            let eff_provider = if !provider_id.is_empty() {
+                provider_id.as_str()
+            } else {
+                model_selection
+                    .as_ref()
+                    .and_then(|m| {
+                        m.get("instanceId")
+                            .or_else(|| m.get("providerInstanceId"))
+                            .or_else(|| m.get("provider"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .unwrap_or("")
+            };
+            let eff_model = if !model_id.is_empty() {
+                model_id.as_str()
+            } else {
+                model_selection
+                    .as_ref()
+                    .and_then(|m| m.get("model").and_then(serde_json::Value::as_str))
+                    .unwrap_or("")
+            };
             conn.execute(
                 "UPDATE threads SET provider_id = ?1, model_id = ?2, updated_at_ms = ?3 WHERE thread_id = ?4",
-                params![provider_id, model_id, now, t],
+                params![eff_provider, eff_model, now, t],
             )?;
             events.push(emit_event(
                 conn,
@@ -1969,7 +2095,7 @@ fn apply_client_command(
                 seq,
                 OrchestrationEventTag::ThreadProviderSwitched,
                 cmd_id,
-                &serde_json::json!({ "providerId": provider_id, "modelId": model_id }).to_string(),
+                &serde_json::json!({ "providerId": eff_provider, "modelId": eff_model }).to_string(),
                 now,
             )?);
             (t.to_owned(), seq, current_ws(conn, t), "{}".to_owned())
@@ -2108,9 +2234,9 @@ fn apply_client_command(
             let child_title = title
                 .clone()
                 .unwrap_or_else(|| if *is_side_chat { format!("/btw {p_title}") } else { format!("{p_title} (fork)") });
-            conn.execute(
-                "INSERT INTO threads (thread_id, parent_thread_id, forked_from_run, role, title, status, work_state, runtime_mode, interaction_mode, provider_id, workspace_path, last_seq, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'idle', 'idle', ?6, ?7, ?8, ?9, 1, ?10, ?10)",
+                conn.execute(
+                "INSERT INTO threads (thread_id, project_id, parent_thread_id, forked_from_run, role, title, status, work_state, runtime_mode, interaction_mode, provider_id, workspace_path, last_seq, created_at_ms, updated_at_ms)
+                 VALUES (?1, COALESCE((SELECT project_id FROM threads WHERE thread_id = ?2), 'default'), ?2, ?3, ?4, ?5, 'idle', 'idle', ?6, ?7, ?8, ?9, 1, ?10, ?10)",
                 params![
                     child_id,
                     src,
@@ -2124,6 +2250,58 @@ fn apply_client_command(
                     now
                 ],
             )?;
+            // For branched threads (non-side-chat), copy parent conversation turns (up to
+            // `from_run_id` if specified) so the branch opens with full history instead of empty.
+            if !*is_side_chat {
+                let cutoff_ordinal: Option<i64> = if let Some(fr) = from_run_id {
+                    conn.query_row(
+                        "SELECT ordinal FROM turns WHERE thread_id = ?1 AND turn_id = ?2 LIMIT 1",
+                        params![src, fr.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                } else {
+                    None
+                };
+                let mut parent_turns = Vec::new();
+                {
+                    let mut stmt = conn.prepare(
+                        "SELECT ordinal, role, dispatch_mode, status, prompt_text, output_text, queue_order, created_at_ms, updated_at_ms, completed_at_ms
+                         FROM turns
+                         WHERE thread_id = ?1
+                         ORDER BY ordinal ASC",
+                    )?;
+                    let rows = stmt.query_map(params![src], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, i64>(8)?,
+                            r.get::<_, i64>(9)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let rec = row?;
+                        if cutoff_ordinal.is_some_and(|cut| rec.0 > cut) {
+                            break;
+                        }
+                        parent_turns.push(rec);
+                    }
+                }
+                for (ord, role_s, dmode, st, prompt_s, output_s, qord, c_ms, u_ms, comp_ms) in parent_turns {
+                    let copied_turn_id = format!("trn_{}", Uuid::new_v4().simple());
+                    conn.execute(
+                        "INSERT INTO turns (turn_id, thread_id, run_id, ordinal, role, dispatch_mode, status, prompt_text, output_text, queue_order, created_at_ms, updated_at_ms, completed_at_ms)
+                         VALUES (?1, ?2, ?1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        params![copied_turn_id, child_id, ord, role_s, dmode, st, prompt_s, output_s, qord, c_ms, u_ms, comp_ms],
+                    )?;
+                }
+            }
             let seq = bump_seq(conn, src, now)?;
             if *is_side_chat {
                 let sc_id = format!("sch_{}", Uuid::new_v4().simple());
@@ -2401,6 +2579,7 @@ fn apply_client_command(
             thread_id,
             turn_id,
             queue_order,
+            before_run_id,
         } => {
             let t = thread_id.as_str();
             conn.execute(
@@ -2408,7 +2587,7 @@ fn apply_client_command(
                 params![queue_order, now, turn_id.as_str(), t],
             )?;
             let seq = bump_seq(conn, t, now)?;
-            events.push(emit_event(conn, t, seq, OrchestrationEventTag::RunUpdated, cmd_id, &serde_json::json!({ "turnId": turn_id, "queueOrder": queue_order }).to_string(), now)?);
+            events.push(emit_event(conn, t, seq, OrchestrationEventTag::RunUpdated, cmd_id, &serde_json::json!({ "turnId": turn_id, "queueOrder": queue_order, "beforeRunId": before_run_id }).to_string(), now)?);
             (t.to_owned(), seq, current_ws(conn, t), "{}".to_owned())
         }
         OrchestrationCommand::QueuedRunCancel { thread_id, turn_id } => {
@@ -2474,16 +2653,18 @@ fn apply_client_command(
             thread_id,
             run_id,
             detail,
+            phase,
         } => {
             let t = thread_id.as_str();
             let seq = bump_seq(conn, t, now)?;
-            events.push(emit_event(conn, t, seq, OrchestrationEventTag::RunAttemptUpdated, cmd_id, &serde_json::json!({ "runId": run_id, "detail": detail }).to_string(), now)?);
+            events.push(emit_event(conn, t, seq, OrchestrationEventTag::RunAttemptUpdated, cmd_id, &serde_json::json!({ "runId": run_id, "detail": detail, "phase": phase }).to_string(), now)?);
             (t.to_owned(), seq, current_ws(conn, t), "{}".to_owned())
         }
         OrchestrationCommand::PreparedRunFail {
             thread_id,
             run_id,
             error,
+            failure,
         } => {
             let t = thread_id.as_str();
             conn.execute(
@@ -2491,7 +2672,7 @@ fn apply_client_command(
                 params![now, t],
             )?;
             let seq = bump_seq(conn, t, now)?;
-            events.push(emit_event(conn, t, seq, OrchestrationEventTag::RunAttemptUpdated, cmd_id, &serde_json::json!({ "runId": run_id, "error": error }).to_string(), now)?);
+            events.push(emit_event(conn, t, seq, OrchestrationEventTag::RunAttemptUpdated, cmd_id, &serde_json::json!({ "runId": run_id, "error": error, "failure": failure }).to_string(), now)?);
             (t.to_owned(), seq, WorkState::Idle, "{}".to_owned())
         }
         OrchestrationCommand::NotificationDeliveryAccept {

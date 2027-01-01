@@ -19,6 +19,8 @@ pub mod projections;
 pub mod schema;
 pub mod service;
 pub mod text_gen;
+pub mod transcript;
+pub mod turn_runner;
 pub mod voice;
 
 pub use commands::{
@@ -39,6 +41,16 @@ pub use projections::{
 pub use schema::{ORCHESTRATION_SCHEMA_SQL, init_schema};
 pub use service::OrchestrationService;
 pub use text_gen::TextGenerator;
+pub use transcript::{
+    OPENING_TAIL_LIMIT, TranscriptFrame, TranscriptOpeningTail, TranscriptPart,
+    apply_transcript_frame, encode_transcript_frame, opening_tail, opening_tail_with_limit,
+};
+pub use turn_runner::{
+    ApprovalDecision, DEFAULT_IDLE_TIMEOUT, DEFAULT_STARTUP_TIMEOUT, DurableTurnRequest,
+    DurableTurnRunner, ExtractedChunk, PooledTurnStream, TurnCommandSpec, append_extracted_chunk,
+    build_canonical_shell_snapshot, build_canonical_thread_projection, extract_text_from_line,
+    publish_live_snapshots,
+};
 pub use voice::{clean_transcript, is_attachment_placeholder};
 
 #[cfg(test)]
@@ -87,8 +99,11 @@ mod tests {
     async fn command_idempotency_cas_conflict_and_realtime_publish() {
         let (_, hub, svc) = setup().await;
         let tid = ThreadId::from("thr_orch_1");
-        let shell_sub = hub.subscribe("shell", None, None);
-        let thread_sub = hub.subscribe("thread:thr_orch_1", None, None);
+        let shell_sub = hub.subscribe_topic(&falq_types::StreamTopic::OrchestrationShell, None, None);
+        let thread_topic = falq_types::StreamTopic::OrchestrationThread {
+            thread_id: "thr_orch_1".to_owned(),
+        };
+        let thread_sub = hub.subscribe_topic(&thread_topic, None, None);
 
         let cmd_id = CommandId::from("cmd_create_1");
         let env = OrchestrationCommandEnvelope {
@@ -137,8 +152,12 @@ mod tests {
         assert!(err.is_err());
 
         // Hub received live frames on both shell and thread:<id>.
-        let after_shell = hub.subscribe("shell", Some(&shell_sub.epoch), Some(0));
-        let after_thread = hub.subscribe("thread:thr_orch_1", Some(&thread_sub.epoch), Some(0));
+        let after_shell = hub.subscribe_topic(
+            &falq_types::StreamTopic::OrchestrationShell,
+            Some(&shell_sub.epoch),
+            Some(0),
+        );
+        let after_thread = hub.subscribe_topic(&thread_topic, Some(&thread_sub.epoch), Some(0));
         assert!(!after_shell.replay.is_empty());
         assert!(!after_thread.replay.is_empty());
 

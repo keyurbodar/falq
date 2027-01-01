@@ -10,6 +10,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use falq_types::DomainError;
+use falq_wire::protocol::{ClientMsg, ServerMsg, WireRpcError};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use sonic_rs::JsonValueTrait;
@@ -17,10 +18,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use yawc::{CompressionLevel, Frame, HttpWebSocket, IncomingUpgrade, OpCode, Options};
 
-use crate::{
-    EventFrame, FALQ_SOCKET_PROTOCOL, Hub, MAX_WS_MESSAGE_BYTES, RecoveryStatus,
-    encode_packed_frame,
-};
+use crate::reactive::{OrderedLanePool, ProgressIo, ordered_lane_key};
+use crate::{FALQ_SOCKET_PROTOCOL, Hub, MAX_WS_MESSAGE_BYTES, RecoveryStatus};
 
 /// Callback type for dispatching JSON-RPC 2.0 requests received over `/ws`.
 pub type WsRpcDispatchFn = Arc<
@@ -119,7 +118,7 @@ pub async fn ws_upgrade_with_rpc(
         });
 
     let options = Options::default()
-        .with_compression_level(CompressionLevel::fast())
+        .with_compression_level(CompressionLevel::none())
         .with_max_payload_read(MAX_WS_MESSAGE_BYTES);
 
     let Ok((mut response, upgrade_fut)) = ws.upgrade(options) else {
@@ -148,36 +147,33 @@ pub async fn ws_upgrade_with_rpc(
 async fn handle_ws_connection(
     mut socket: HttpWebSocket,
     hub: Arc<Hub>,
-    use_pack: bool,
+    _use_pack: bool,
     rpc_dispatch: Option<WsRpcDispatchFn>,
 ) -> Result<(), yawc::WebSocketError> {
-    let (out_tx, mut out_rx) = mpsc::channel::<EventFrame>(256);
     let (raw_tx, mut raw_rx) = mpsc::channel::<String>(256);
     let mut forwarders: HashMap<String, JoinHandle<()>> = HashMap::new();
-    // Server heartbeat (T3 socketHeartbeat.ts parity): 25s Ping + 10s Pong timeout.
-    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(25));
+    let mut lanes = OrderedLanePool::default();
+    let mut progress = ProgressIo::new();
+    // Background-tab-safe server heartbeat: 60s Ping + 180s ProgressIo stall timeout
+    // so throttled background browser tabs never disconnect on tab switch.
+    let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(60));
     ping_interval.tick().await;
     let mut awaiting_pong = false;
 
     loop {
         tokio::select! {
             _ = ping_interval.tick() => {
-                if awaiting_pong {
+                if awaiting_pong && progress.is_stalled(std::time::Duration::from_secs(180)) {
                     break;
                 }
                 awaiting_pong = true;
                 socket.send(Frame::ping(bytes::Bytes::from_static(b"falq"))).await?;
             }
-            maybe_out = out_rx.recv() => {
-                let Some(ev) = maybe_out else {
-                    break;
-                };
-                send_event_frame(&mut socket, &ev, use_pack).await?;
-            }
             maybe_raw = raw_rx.recv() => {
                 let Some(text) = maybe_raw else {
                     break;
                 };
+                progress.record_tx(text.len());
                 socket.send(Frame::text(text)).await?;
             }
             maybe_in = socket.next() => {
@@ -187,399 +183,324 @@ async fn handle_ws_connection(
                 match frame.opcode() {
                     OpCode::Text => {
                         awaiting_pong = false;
+                        progress.record_rx(frame.payload().len());
                         handle_client_text(
                             frame.payload(),
                             &mut socket,
                             &hub,
-                            use_pack,
-                            &out_tx,
                             &raw_tx,
                             &mut forwarders,
+                            &mut lanes,
                             rpc_dispatch.as_ref(),
                         ).await?;
                     }
                     OpCode::Pong => {
                         awaiting_pong = false;
+                        progress.record_rx(1);
                     }
                     OpCode::Ping => {
                         awaiting_pong = false;
+                        progress.record_rx(frame.payload().len());
                         socket.send(Frame::pong(frame.into_payload())).await?;
                     }
-                    OpCode::Binary | OpCode::Continuation => {}
+                    OpCode::Binary | OpCode::Continuation => {
+                        progress.record_rx(frame.payload().len());
+                    }
                     OpCode::Close => break,
                 }
             }
         }
     }
 
+    lanes.clear();
     for (_, handle) in forwarders {
         handle.abort();
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_client_text(
     payload: &[u8],
     socket: &mut HttpWebSocket,
     hub: &Arc<Hub>,
-    use_pack: bool,
-    out_tx: &mpsc::Sender<EventFrame>,
     raw_tx: &mpsc::Sender<String>,
     forwarders: &mut HashMap<String, JoinHandle<()>>,
+    lanes: &mut OrderedLanePool,
     rpc_dispatch: Option<&WsRpcDispatchFn>,
 ) -> Result<(), yawc::WebSocketError> {
-    let Ok(req) = sonic_rs::from_slice::<sonic_rs::Value>(payload) else {
-        return Ok(());
+    let msg: ClientMsg = match serde_json::from_slice(payload) {
+        Ok(msg) => msg,
+        Err(err) => {
+            let err_id = sonic_rs::from_slice::<sonic_rs::Value>(payload)
+                .ok()
+                .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_owned))
+                .unwrap_or_default();
+            send_server_msg(
+                socket,
+                &ServerMsg::Error {
+                    id: err_id,
+                    error: WireRpcError::server(
+                        "invalid_request",
+                        format!("invalid falq frame: {err}"),
+                    ),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
     };
+    handle_falq_msg(msg, socket, hub, raw_tx, forwarders, lanes, rpc_dispatch).await
+}
 
-    // Dual-protocol support: Effect v4 `effect/rpc` JSON wire protocol (used by `@falq/client-runtime`)
-    // alongside canonical `falq.v1` JSON-RPC 2.0.
-    if let Some(tag) = req.get("_tag").and_then(|v| v.as_str()) {
-        return handle_effect_rpc_frame(tag, payload, socket, hub, raw_tx, forwarders, rpc_dispatch)
-            .await;
+async fn send_server_msg(
+    socket: &mut HttpWebSocket,
+    msg: &ServerMsg,
+) -> Result<(), yawc::WebSocketError> {
+    if let Ok(raw) = serde_json::to_string(msg) {
+        socket.send(Frame::text(raw)).await?;
     }
-
-    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let id = req.get("id");
-
-    match method {
-        "subscribe" => {
-            let params = req.get("params");
-            let channel = params
-                .and_then(|p| p.get("channel"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("app:events")
-                .to_owned();
-            let ep = params.and_then(|p| p.get("epoch")).and_then(|v| v.as_str());
-            let off = params.and_then(|p| p.get("offset")).and_then(|v| v.as_u64());
-
-            let sub = hub.subscribe(&channel, ep, off);
-
-            // Send JSON-RPC ack first.
-            let ack = sonic_rs::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "channel": channel,
-                    "epoch": sub.epoch,
-                    "offset": sub.latest_offset,
-                    "recovered": sub.recovered,
-                    "replayed": sub.replay.len()
-                }
-            });
-            if let Ok(raw) = sonic_rs::to_string(&ack) {
-                socket.send(Frame::text(raw)).await?;
-            }
-
-            // Replay missed frames or emit epoch_reset / history_gap / synchronized.
-            match sub.status {
-                RecoveryStatus::Fresh | RecoveryStatus::Recovered => {
-                    for missed in &sub.replay {
-                        send_event_frame(socket, missed, use_pack).await?;
-                    }
-                    let sync_frame = EventFrame {
-                        channel: channel.clone(),
-                        epoch: sub.epoch.clone(),
-                        offset: sub.latest_offset,
-                        event: "synchronized".to_owned(),
-                        data: bytes::Bytes::from_static(b"{}"),
-                    };
-                    send_event_frame(socket, &sync_frame, use_pack).await?;
-                }
-                RecoveryStatus::EpochReset => {
-                    let reset_frame = EventFrame {
-                        channel: channel.clone(),
-                        epoch: sub.epoch.clone(),
-                        offset: 0,
-                        event: "epoch_reset".to_owned(),
-                        data: bytes::Bytes::from_static(b"{}"),
-                    };
-                    send_event_frame(socket, &reset_frame, use_pack).await?;
-                }
-                RecoveryStatus::HistoryGap => {
-                    let gap_frame = EventFrame {
-                        channel: channel.clone(),
-                        epoch: sub.epoch.clone(),
-                        offset: 0,
-                        event: "history_gap".to_owned(),
-                        data: bytes::Bytes::from_static(b"{}"),
-                    };
-                    send_event_frame(socket, &gap_frame, use_pack).await?;
-                }
-            }
-
-            // Spawn live broadcast forwarder for this channel (replacing any existing subscription).
-            if let Some(prev) = forwarders.remove(&channel) {
-                prev.abort();
-            }
-            let mut rx = sub.rx;
-            let tx = out_tx.clone();
-            let ch_name = channel.clone();
-            let ep_name = sub.epoch.clone();
-            forwarders.insert(
-                channel,
-                tokio::spawn(async move {
-                    loop {
-                        match rx.recv().await {
-                            Ok(ev) => {
-                                // Non-blocking LiveStreamBudget backpressure: a stalled slow client
-                                // gets a clean `history_gap` instead of stalling broadcast fan-out.
-                                match tx.try_send(ev) {
-                                    Ok(()) => {}
-                                    Err(mpsc::error::TrySendError::Full(_)) => {
-                                        let gap = EventFrame {
-                                            channel: ch_name.clone(),
-                                            epoch: ep_name.clone(),
-                                            offset: 0,
-                                            event: "history_gap".to_owned(),
-                                            data: bytes::Bytes::from_static(b"{}"),
-                                        };
-                                        let _ = tx.try_send(gap);
-                                    }
-                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                let gap = EventFrame {
-                                    channel: ch_name.clone(),
-                                    epoch: ep_name.clone(),
-                                    offset: 0,
-                                    event: "history_gap".to_owned(),
-                                    data: bytes::Bytes::from_static(b"{}"),
-                                };
-                                let _ = tx.try_send(gap);
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                }),
-            );
-        }
-        "unsubscribe" => {
-            if let Some(ch) = req
-                .get("params")
-                .and_then(|p| p.get("channel"))
-                .and_then(|v| v.as_str())
-                && let Some(handle) = forwarders.remove(ch)
-            {
-                handle.abort();
-            }
-            let ack = sonic_rs::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "ok": true }
-            });
-            if let Ok(raw) = sonic_rs::to_string(&ack) {
-                socket.send(Frame::text(raw)).await?;
-            }
-        }
-        "ping" => {
-            let pong = sonic_rs::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "pong": true }
-            });
-            if let Ok(raw) = sonic_rs::to_string(&pong) {
-                socket.send(Frame::text(raw)).await?;
-            }
-        }
-        _ => {
-            if let Some(dispatch) = rpc_dispatch
-                && !method.is_empty()
-            {
-                let parsed_req: serde_json::Value =
-                    serde_json::from_slice(payload).unwrap_or(serde_json::Value::Null);
-                let rpc_id = parsed_req.get("id").cloned();
-                let rpc_params = parsed_req
-                    .get("params")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
-                let response_json = match dispatch(method.to_owned(), rpc_params).await {
-                    Ok(result) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": rpc_id,
-                        "result": result,
-                    }),
-                    Err(err) => serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": rpc_id,
-                        "error": err.to_wire_body(None),
-                    }),
-                };
-                if let Ok(raw) = serde_json::to_string(&response_json) {
-                    socket.send(Frame::text(raw)).await?;
-                }
-            }
-        }
-    }
-
     Ok(())
 }
 
-async fn handle_effect_rpc_frame(
-    tag: &str,
-    payload: &[u8],
+async fn handle_falq_msg(
+    msg: ClientMsg,
     socket: &mut HttpWebSocket,
     hub: &Arc<Hub>,
     raw_tx: &mpsc::Sender<String>,
     forwarders: &mut HashMap<String, JoinHandle<()>>,
+    lanes: &mut OrderedLanePool,
     rpc_dispatch: Option<&WsRpcDispatchFn>,
 ) -> Result<(), yawc::WebSocketError> {
-    match tag {
-        "Ping" => {
-            socket.send(Frame::text(r#"{"_tag":"Pong"}"#)).await?;
+    match msg {
+        ClientMsg::Ping => {
+            send_server_msg(socket, &ServerMsg::Pong).await?;
         }
-        "Ack" | "Eof" => {}
-        "Interrupt" => {
-            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(payload)
-                && let Some(req_id) = parsed.get("requestId")
-            {
-                let key = format!("effect:{req_id}");
-                if let Some(handle) = forwarders.remove(&key) {
-                    handle.abort();
-                }
+        ClientMsg::Unsubscribe { id } => {
+            let key = format!("falq:{id}");
+            if let Some(handle) = forwarders.remove(&key) {
+                handle.abort();
             }
         }
-        "Request" => {
-            let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        ClientMsg::Call { id, method, params } => {
+            let Some(dispatch) = rpc_dispatch else {
+                send_server_msg(
+                    socket,
+                    &ServerMsg::Error {
+                        id,
+                        error: WireRpcError::server("unavailable", "rpc dispatcher unavailable"),
+                    },
+                )
+                .await?;
                 return Ok(());
             };
-            let req_id = parsed.get("id").cloned().unwrap_or(serde_json::Value::Null);
-            let rpc_tag = parsed
-                .get("tag")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let rpc_payload = parsed
-                .get("payload")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
 
-            let is_stream = falq_wire::generated::is_ws_stream(&rpc_tag);
-            tracing::info!(rpc_tag = %rpc_tag, is_stream, "ws effect-rpc request");
-
-            let Some(dispatch) = rpc_dispatch else {
-                let fail = serde_json::json!({
-                    "_tag": "Exit",
-                    "requestId": req_id,
-                    "exit": {
-                        "_tag": "Failure",
-                        "cause": [{ "_tag": "Fail", "error": { "_tag": "ServerRpcError", "code": "unavailable", "message": "rpc dispatcher unavailable" } }]
+            let dispatch_fn = Arc::clone(dispatch);
+            let tx = raw_tx.clone();
+            if let Some(lane_key) = ordered_lane_key(&method, &params) {
+                let id_err = id.clone();
+                let enqueued = lanes.try_enqueue(&lane_key, async move {
+                    let reply = match dispatch_fn(method, params).await {
+                        Ok(value) => ServerMsg::Reply { id, value },
+                        Err(err) => ServerMsg::Error {
+                            id,
+                            error: err.into(),
+                        },
+                    };
+                    if let Ok(raw) = serde_json::to_string(&reply) {
+                        let _ = tx.send(raw).await;
                     }
                 });
-                if let Ok(raw) = serde_json::to_string(&fail) {
-                    socket.send(Frame::text(raw)).await?;
+                if !enqueued {
+                    send_server_msg(
+                        socket,
+                        &ServerMsg::Error {
+                            id: id_err,
+                            error: WireRpcError::server(
+                                "overloaded",
+                                format!("ordered lane '{lane_key}' queue full"),
+                            ),
+                        },
+                    )
+                    .await?;
                 }
                 return Ok(());
-            };
+            }
 
-            // Spawn each Effect v4 RPC request concurrently on Tokio so slow RPCs never
-            // block Ping/Pong or other requests on this WebSocket; Interrupt aborts cleanly.
-            let dispatch_fn = Arc::clone(dispatch);
-            let hub_clone = Arc::clone(hub);
-            let tx = raw_tx.clone();
-            let rid = req_id.clone();
-            let key = format!("effect:{req_id}");
+            let key = format!("falq:{id}");
             if let Some(prev) = forwarders.remove(&key) {
                 prev.abort();
             }
-            let stream_channel = if rpc_tag == "terminal.attach" {
-                let tid = rpc_payload
-                    .get("threadId")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let term_id = rpc_payload
-                    .get("terminalId")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                format!("terminal:{tid}:{term_id}")
-            } else {
-                format!("rpc:{rpc_tag}")
-            };
             forwarders.insert(
                 key,
                 tokio::spawn(async move {
-                    match dispatch_fn(rpc_tag.clone(), rpc_payload).await {
-                        Ok(value) => {
-                            if is_stream {
-                                let maybe_values = match value {
-                                    serde_json::Value::Array(arr) if arr.is_empty() => None,
-                                    serde_json::Value::Array(arr) => Some(arr),
-                                    serde_json::Value::Null
-                                    | serde_json::Value::Bool(_)
-                                    | serde_json::Value::Number(_)
-                                    | serde_json::Value::String(_)
-                                    | serde_json::Value::Object(_) => Some(vec![value]),
-                                };
-                                if let Some(values) = maybe_values {
-                                    let chunk = serde_json::json!({
-                                        "_tag": "Chunk",
-                                        "requestId": rid,
-                                        "values": values,
-                                    });
-                                    if let Ok(raw) = serde_json::to_string(&chunk)
+                    let reply = match dispatch_fn(method, params).await {
+                        Ok(value) => ServerMsg::Reply { id, value },
+                        Err(err) => ServerMsg::Error {
+                            id,
+                            error: err.into(),
+                        },
+                    };
+                    if let Ok(raw) = serde_json::to_string(&reply) {
+                        let _ = tx.send(raw).await;
+                    }
+                }),
+            );
+        }
+        ClientMsg::Subscribe {
+            id,
+            method,
+            params,
+            epoch,
+            offset,
+        } => {
+            let Some(dispatch) = rpc_dispatch else {
+                send_server_msg(
+                    socket,
+                    &ServerMsg::Error {
+                        id,
+                        error: WireRpcError::server("unavailable", "rpc dispatcher unavailable"),
+                    },
+                )
+                .await?;
+                return Ok(());
+            };
+
+            let topic = falq_types::StreamTopic::from_ws_request(&method, |k| {
+                params.get(k).and_then(serde_json::Value::as_str)
+            });
+            // Subscribe BEFORE calling initial snapshot dispatch so no live events
+            // published during the snapshot fetch can be missed.
+            let sub_info = topic
+                .as_ref()
+                .map(|t| (t.clone(), hub.subscribe_topic(t, epoch.as_deref(), offset)));
+
+            tracing::info!(method = %method, has_topic = sub_info.is_some(), "ws falq subscribe");
+
+            let dispatch_fn = Arc::clone(dispatch);
+            let tx = raw_tx.clone();
+            let key = format!("falq:{id}");
+            if let Some(prev) = forwarders.remove(&key) {
+                prev.abort();
+            }
+            forwarders.insert(
+                key,
+                tokio::spawn(async move {
+                    // If the client supplied a valid (epoch, offset) cursor that recovered
+                    // within the ring buffer, replay missed frames cleanly instead of resending
+                    // a full snapshot.
+                    let replayed_only = match &sub_info {
+                        Some((_, sub)) if sub.status == RecoveryStatus::Recovered => {
+                            for missed in &sub.replay {
+                                if let Ok(value) =
+                                    serde_json::from_slice::<serde_json::Value>(&missed.data)
+                                {
+                                    let ev_msg = ServerMsg::Event {
+                                        id: id.clone(),
+                                        value,
+                                        epoch: Some(missed.epoch.clone()),
+                                        offset: Some(missed.offset),
+                                    };
+                                    if let Ok(raw) = serde_json::to_string(&ev_msg)
                                         && tx.send(raw).await.is_err()
                                     {
                                         return;
                                     }
                                 }
-                                let sub = hub_clone.subscribe(&stream_channel, None, None);
-                                let mut rx = sub.rx;
-                                while let Ok(ev) = rx.recv().await {
-                                    if let Ok(mut val) =
-                                        serde_json::from_slice::<serde_json::Value>(&ev.data)
-                                    {
-                                        // Normalize TerminalStreamEvent (`kind` -> `type`) for Effect TerminalAttachStreamEvent.
-                                        if rpc_tag == "terminal.attach"
-                                            && let Some(obj) = val.as_object_mut()
-                                            && obj.get("type").is_none()
-                                        {
-                                            let ev_type = obj
-                                                .remove("kind")
-                                                .unwrap_or_else(|| serde_json::json!(ev.event));
-                                            obj.insert("type".to_owned(), ev_type);
-                                        }
-                                        let live_chunk = serde_json::json!({
-                                            "_tag": "Chunk",
-                                            "requestId": rid,
-                                            "values": [val],
-                                        });
-                                        if let Ok(raw) = serde_json::to_string(&live_chunk)
-                                            && tx.send(raw).await.is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                }
-                            } else {
-                                let exit = serde_json::json!({
-                                    "_tag": "Exit",
-                                    "requestId": rid,
-                                    "exit": {
-                                        "_tag": "Success",
-                                        "value": value,
-                                    }
-                                });
-                                if let Ok(raw) = serde_json::to_string(&exit) {
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+
+                    if !replayed_only {
+                        let initial_value = match dispatch_fn(method, params).await {
+                            Ok(value) => value,
+                            Err(err) => {
+                                let err_msg = ServerMsg::Error {
+                                    id,
+                                    error: err.into(),
+                                };
+                                if let Ok(raw) = serde_json::to_string(&err_msg) {
                                     let _ = tx.send(raw).await;
+                                }
+                                return;
+                            }
+                        };
+
+                        let initial_values = match initial_value {
+                            serde_json::Value::Array(arr) => arr,
+                            serde_json::Value::Null
+                            | serde_json::Value::Bool(_)
+                            | serde_json::Value::Number(_)
+                            | serde_json::Value::String(_)
+                            | serde_json::Value::Object(_) => vec![initial_value],
+                        };
+
+                        let (sub_epoch, sub_offset) = match &sub_info {
+                            Some((_, sub)) => (Some(sub.epoch.clone()), Some(sub.latest_offset)),
+                            None => (None, None),
+                        };
+
+                        for value in initial_values {
+                            let ev_msg = ServerMsg::Event {
+                                id: id.clone(),
+                                value,
+                                epoch: sub_epoch.clone(),
+                                offset: sub_offset,
+                            };
+                            if let Ok(raw) = serde_json::to_string(&ev_msg)
+                                && tx.send(raw).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+
+                    match sub_info {
+                        Some((_topic, sub)) => {
+                            let mut rx = sub.rx;
+                            let id_json = sonic_rs::to_string(&id).unwrap_or_else(|_| "\"\"".to_owned());
+                            loop {
+                                let ev = match rx.recv().await {
+                                    Ok(ev) => ev,
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                        tracing::debug!(
+                                            %id,
+                                            skipped,
+                                            "ws live stream lagged; continuing without dropping subscription"
+                                        );
+                                        continue;
+                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                };
+                                // Zero-parse passthrough: `ev.data` is already valid JSON bytes from
+                                // `Hub::publish_topic`. Embedding it directly avoids parsing into
+                                // `serde_json::Value` `BTreeMap` and re-serializing on every frame.
+                                let Ok(value_raw) = std::str::from_utf8(&ev.data) else {
+                                    continue;
+                                };
+                                let epoch_json =
+                                    sonic_rs::to_string(&ev.epoch).unwrap_or_else(|_| "\"\"".to_owned());
+                                let mut raw = String::with_capacity(
+                                    value_raw.len() + id_json.len() + epoch_json.len() + 64,
+                                );
+                                raw.push_str("{\"op\":\"event\",\"id\":");
+                                raw.push_str(&id_json);
+                                raw.push_str(",\"value\":");
+                                raw.push_str(value_raw);
+                                raw.push_str(",\"epoch\":");
+                                raw.push_str(&epoch_json);
+                                raw.push_str(",\"offset\":");
+                                raw.push_str(&ev.offset.to_string());
+                                raw.push('}');
+                                if tx.send(raw).await.is_err() {
+                                    break;
                                 }
                             }
                         }
-                        Err(err) => {
-                            let tagged_err = falq_wire::errors::tagged_error_json(&rpc_tag, &err);
-                            let exit = serde_json::json!({
-                                "_tag": "Exit",
-                                "requestId": rid,
-                                "exit": {
-                                    "_tag": "Failure",
-                                    "cause": [{
-                                        "_tag": "Fail",
-                                        "error": tagged_err,
-                                    }]
-                                }
-                            });
-                            if let Ok(raw) = serde_json::to_string(&exit) {
+                        None => {
+                            let end_msg = ServerMsg::End { id };
+                            if let Ok(raw) = serde_json::to_string(&end_msg) {
                                 let _ = tx.send(raw).await;
                             }
                         }
@@ -587,34 +508,8 @@ async fn handle_effect_rpc_frame(
                 }),
             );
         }
-        _ => {}
     }
     Ok(())
-}
-
-async fn send_event_frame(
-    socket: &mut HttpWebSocket,
-    frame: &EventFrame,
-    use_pack: bool,
-) -> Result<(), yawc::WebSocketError> {
-    if use_pack {
-        let packed = encode_packed_frame(frame);
-        socket.send(Frame::binary(packed)).await
-    } else {
-        let data_val: sonic_rs::Value =
-            sonic_rs::from_slice(&frame.data).unwrap_or_else(|_| sonic_rs::json!({}));
-        let envelope = sonic_rs::json!({
-            "channel": frame.channel,
-            "epoch": frame.epoch,
-            "offset": frame.offset,
-            "event": frame.event,
-            "data": data_val
-        });
-        if let Ok(raw) = sonic_rs::to_string(&envelope) {
-            socket.send(Frame::text(raw)).await?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -623,10 +518,10 @@ mod tests {
     use axum::Router;
     use axum::routing::get;
     use futures_util::{SinkExt, StreamExt};
-    use yawc::{Frame, OpCode, WebSocket};
+    use yawc::{Frame, WebSocket};
 
     use super::*;
-    use crate::{apply_snapshot_delta, compute_snapshot_delta, decode_packed_frame};
+    use crate::{apply_snapshot_delta, compute_snapshot_delta};
 
     #[test]
     fn origin_guard_and_fdelta_snapshot_roundtrip() {
@@ -651,11 +546,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_yawc_ws_upgrade_pack_and_epoch_recovery() {
+    async fn live_yawc_ws_epoch_offset_reconnect_replay() {
         let hub = Hub::new();
-        let app = Router::new()
-            .route("/ws", get(ws_upgrade_handler))
-            .with_state(Arc::clone(&hub));
+        let dispatch: WsRpcDispatchFn = Arc::new(|_method, _params| {
+            Box::pin(async move { Ok(serde_json::json!({ "kind": "snapshot" })) })
+        });
+        let h_state = Arc::clone(&hub);
+        let d_state = Arc::clone(&dispatch);
+        let app = Router::new().route(
+            "/ws",
+            get(
+                move |ws: IncomingUpgrade, headers: HeaderMap, Query(query): Query<WsQuery>| {
+                    let h = Arc::clone(&h_state);
+                    let d = Arc::clone(&d_state);
+                    async move { ws_upgrade_with_rpc(ws, headers, query, h, Some(d)).await }
+                },
+            ),
+        );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -663,59 +570,278 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        // 1. Connect with ?encoding=pack over real loopback TCP via yawc client!
-        let url: url::Url = format!("ws://{addr}/ws?encoding=pack").parse().unwrap();
-        let mut client = WebSocket::connect(url).await.unwrap();
+        let url: url::Url = format!("ws://{addr}/ws").parse().unwrap();
+        let mut client = WebSocket::connect(url.clone()).await.unwrap();
 
-        let sub_req = r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"channel":"thread:live"}}"#;
-        client.send(Frame::text(sub_req)).await.unwrap();
+        let sub1 = serde_json::to_string(&ClientMsg::Subscribe {
+            id: "s1".to_owned(),
+            method: "subscribeServerConfig".to_owned(),
+            params: serde_json::json!({}),
+            epoch: None,
+            offset: None,
+        })
+        .unwrap();
+        client.send(Frame::text(sub1)).await.unwrap();
+        let init: ServerMsg = serde_json::from_slice(client.next().await.unwrap().payload()).unwrap();
+        let ServerMsg::Event {
+            epoch: Some(epoch), ..
+        } = init
+        else {
+            unreachable!("expected initial event with epoch");
+        };
 
-        // First frame: JSON-RPC subscribe ack.
-        let ack_frame = client.next().await.unwrap();
-        assert_eq!(ack_frame.opcode(), OpCode::Text);
-        let ack_json: sonic_rs::Value = sonic_rs::from_slice(ack_frame.payload()).unwrap();
-        let epoch = ack_json["result"]["epoch"].as_str().unwrap().to_owned();
-
-        // Second frame: FPK\x01 binary "synchronized".
-        let sync_frame = client.next().await.unwrap();
-        assert_eq!(sync_frame.opcode(), OpCode::Binary);
-        let decoded_sync = decode_packed_frame(sync_frame.payload()).unwrap();
-        assert_eq!(decoded_sync.event, "synchronized");
-
-        // Publish live event -> delivered instantaneously as FPK\x01 binary frame!
         let (_, off1) = hub
-            .publish("thread:live", "turn.delta", &sonic_rs::json!({"text": "fast"}))
+            .publish_topic(
+                &falq_types::StreamTopic::ServerConfig,
+                "update",
+                &serde_json::json!({ "step": 1 }),
+            )
             .unwrap();
-        let live_frame = client.next().await.unwrap();
-        assert_eq!(live_frame.opcode(), OpCode::Binary);
-        let decoded_live = decode_packed_frame(live_frame.payload()).unwrap();
-        assert_eq!(decoded_live.offset, off1);
-        assert_eq!(decoded_live.event, "turn.delta");
+        let live1: ServerMsg = serde_json::from_slice(client.next().await.unwrap().payload()).unwrap();
+        assert_eq!(
+            live1,
+            ServerMsg::Event {
+                id: "s1".to_owned(),
+                value: serde_json::json!({ "step": 1 }),
+                epoch: Some(epoch.clone()),
+                offset: Some(off1),
+            }
+        );
 
-        // Disconnect client, publish a missed event, reconnect with (epoch, off1) -> replayed!
+        // Disconnect, publish missed frame while offline, reconnect with (epoch, off1) -> replayed!
         drop(client);
         let (_, off2) = hub
-            .publish("thread:live", "turn.done", &sonic_rs::json!({"ok": true}))
+            .publish_topic(
+                &falq_types::StreamTopic::ServerConfig,
+                "update",
+                &serde_json::json!({ "step": 2 }),
+            )
             .unwrap();
 
-        let url2: url::Url = format!("ws://{addr}/ws?encoding=pack").parse().unwrap();
-        let mut client2 = WebSocket::connect(url2).await.unwrap();
-        let resub_req = format!(
-            r#"{{"jsonrpc":"2.0","id":2,"method":"subscribe","params":{{"channel":"thread:live","epoch":"{epoch}","offset":{off1}}}}}"#
+        let mut client2 = WebSocket::connect(url).await.unwrap();
+        let resub = serde_json::to_string(&ClientMsg::Subscribe {
+            id: "s2".to_owned(),
+            method: "subscribeServerConfig".to_owned(),
+            params: serde_json::json!({}),
+            epoch: Some(epoch.clone()),
+            offset: Some(off1),
+        })
+        .unwrap();
+        client2.send(Frame::text(resub)).await.unwrap();
+        let replayed: ServerMsg =
+            serde_json::from_slice(client2.next().await.unwrap().payload()).unwrap();
+        assert_eq!(
+            replayed,
+            ServerMsg::Event {
+                id: "s2".to_owned(),
+                value: serde_json::json!({ "step": 2 }),
+                epoch: Some(epoch),
+                offset: Some(off2),
+            }
         );
-        client2.send(Frame::text(resub_req)).await.unwrap();
 
-        let ack2 = client2.next().await.unwrap();
-        let ack2_json: sonic_rs::Value = sonic_rs::from_slice(ack2.payload()).unwrap();
-        assert_eq!(ack2_json["result"]["recovered"].as_bool(), Some(true));
-        assert_eq!(ack2_json["result"]["replayed"].as_u64(), Some(1));
+        srv.abort();
+    }
 
-        let replayed = decode_packed_frame(client2.next().await.unwrap().payload()).unwrap();
-        assert_eq!(replayed.offset, off2);
-        assert_eq!(replayed.event, "turn.done");
+    #[tokio::test]
+    async fn live_yawc_ws_falq_wire_protocol() {
+        let hub = Hub::new();
+        let dispatch: WsRpcDispatchFn = Arc::new(|method, params| {
+            Box::pin(async move {
+                match method.as_str() {
+                    "server.echo" => Ok(serde_json::json!({ "echo": params })),
+                    "server.deny" => Err(DomainError::Forbidden {
+                        code: "forbidden",
+                        reason: "policy",
+                        message: "denied".to_owned(),
+                    }),
+                    "subscribeServerConfig" => Ok(serde_json::json!({
+                        "version": 1,
+                        "type": "snapshot",
+                        "payload": { "initial": true }
+                    })),
+                    "oneShot.stream" => Ok(serde_json::json!([
+                        { "step": 1 },
+                        { "step": 2 }
+                    ])),
+                    other => Err(DomainError::NotFound {
+                        resource: "method",
+                        id: other.to_owned(),
+                        code: "method_not_found",
+                    }),
+                }
+            })
+        });
 
-        let sync2 = decode_packed_frame(client2.next().await.unwrap().payload()).unwrap();
-        assert_eq!(sync2.event, "synchronized");
+        let hub_state = Arc::clone(&hub);
+        let dispatch_state = Arc::clone(&dispatch);
+        let app = Router::new().route(
+            "/ws",
+            get(
+                move |ws: IncomingUpgrade, headers: HeaderMap, Query(query): Query<WsQuery>| {
+                    let h = Arc::clone(&hub_state);
+                    let d = Arc::clone(&dispatch_state);
+                    async move { ws_upgrade_with_rpc(ws, headers, query, h, Some(d)).await }
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url: url::Url = format!("ws://{addr}/ws").parse().unwrap();
+        let mut client = WebSocket::connect(url).await.unwrap();
+
+        // 1. Ping -> Pong
+        let ping_raw = serde_json::to_string(&ClientMsg::Ping).unwrap();
+        client.send(Frame::text(ping_raw.clone())).await.unwrap();
+        let pong_frame = client.next().await.unwrap();
+        let pong: ServerMsg = serde_json::from_slice(pong_frame.payload()).unwrap();
+        assert_eq!(pong, ServerMsg::Pong);
+
+        // 2. Call -> Reply
+        let call_raw = serde_json::to_string(&ClientMsg::Call {
+            id: "c1".to_owned(),
+            method: "server.echo".to_owned(),
+            params: serde_json::json!({ "hello": "falq" }),
+        })
+        .unwrap();
+        client.send(Frame::text(call_raw)).await.unwrap();
+        let reply_frame = client.next().await.unwrap();
+        let reply: ServerMsg = serde_json::from_slice(reply_frame.payload()).unwrap();
+        assert_eq!(
+            reply,
+            ServerMsg::Reply {
+                id: "c1".to_owned(),
+                value: serde_json::json!({ "echo": { "hello": "falq" } }),
+            }
+        );
+
+        // 3. Call error -> Error with EnvironmentAuthorizationError tag
+        let deny_raw = serde_json::to_string(&ClientMsg::Call {
+            id: "c2".to_owned(),
+            method: "server.deny".to_owned(),
+            params: serde_json::json!({}),
+        })
+        .unwrap();
+        client.send(Frame::text(deny_raw)).await.unwrap();
+        let err_frame = client.next().await.unwrap();
+        let err_msg: ServerMsg = serde_json::from_slice(err_frame.payload()).unwrap();
+        assert_eq!(
+            err_msg,
+            ServerMsg::Error {
+                id: "c2".to_owned(),
+                error: WireRpcError {
+                    tag: "EnvironmentAuthorizationError".to_owned(),
+                    code: "forbidden".to_owned(),
+                    message: "denied".to_owned(),
+                    required_scope: None,
+                },
+            }
+        );
+
+        // 4. Subscribe -> initial Event -> live hub Event -> Unsubscribe
+        let sub_raw = serde_json::to_string(&ClientMsg::Subscribe {
+            id: "s1".to_owned(),
+            method: "subscribeServerConfig".to_owned(),
+            params: serde_json::json!({}),
+            epoch: None,
+            offset: None,
+        })
+        .unwrap();
+        client.send(Frame::text(sub_raw)).await.unwrap();
+        let init_frame = client.next().await.unwrap();
+        let init_msg: ServerMsg = serde_json::from_slice(init_frame.payload()).unwrap();
+        assert_eq!(
+            init_msg,
+            ServerMsg::Event {
+                id: "s1".to_owned(),
+                value: serde_json::json!({
+                    "version": 1,
+                    "type": "snapshot",
+                    "payload": { "initial": true }
+                }),
+                epoch: Some(hub.epoch().to_owned()),
+                offset: Some(0),
+            }
+        );
+
+        let (pub_epoch, pub_off) = hub
+            .publish_topic(
+                &falq_types::StreamTopic::ServerConfig,
+                "update",
+                &serde_json::json!({ "version": 1, "type": "settingsUpdated" }),
+            )
+            .unwrap();
+        let live_frame = client.next().await.unwrap();
+        let live_msg: ServerMsg = serde_json::from_slice(live_frame.payload()).unwrap();
+        assert_eq!(
+            live_msg,
+            ServerMsg::Event {
+                id: "s1".to_owned(),
+                value: serde_json::json!({ "version": 1, "type": "settingsUpdated" }),
+                epoch: Some(pub_epoch),
+                offset: Some(pub_off),
+            }
+        );
+
+        let unsub_raw = serde_json::to_string(&ClientMsg::Unsubscribe {
+            id: "s1".to_owned(),
+        })
+        .unwrap();
+        client.send(Frame::text(unsub_raw)).await.unwrap();
+        // Flush unsubscribe on the server by round-tripping a Ping.
+        client.send(Frame::text(ping_raw)).await.unwrap();
+        let pong2: ServerMsg =
+            serde_json::from_slice(client.next().await.unwrap().payload()).unwrap();
+        assert_eq!(pong2, ServerMsg::Pong);
+
+        // Publish after unsubscribe: client must NOT receive it; next one-shot stream arrives cleanly.
+        hub.publish_topic(
+            &falq_types::StreamTopic::ServerConfig,
+            "update",
+            &serde_json::json!({ "version": 1, "type": "afterUnsub" }),
+        )
+        .unwrap();
+
+        let oneshot_raw = serde_json::to_string(&ClientMsg::Subscribe {
+            id: "o1".to_owned(),
+            method: "oneShot.stream".to_owned(),
+            params: serde_json::json!({}),
+            epoch: None,
+            offset: None,
+        })
+        .unwrap();
+        client.send(Frame::text(oneshot_raw)).await.unwrap();
+
+        let ev1: ServerMsg =
+            serde_json::from_slice(client.next().await.unwrap().payload()).unwrap();
+        let ev2: ServerMsg =
+            serde_json::from_slice(client.next().await.unwrap().payload()).unwrap();
+        let end: ServerMsg =
+            serde_json::from_slice(client.next().await.unwrap().payload()).unwrap();
+        assert_eq!(
+            ev1,
+            ServerMsg::Event {
+                id: "o1".to_owned(),
+                value: serde_json::json!({ "step": 1 }),
+                epoch: None,
+                offset: None,
+            }
+        );
+        assert_eq!(
+            ev2,
+            ServerMsg::Event {
+                id: "o1".to_owned(),
+                value: serde_json::json!({ "step": 2 }),
+                epoch: None,
+                offset: None,
+            }
+        );
+        assert_eq!(end, ServerMsg::End { id: "o1".to_owned() });
 
         srv.abort();
     }

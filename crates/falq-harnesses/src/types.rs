@@ -159,6 +159,10 @@ pub struct ModelDescriptor {
     pub supports_effort: bool,
     pub supports_fast_mode: bool,
     pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effort_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
 }
 
 /// Authentication state for a provider instance.

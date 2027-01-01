@@ -2,6 +2,7 @@
 
 pub mod pack;
 pub mod presence;
+pub mod reactive;
 pub mod tunnel;
 pub mod ws;
 
@@ -62,7 +63,7 @@ struct ChannelState {
 
 impl ChannelState {
     fn new() -> Self {
-        let (tx, _) = broadcast::channel(256);
+        let (tx, _) = broadcast::channel(2048);
         Self {
             next_offset: 0,
             history: VecDeque::with_capacity(CHANNEL_HISTORY_CAP),
@@ -143,6 +144,40 @@ impl Hub {
     ) -> Result<(String, u64), sonic_rs::Error> {
         let raw = Bytes::from(sonic_rs::to_vec(data)?);
         Ok((self.epoch.clone(), self.publish_raw(channel, event, raw)))
+    }
+
+    /// Publishes an event onto a typed [`falq_types::StreamTopic`] using `sonic-rs` SIMD JSON.
+    pub fn publish_topic<T: Serialize>(
+        &self,
+        topic: &falq_types::StreamTopic,
+        event: &str,
+        data: &T,
+    ) -> Result<(String, u64), sonic_rs::Error> {
+        let key = topic.channel_key();
+        self.publish(key.as_ref(), event, data)
+    }
+
+    /// Publishes pre-encoded payload bytes onto a typed [`falq_types::StreamTopic`].
+    pub fn publish_topic_raw(
+        &self,
+        topic: &falq_types::StreamTopic,
+        event: &str,
+        data: Bytes,
+    ) -> u64 {
+        let key = topic.channel_key();
+        self.publish_raw(key.as_ref(), event, data)
+    }
+
+    /// Subscribes to a typed [`falq_types::StreamTopic`] with an optional `(epoch, offset)` cursor.
+    #[must_use]
+    pub fn subscribe_topic(
+        &self,
+        topic: &falq_types::StreamTopic,
+        cursor_epoch: Option<&str>,
+        cursor_offset: Option<u64>,
+    ) -> Subscription {
+        let key = topic.channel_key();
+        self.subscribe(key.as_ref(), cursor_epoch, cursor_offset)
     }
 
     /// Publishes pre-encoded payload bytes onto `channel` with zero copy across subscribers.

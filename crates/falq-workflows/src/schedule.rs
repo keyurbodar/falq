@@ -15,7 +15,7 @@ use std::time::Duration;
 use croner::Cron;
 use falq_durable::{Kernel, StartRunParams};
 use falq_realtime::{Hub, Subscription};
-use falq_store::{Store, StoreError};
+use falq_store::Store;
 use falq_types::ScheduledTaskId;
 use jiff::Timestamp;
 use jiff::civil::{Date, Time};
@@ -543,7 +543,9 @@ impl ScheduledTaskService {
             updated_at_ms: now,
         };
         self.register_durable_timer(&task).await;
-        let _ = self.hub.publish(SCHEDULED_TASKS_CHANNEL, "created", &task);
+        let _ = self
+            .hub
+            .publish_topic(&falq_types::StreamTopic::ScheduledTasks, "created", &task);
         Ok(task)
     }
 
@@ -633,7 +635,7 @@ impl ScheduledTaskService {
         self.register_durable_timer(&updated).await;
         let _ = self
             .hub
-            .publish(SCHEDULED_TASKS_CHANNEL, "updated", &updated);
+            .publish_topic(&falq_types::StreamTopic::ScheduledTasks, "updated", &updated);
         Ok(updated)
     }
 
@@ -648,8 +650,8 @@ impl ScheduledTaskService {
             })
             .await?;
         if removed {
-            let _ = self.hub.publish(
-                SCHEDULED_TASKS_CHANNEL,
+            let _ = self.hub.publish_topic(
+                &falq_types::StreamTopic::ScheduledTasks,
                 "deleted",
                 &serde_json::json!({ "id": id }),
             );
@@ -724,7 +726,9 @@ impl ScheduledTaskService {
             run_id,
             triggered_at_ms: now,
         };
-        let _ = self.hub.publish(SCHEDULED_TASKS_CHANNEL, "ran", &res);
+        let _ = self
+            .hub
+            .publish_topic(&falq_types::StreamTopic::ScheduledTasks, "ran", &res);
         Ok(res)
     }
 
@@ -756,8 +760,11 @@ impl ScheduledTaskService {
     /// `scheduledTasks.subscribe`
     #[must_use]
     pub fn subscribe(&self, cursor_epoch: Option<&str>, cursor_offset: Option<u64>) -> Subscription {
-        self.hub
-            .subscribe(SCHEDULED_TASKS_CHANNEL, cursor_epoch, cursor_offset)
+        self.hub.subscribe_topic(
+            &falq_types::StreamTopic::ScheduledTasks,
+            cursor_epoch,
+            cursor_offset,
+        )
     }
 
     /// Fires all enabled tasks whose `next_run_at_ms <= now`, applying their [`MisfirePolicy`].
@@ -887,6 +894,3 @@ fn new_webhook_token() -> String {
     rand::rng().fill_bytes(&mut b);
     format!("whk_{}", hex::encode(b))
 }
-
-#[allow(dead_code)]
-fn _assert_store_err(_: StoreError) {}

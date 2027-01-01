@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+falq-guard = { workspace = true }
 falq-types = { workspace = true }
 falq-store = { workspace = true }
 falq-realtime = { path = "../falq-realtime" }

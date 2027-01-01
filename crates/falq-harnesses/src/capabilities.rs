@@ -64,97 +64,185 @@ impl ModelContextBudget {
     }
 }
 
-/// Discovers markdown slash commands from `.claude/commands`, `.falq/commands`, and `.cursor/commands`.
-#[must_use]
-pub fn discover_slash_commands(workspace_root: &Path) -> Vec<SlashCommandSpec> {
-    let dirs = [
-        (".claude/commands", "claude"),
-        (".falq/commands", "falq"),
-        (".cursor/commands", "cursor"),
-    ];
-    let mut by_name: BTreeMap<String, SlashCommandSpec> = BTreeMap::new();
-    for (rel, source) in dirs {
-        let base = workspace_root.join(rel);
-        let Ok(entries) = std::fs::read_dir(&base) else {
+fn scan_slash_commands_dir(
+    base: &Path,
+    prefix: &str,
+    scope: &str,
+    depth: u8,
+    by_name: &mut BTreeMap<String, SlashCommandSpec>,
+) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && depth < 2 {
+            if let Some(dir_name) = path.file_name().and_then(|s| s.to_str())
+                && !dir_name.starts_with('.')
+            {
+                let next_prefix = if prefix.is_empty() {
+                    dir_name.to_owned()
+                } else {
+                    format!("{prefix}:{dir_name}")
+                };
+                scan_slash_commands_dir(&path, &next_prefix, scope, depth + 1, by_name);
+            }
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
+        if stem.eq_ignore_ascii_case("readme") {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        let fm = parse_simple_frontmatter(&content);
+        let default_name = if prefix.is_empty() {
+            stem.to_owned()
+        } else {
+            format!("{prefix}:{stem}")
+        };
+        let name = fm
+            .get("name")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_name);
+        let description = fm
+            .get("description")
+            .cloned()
+            .unwrap_or_else(|| first_non_empty_body_line(&content));
+        let argument_hint = fm
+            .get("argument-hint")
+            .or_else(|| fm.get("argument_hint"))
+            .cloned();
+        by_name.entry(name.clone()).or_insert(SlashCommandSpec {
+            name,
+            description,
+            argument_hint,
+            source: scope.to_owned(),
+            file_path: Some(path.to_string_lossy().into_owned()),
+        });
+    }
+}
+
+/// Discovers markdown slash commands from both workspace-local and user-global harness directories
+/// (`.claude/commands`, `.codex/prompts`, `.opencode/commands`, `.cursor/commands`, `.t3/commands`,
+/// `.falq/commands`, etc.). Workspace-local commands override user-global commands of the same name.
+#[must_use]
+pub fn discover_slash_commands(workspace_root: &Path) -> Vec<SlashCommandSpec> {
+    let mut by_name: BTreeMap<String, SlashCommandSpec> = BTreeMap::new();
+    let project_dirs = [
+        ".claude/commands",
+        ".codex/prompts",
+        ".opencode/commands",
+        ".cursor/commands",
+        ".t3/commands",
+        ".falq/commands",
+    ];
+    for rel in project_dirs {
+        let base = workspace_root.join(rel);
+        if base.is_dir() {
+            scan_slash_commands_dir(&base, "", "project", 0, &mut by_name);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let user_dirs = [
+            ".claude/commands",
+            ".codex/prompts",
+            ".config/opencode/commands",
+            ".cursor/commands",
+            ".t3/commands",
+            ".falq/commands",
+            ".pi/commands",
+        ];
+        for rel in user_dirs {
+            let base = home.join(rel);
+            if base.is_dir() {
+                scan_slash_commands_dir(&base, "", "user", 0, &mut by_name);
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let content = std::fs::read_to_string(&path).unwrap_or_default();
-            let fm = parse_simple_frontmatter(&content);
-            let name = fm
-                .get("name")
-                .cloned()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| stem.to_owned());
-            let description = fm
-                .get("description")
-                .cloned()
-                .unwrap_or_else(|| first_non_empty_body_line(&content));
-            let argument_hint = fm
-                .get("argument-hint")
-                .or_else(|| fm.get("argument_hint"))
-                .cloned();
-            by_name.entry(name.clone()).or_insert(SlashCommandSpec {
-                name,
-                description,
-                argument_hint,
-                source: source.to_owned(),
-                file_path: Some(path.to_string_lossy().into_owned()),
-            });
         }
     }
     by_name.into_values().collect()
 }
 
-/// Discovers `SKILL.md` skills from `.agents/skills`, `.claude/skills`, and `.falq/skills`.
+fn scan_skills_dir(base: &Path, scope: &str, by_name: &mut BTreeMap<String, SkillSpec>) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let skill_dir = entry.path();
+        if !skill_dir.is_dir() {
+            continue;
+        }
+        let skill_md = skill_dir.join("SKILL.md");
+        if !skill_md.is_file() {
+            continue;
+        }
+        let content = std::fs::read_to_string(&skill_md).unwrap_or_default();
+        let fm = parse_simple_frontmatter(&content);
+        let fallback_name = skill_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("skill")
+            .to_owned();
+        let name = fm
+            .get("name")
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_name);
+        let description = fm
+            .get("description")
+            .cloned()
+            .unwrap_or_else(|| first_non_empty_body_line(&content));
+        by_name.entry(name.clone()).or_insert(SkillSpec {
+            name,
+            description,
+            path: skill_md.to_string_lossy().into_owned(),
+            source: scope.to_owned(),
+        });
+    }
+}
+
+/// Discovers `SKILL.md` skills dynamically from both workspace-local and user-global directories
+/// across all external harnesses (`.agents/skills`, `.claude/skills`, `.codex/skills`,
+/// `.gemini/config/skills`, `.config/opencode/skills`, `.t3/skills`, `.pi/skills`, `.falq/skills`).
 #[must_use]
 pub fn discover_skills(workspace_root: &Path) -> Vec<SkillSpec> {
-    let dirs = [
-        (".agents/skills", "agents"),
-        (".claude/skills", "claude"),
-        (".falq/skills", "falq"),
-    ];
     let mut by_name: BTreeMap<String, SkillSpec> = BTreeMap::new();
-    for (rel, source) in dirs {
+    let project_dirs = [
+        ".agents/skills",
+        ".claude/skills",
+        ".codex/skills",
+        ".opencode/skills",
+        ".cursor/skills",
+        ".t3/skills",
+        ".falq/skills",
+    ];
+    for rel in project_dirs {
         let base = workspace_root.join(rel);
-        let Ok(entries) = std::fs::read_dir(&base) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let skill_dir = entry.path();
-            let skill_md = skill_dir.join("SKILL.md");
-            if !skill_md.is_file() {
-                continue;
+        if base.is_dir() {
+            scan_skills_dir(&base, "project", &mut by_name);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        let user_dirs = [
+            ".agents/skills",
+            ".claude/skills",
+            ".codex/skills",
+            ".gemini/config/skills",
+            ".config/opencode/skills",
+            ".t3/skills",
+            ".pi/skills",
+            ".falq/skills",
+        ];
+        for rel in user_dirs {
+            let base = home.join(rel);
+            if base.is_dir() {
+                scan_skills_dir(&base, "user", &mut by_name);
             }
-            let content = std::fs::read_to_string(&skill_md).unwrap_or_default();
-            let fm = parse_simple_frontmatter(&content);
-            let fallback_name = skill_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("skill")
-                .to_owned();
-            let name = fm
-                .get("name")
-                .cloned()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fallback_name);
-            let description = fm
-                .get("description")
-                .cloned()
-                .unwrap_or_else(|| first_non_empty_body_line(&content));
-            by_name.entry(name.clone()).or_insert(SkillSpec {
-                name,
-                description,
-                path: skill_md.to_string_lossy().into_owned(),
-                source: source.to_owned(),
-            });
         }
     }
     by_name.into_values().collect()

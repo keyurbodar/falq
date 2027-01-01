@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "macos")]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -517,8 +518,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 HarnessWatcher::start(cwd, Vec::new(), std::sync::Arc::clone(&state.hub)).ok()
             });
 
-            let app = build_router_with_web_dir(state, resolved_web_dist);
             let listener = tokio::net::TcpListener::bind(bind).await?;
+            if let Ok(local_addr) = listener.local_addr() {
+                state.set_local_mcp_url(format!("http://{local_addr}/mcp"));
+            }
+            let app = build_router_with_web_dir(state, resolved_web_dist);
             tracing::info!(%bind, "falq control plane listening");
 
             let sig_shutdown = shutdown.clone();

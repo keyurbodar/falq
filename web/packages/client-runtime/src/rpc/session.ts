@@ -18,7 +18,6 @@ import {
   DEFAULT_SOCKET_ACK_WINDOW,
   joinSocketFrameParts,
   SOCKET_ACK_WINDOW_QUERY_PARAM,
-  SOCKET_BYTE_WINDOWED_STREAMS,
   SOCKET_FRAME_PARTS_QUERY_PARAM,
 } from "@t3tools/shared/socketFrameParts";
 import * as Cause from "effect/Cause";
@@ -35,17 +34,18 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import type * as Rpc from "effect/rpc/Rpc";
-import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcClientError from "effect/rpc/RpcClientError";
-import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
 
-import { makeWsRpcProtocolClient, PING_TIMEOUT, type WsRpcProtocolClient } from "./protocol.ts";
+import {
+  makeFalqWsRpcProtocolClient,
+  PING_TIMEOUT,
+  type WsRpcProtocolClient,
+} from "./protocol.ts";
 import { NETWORK_BLOCKING_HINT, UNRESPONSIVE_HOST_HINT } from "../errors/network.ts";
 import type {
   ConnectionAttemptError,
@@ -71,18 +71,13 @@ const SOCKET_OPEN_TIMEOUT = "15 seconds";
 const DEFAULT_PING_INTERVAL = Duration.seconds(5);
 const MAX_PING_REPLY_GRACE_NANOS = Duration.toNanosUnsafe("5 seconds");
 const MIN_COALESCED_PING_IDLE_NANOS = Duration.toNanosUnsafe("1 second");
-const CLIENT_PING_FRAME = '{"_tag":"Ping"}';
+const CLIENT_PING_FRAME = '{"op":"ping"}';
 
 const minBigInt = (a: bigint, b: bigint) => (a < b ? a : b);
 const maxBigInt = (a: bigint, b: bigint) => (a > b ? a : b);
 
 /** Sockets of one client; a due ping lets the others ping early so the radio wakes once. */
 type PingCohort = Set<() => void>;
-
-function resolveAckWindow(advertised: number | undefined): number {
-  if (advertised === undefined) return 1;
-  return Math.max(1, Math.min(Math.floor(advertised), DEFAULT_SOCKET_ACK_WINDOW));
-}
 
 function withIdleOnlyClientPings(
   socket: Socket.Socket,
@@ -564,17 +559,15 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       });
     const mapRpcError = (error: Parameters<typeof mapSessionRpcError>[0]) =>
       mapSessionRpcError(error, via, socketFailure);
-    let effectiveAckWindow = resolveAckWindow(connection.descriptor?.capabilities.wsAckWindow);
-    const byteWindowedRequests = new Set<string>();
-    const ackedChunksByRequest = new Map<string, number>();
-    const hooks = RpcClient.ConnectionHooks.of({
+    const hooks = {
       onConnect: Deferred.succeed(connected, undefined).pipe(Effect.asVoid),
-      onDisconnect: Effect.suspend(() => {
-        byteWindowedRequests.clear();
-        ackedChunksByRequest.clear();
-        return Deferred.fail(disconnected, socketFailure());
-      }).pipe(Effect.asVoid),
-    });
+      onDisconnect: Effect.suspend(() => Deferred.fail(disconnected, socketFailure())).pipe(
+        Effect.asVoid,
+      ),
+      onRequest: () => {
+        awaitingReply.openUnsafe();
+      },
+    };
     // The protocol never reopens its socket, so every frame counted here came
     // from this session's one socket.
     let inboundFrames = 0;
@@ -613,117 +606,21 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       ),
       Layer.provide(Layer.succeed(Socket.WebSocketConstructor, countingWebSocketConstructor)),
     );
-    const layerProtocol = Layer.effect(
-      RpcClient.Protocol,
-      RpcClient.makeProtocolSocket({
-        // Owned by withIdleOnlyClientPings so idle suppression never arms a stale timeout.
-        pingInterval: Duration.infinity,
-        pingTimeout: Duration.infinity,
-        retryTransientErrors: false,
-        retryPolicy: Schedule.recurs(0),
-      }).pipe(
-        // Teardown sends an interrupt per open stream, and a write to a socket that
-        // is closed or not open yet waits out the client's 1s interrupt timeout
-        // before reconnecting. A request canceled before the open was never sent.
-        // Requests still go through, so they fail with the protocol error.
-        Effect.map((protocol) => ({
-          ...protocol,
-          run: (clientId, handle) =>
-            protocol.run(clientId, (message) =>
-              Effect.suspend(() => {
-                if (message._tag === "Chunk") {
-                  const id = String(message.requestId);
-                  if (!byteWindowedRequests.has(id) && !ackedChunksByRequest.has(id)) {
-                    ackedChunksByRequest.set(id, 0);
-                  }
-                } else if (message._tag === "Exit") {
-                  const id = String(message.requestId);
-                  byteWindowedRequests.delete(id);
-                  ackedChunksByRequest.delete(id);
-                } else if (message._tag === "Defect" || message._tag === "ClientProtocolError") {
-                  byteWindowedRequests.clear();
-                  ackedChunksByRequest.clear();
-                }
-                return handle(message);
-              }),
-            ),
-          send: (clientId, request, transferables) =>
-            Effect.suspend(() => {
-              if (request._tag === "Request") {
-                awaitingReply.openUnsafe();
-                const id = String(request.id);
-                if (SOCKET_BYTE_WINDOWED_STREAMS.has(request.tag)) {
-                  byteWindowedRequests.add(id);
-                }
-                return protocol.send(clientId, request, transferables).pipe(
-                  Effect.onError(() =>
-                    Effect.sync(() => {
-                      byteWindowedRequests.delete(id);
-                      ackedChunksByRequest.delete(id);
-                    }),
-                  ),
-                );
-              }
-              if (request._tag === "Interrupt") {
-                const id = String(request.requestId);
-                byteWindowedRequests.delete(id);
-                ackedChunksByRequest.delete(id);
-                if (!Deferred.isDoneUnsafe(connected)) {
-                  return Effect.void;
-                }
-              }
-              if (Deferred.isDoneUnsafe(disconnected)) {
-                return Effect.void;
-              }
-              if (request._tag === "Ack") {
-                const id = String(request.requestId);
-                if (byteWindowedRequests.has(id)) {
-                  return protocol.send(clientId, request, transferables);
-                }
-                if (effectiveAckWindow <= 1) {
-                  if (ackedChunksByRequest.has(id)) {
-                    ackedChunksByRequest.set(id, 0);
-                  }
-                  return protocol.send(clientId, request, transferables);
-                }
-                const ackedChunks = ackedChunksByRequest.get(id);
-                if (ackedChunks === undefined) {
-                  return Effect.void;
-                }
-                const nextAckedChunks = ackedChunks + 1;
-                if (nextAckedChunks < effectiveAckWindow) {
-                  ackedChunksByRequest.set(id, nextAckedChunks);
-                  return Effect.void;
-                }
-                ackedChunksByRequest.set(id, 0);
-              }
-              return protocol.send(clientId, request, transferables);
-            }),
-        })),
-      ),
-    ).pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          layerSocket,
-          RpcSerialization.layerJson,
-          Layer.succeed(RpcClient.ConnectionHooks, hooks),
-        ),
-      ),
-    );
-    const protocolContext = yield* Layer.build(layerProtocol).pipe(
+    const socketContext = yield* Layer.build(layerSocket).pipe(
       Effect.withSpan("environment.websocket.connect"),
     );
+    const falqSocket = yield* Effect.service(Socket.Socket).pipe(Effect.provide(socketContext));
+    const protocolClient = yield* makeFalqWsRpcProtocolClient(falqSocket, hooks);
     const socketOpened = Deferred.await(connected).pipe(
       Effect.raceFirst(Deferred.await(disconnected)),
     );
-    // Building the protocol only starts the socket; this span times the
-    // handshake up to the first open, without making `connect` wait for it.
+    // Building the socket only starts the handshake; this span times up to the
+    // first open without making `connect` wait for it.
     yield* socketOpened.pipe(
       Effect.withSpan("environment.websocket.open"),
       Effect.ignore,
       Effect.forkScoped,
     );
-    const protocolClient = yield* makeWsRpcProtocolClient.pipe(Effect.provide(protocolContext));
     const initialConfigDeferred = yield* Deferred.make<ServerConfig>();
     const serverConfigExit = yield* Deferred.make<
       void,
@@ -900,9 +797,6 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           const isInitialConfig =
             event.type === "snapshot" && !Deferred.isDoneUnsafe(initialConfigDeferred);
           if (isInitialConfig) {
-            effectiveAckWindow = resolveAckWindow(
-              event.config.environment.capabilities.wsAckWindow,
-            );
             options.onInitialConfig?.();
           }
           const buffered = yield* Ref.modify(serverConfigState, (current) => {

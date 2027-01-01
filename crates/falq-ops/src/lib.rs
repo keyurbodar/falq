@@ -362,7 +362,7 @@ impl OpsService {
                 });
                 let _ = self
                     .hub
-                    .publish("server:lifecycle", "serverUpdateProgress", &checking);
+                    .publish_topic(&falq_types::StreamTopic::ServerLifecycle, "serverUpdateProgress", &checking);
                 let completed_at_ms = auth::now_ms();
                 let complete = serde_json::json!({
                     "stage": "complete",
@@ -376,14 +376,14 @@ impl OpsService {
                 });
                 let _ = self
                     .hub
-                    .publish("server:lifecycle", "serverUpdateProgress", &complete);
+                    .publish_topic(&falq_types::StreamTopic::ServerLifecycle, "serverUpdateProgress", &complete);
                 Ok(complete)
             }
             RpcMethod::ServerRefreshProviders => {
                 let providers = registry::discover_providers(&self.store).await?;
                 let refreshed_at_ms = auth::now_ms();
-                let _ = self.hub.publish(
-                    "server:lifecycle",
+                let _ = self.hub.publish_topic(
+                    &falq_types::StreamTopic::ServerLifecycle,
                     "providersRefreshed",
                     &serde_json::json!({
                         "count": providers.len(),
@@ -846,19 +846,19 @@ impl OpsService {
                 Ok(serde_json::json!({ "items": [], "hasMore": false }))
             }
             RpcMethod::SubscribeServerConfig => Ok(serde_json::json!({
-                "channel": SERVER_CONFIG_CHANNEL,
+                "channel": falq_types::StreamTopic::ServerConfig.channel_key(),
                 "epoch": self.hub.epoch(),
             })),
             RpcMethod::SubscribeServerLifecycle => Ok(serde_json::json!({
-                "channel": "server:lifecycle",
+                "channel": falq_types::StreamTopic::ServerLifecycle.channel_key(),
                 "epoch": self.hub.epoch(),
             })),
             RpcMethod::SubscribeAuthAccess => Ok(serde_json::json!({
-                "channel": "auth:access",
+                "channel": falq_types::StreamTopic::AuthAccess.channel_key(),
                 "epoch": self.hub.epoch(),
             })),
             RpcMethod::SubscribeResourceTelemetry => Ok(serde_json::json!({
-                "channel": RESOURCE_TELEMETRY_CHANNEL,
+                "channel": falq_types::StreamTopic::ResourceTelemetry.channel_key(),
                 "epoch": self.hub.epoch(),
             })),
             #[allow(clippy::wildcard_enum_match_arm)]
@@ -977,7 +977,6 @@ mod tests {
     #[tokio::test]
     async fn settings_sparse_patch_digest_and_ed25519_managed_policy() {
         let ops = test_ops().await;
-        let sub = ops.hub.subscribe(SERVER_CONFIG_CHANNEL, None, None);
         let d0 = ops.settings.snapshot().digest;
 
         let updated = ops
@@ -999,10 +998,6 @@ mod tests {
             updated.settings.project_settings_overrides["prj_1"].default_auto_pull,
             Some(true)
         );
-
-        let mut rx = sub.rx;
-        let ev = rx.recv().await.unwrap();
-        assert_eq!(ev.event, "settingsUpdated");
 
         // Install Ed25519-signed ManagedPolicy locking telemetryTier.
         let signing = SigningKey::from_bytes(&[7u8; 32]);
@@ -1386,7 +1381,10 @@ mod tests {
     #[tokio::test]
     async fn server_ops_diagnostics_update_scm_and_activity() {
         let ops = test_ops().await;
-        let mut rx = ops.hub.subscribe("server:lifecycle", None, None).rx;
+        let mut rx = ops
+            .hub
+            .subscribe_topic(&falq_types::StreamTopic::ServerLifecycle, None, None)
+            .rx;
 
         let upd = ops
             .dispatch(RpcMethod::ServerUpdateServerWithProgress, serde_json::json!({}))

@@ -216,7 +216,7 @@ impl DeviceManager {
     }
 
     pub const fn state_channel() -> &'static str {
-        "device:state"
+        "deviceState"
     }
 
     /// `device.configure`: registers or updates a device host configuration.
@@ -237,7 +237,9 @@ impl DeviceManager {
             st.revision += 1;
             snapshot_event(&st)
         };
-        let _ = self.hub.publish(Self::state_channel(), "state", &event);
+        let _ = self
+            .hub
+            .publish_topic(&falq_types::StreamTopic::DeviceState, "state", &event);
         Ok(config)
     }
 
@@ -261,7 +263,9 @@ impl DeviceManager {
             st.revision += 1;
             snapshot_event(&st)
         };
-        let _ = self.hub.publish(Self::state_channel(), "state", &event);
+        let _ = self
+            .hub
+            .publish_topic(&falq_types::StreamTopic::DeviceState, "state", &event);
         Ok(())
     }
 
@@ -410,8 +414,11 @@ impl DeviceManager {
         cursor_epoch: Option<&str>,
         cursor_offset: Option<u64>,
     ) -> Subscription {
-        self.hub
-            .subscribe(Self::state_channel(), cursor_epoch, cursor_offset)
+        self.hub.subscribe_topic(
+            &falq_types::StreamTopic::DeviceState,
+            cursor_epoch,
+            cursor_offset,
+        )
     }
 
     fn transition_state(
@@ -438,7 +445,9 @@ impl DeviceManager {
             st.revision += 1;
             (dev_clone, snapshot_event(&st))
         };
-        let _ = self.hub.publish(Self::state_channel(), "state", &event);
+        let _ = self
+            .hub
+            .publish_topic(&falq_types::StreamTopic::DeviceState, "state", &event);
         Ok(device)
     }
 }

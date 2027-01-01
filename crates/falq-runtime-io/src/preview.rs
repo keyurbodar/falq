@@ -195,7 +195,36 @@ pub struct PreviewListResult {
     pub revision: u64,
 }
 
-/// Normalizes and validates a preview URL (allows only `http`, `https`, `about:blank`).
+/// Validates a non-loopback outbound preview URL strictly via [`falq_guard::ssrf::validate_outbound_url`].
+pub fn validate_outbound_preview_url(raw: &str, allow_http: bool) -> Result<String, DomainError> {
+    let trimmed = raw.trim();
+    let parsed = falq_guard::ssrf::validate_outbound_url(trimmed, allow_http).map_err(|e| {
+        DomainError::InvalidRequest {
+            reason: "ssrf_blocked_preview_url",
+            message: format!("Preview URL blocked by SSRF guard: {e}"),
+            detail: Some(trimmed.to_owned()),
+        }
+    })?;
+    Ok(parsed.into())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    let candidate = lower.trim_start_matches('[').trim_end_matches(']');
+    candidate
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Normalizes and validates a preview URL.
+///
+/// Allows `about:blank` and explicit loopback dev-server hosts (`localhost`, `127.0.0.1`,
+/// `[::1]`) over `http`/`https`. All other URLs are validated with
+/// [`falq_guard::ssrf::validate_outbound_url`] to block metadata, private LAN, CGNAT,
+/// link-local, embedded credentials, and non-HTTP schemes.
 pub fn normalize_preview_url(raw: &str) -> Result<String, DomainError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -214,7 +243,16 @@ pub fn normalize_preview_url(raw: &str) -> Result<String, DomainError> {
         detail: Some(trimmed.to_owned()),
     })?;
     match parsed.scheme() {
-        "http" | "https" => Ok(parsed.into()),
+        "http" | "https" => {
+            if parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.host_str().is_some_and(is_loopback_host)
+            {
+                Ok(parsed.into())
+            } else {
+                validate_outbound_preview_url(trimmed, true)
+            }
+        }
         other => Err(DomainError::InvalidRequest {
             reason: "unsupported_preview_scheme",
             message: format!("Unsupported preview URL scheme '{other}'; only http/https allowed"),
@@ -270,15 +308,15 @@ impl PreviewManager {
     }
 
     pub const fn events_channel() -> &'static str {
-        "preview:events"
+        "previewEvents"
     }
 
     pub const fn theme_channel() -> &'static str {
-        "preview:htmlTheme"
+        "htmlPreviewTheme:"
     }
 
     pub const fn local_servers_channel() -> &'static str {
-        "preview:discoveredLocalServers"
+        "discoveredLocalServers"
     }
 
     /// `preview.open`: opens or updates a preview browser tab and persists it to `preview_sessions`.
@@ -317,8 +355,8 @@ impl PreviewManager {
                 .insert((input.thread_id.to_string(), tab_id), snapshot.clone());
             st.revision
         };
-        let _ = self.hub.publish(
-            Self::events_channel(),
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::PreviewEvents,
             "opened",
             &PreviewEvent::Opened {
                 revision: rev,
@@ -349,8 +387,8 @@ impl PreviewManager {
             (snap, st.revision)
         };
         self.persist_session(&snapshot).await?;
-        let _ = self.hub.publish(
-            Self::events_channel(),
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::PreviewEvents,
             "updated",
             &PreviewEvent::Updated {
                 revision: rev,
@@ -391,8 +429,8 @@ impl PreviewManager {
             (snap, st.revision)
         };
         self.persist_session(&snapshot).await?;
-        let _ = self.hub.publish(
-            Self::events_channel(),
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::PreviewEvents,
             "updated",
             &PreviewEvent::Updated {
                 revision: rev,
@@ -436,8 +474,8 @@ impl PreviewManager {
             (snap, st.revision)
         };
         self.persist_session(&snapshot).await?;
-        let _ = self.hub.publish(
-            Self::events_channel(),
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::PreviewEvents,
             "updated",
             &PreviewEvent::Updated {
                 revision: rev,
@@ -472,8 +510,8 @@ impl PreviewManager {
             .await
             .map_err(|e| DomainError::Internal(format!("delete preview_session: {e}")))?;
 
-        let _ = self.hub.publish(
-            Self::events_channel(),
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::PreviewEvents,
             "closed",
             &PreviewEvent::Closed {
                 revision: rev,
@@ -524,8 +562,8 @@ impl PreviewManager {
             })
             .await
             .map_err(|e| DomainError::Internal(format!("clear profile failed: {e}")))?;
-        let _ = self.hub.publish(
-            Self::events_channel(),
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::PreviewEvents,
             "profileCleared",
             &PreviewEvent::ProfileCleared {
                 revision: rev,
@@ -546,8 +584,8 @@ impl PreviewManager {
             st.revision += 1;
             st.revision
         };
-        let _ = self.hub.publish(
-            Self::events_channel(),
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::PreviewEvents,
             "profilesReported",
             &PreviewEvent::ProfilesReported {
                 revision: rev,
@@ -568,8 +606,8 @@ impl PreviewManager {
             st.revision += 1;
             st.revision
         };
-        let _ = self.hub.publish(
-            Self::events_channel(),
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::PreviewEvents,
             "localServerStopped",
             &PreviewEvent::LocalServerStopped {
                 revision: rev,
@@ -604,18 +642,32 @@ impl PreviewManager {
         if let Ok(mut st) = self.state.lock() {
             st.discovered = found.clone();
         }
-        let _ = self
-            .hub
-            .publish(Self::local_servers_channel(), "servers", &found);
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::DiscoveredLocalServers,
+            "servers",
+            &found,
+        );
         found
     }
 
     /// Updates the synchronized `HtmlPreviewTheme` and broadcasts onto `subscribeHtmlPreviewTheme`.
     pub fn set_html_preview_theme(&self, theme: HtmlPreviewTheme) {
+        self.set_html_preview_theme_for_thread("", theme);
+    }
+
+    /// Updates the synchronized `HtmlPreviewTheme` for a specific thread and broadcasts onto
+    /// `StreamTopic::HtmlPreviewTheme`.
+    pub fn set_html_preview_theme_for_thread(&self, thread_id: &str, theme: HtmlPreviewTheme) {
         if let Ok(mut st) = self.state.lock() {
             st.theme = theme;
         }
-        let _ = self.hub.publish(Self::theme_channel(), "theme", &theme);
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::HtmlPreviewTheme {
+                thread_id: thread_id.to_owned(),
+            },
+            "theme",
+            &theme,
+        );
     }
 
     /// `subscribePreviewEvents`
@@ -625,8 +677,11 @@ impl PreviewManager {
         cursor_epoch: Option<&str>,
         cursor_offset: Option<u64>,
     ) -> Subscription {
-        self.hub
-            .subscribe(Self::events_channel(), cursor_epoch, cursor_offset)
+        self.hub.subscribe_topic(
+            &falq_types::StreamTopic::PreviewEvents,
+            cursor_epoch,
+            cursor_offset,
+        )
     }
 
     /// `subscribeHtmlPreviewTheme`
@@ -636,8 +691,24 @@ impl PreviewManager {
         cursor_epoch: Option<&str>,
         cursor_offset: Option<u64>,
     ) -> Subscription {
-        self.hub
-            .subscribe(Self::theme_channel(), cursor_epoch, cursor_offset)
+        self.subscribe_html_theme_for_thread("", cursor_epoch, cursor_offset)
+    }
+
+    /// `subscribeHtmlPreviewTheme` scoped to a specific thread.
+    #[must_use]
+    pub fn subscribe_html_theme_for_thread(
+        &self,
+        thread_id: &str,
+        cursor_epoch: Option<&str>,
+        cursor_offset: Option<u64>,
+    ) -> Subscription {
+        self.hub.subscribe_topic(
+            &falq_types::StreamTopic::HtmlPreviewTheme {
+                thread_id: thread_id.to_owned(),
+            },
+            cursor_epoch,
+            cursor_offset,
+        )
     }
 
     /// `subscribeDiscoveredLocalServers`
@@ -647,8 +718,11 @@ impl PreviewManager {
         cursor_epoch: Option<&str>,
         cursor_offset: Option<u64>,
     ) -> Subscription {
-        self.hub
-            .subscribe(Self::local_servers_channel(), cursor_epoch, cursor_offset)
+        self.hub.subscribe_topic(
+            &falq_types::StreamTopic::DiscoveredLocalServers,
+            cursor_epoch,
+            cursor_offset,
+        )
     }
 
     async fn persist_session(&self, snap: &PreviewSessionSnapshot) -> Result<(), DomainError> {

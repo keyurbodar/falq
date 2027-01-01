@@ -22,7 +22,9 @@ pub mod reactive_tables;
 pub mod safe_mode;
 pub mod schema;
 pub mod seams;
+pub mod signing;
 pub mod theme;
+pub mod theme_compiler;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,13 +51,20 @@ pub use manifest::{
     SemanticStyleToken, ServiceConsumerSpec, ServiceProviderSpec, TargetPlane, hook_enabled,
     parse_manifest_auto,
 };
-pub use preview::{PreviewProjectionManager, PreviewSession, PreviewSessionSummary};
+pub use preview::{
+    AgentAuthoringToolDescriptor, ConsentActor, PreviewLifecycleState, PreviewProjectionManager,
+    PreviewSession, PreviewSessionSummary, agent_authoring_tools,
+};
 pub use projection::{ProjectedSurfaces, project_catalog};
 pub use reactive_tables::{ReactiveRow, ReactiveTableManager};
 pub use safe_mode::{CrashGuard, REQUIRED_UI_SLOTS, SafeModeState};
 pub use schema::init_schema;
 pub use seams::{DeclarativePresentation, EnvironmentProvider, ProviderBridge};
+pub use signing::{
+    SignedPluginBundle, compute_payload_sha256, sign_bundle_for_test, verify_bundle_signature,
+};
 pub use theme::{GeneratedTheme, WcagContrastReport, generate_theme};
+pub use theme_compiler::{compile_tmtheme_plist, compile_vscode_theme_json5};
 
 /// Unified facade for `crates/falq-ext` mounted on `falq-api::AppState`.
 #[derive(Debug)]

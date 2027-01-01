@@ -9,8 +9,11 @@
 pub mod blobs;
 pub mod cache;
 pub mod onepassword;
+pub mod reactive;
+pub mod recovery;
 pub mod vault;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,13 +23,18 @@ use bytes::Bytes;
 use moka::future::Cache;
 use rusqlite::{Connection, OpenFlags};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 pub use blobs::{BlobMeta, BlobStore};
 pub use cache::{CacheStore, DocPreviewEntry, ETagEntry, HostTelemetryBucket, HostTelemetrySample};
 pub use onepassword::{
     DEFAULT_OP_TIMEOUT, OpSecretRef, parse_op_uri, resolve_op_secret, resolve_op_secret_cached,
     resolve_op_secret_with_timeout,
+};
+pub use reactive::{DirtyScope, ScopeKey, WriteTx};
+pub use recovery::{
+    DEFAULT_INCREMENTAL_VACUUM_PAGES, RecoveryReport, WAL_SIZE_CAP_BYTES,
+    run_interruptible_vacuum, verify_or_recover_db,
 };
 pub use vault::Vault;
 
@@ -73,7 +81,8 @@ pub enum StoreError {
     Invalid(String),
 }
 
-type WriteOp = Box<dyn FnOnce(&mut Connection) -> Result<(), StoreError> + Send + 'static>;
+type WriteOp =
+    Box<dyn FnOnce(&mut Connection, &mut BTreeSet<ScopeKey>) -> Result<(), StoreError> + Send + 'static>;
 
 struct WriteRequest {
     op: WriteOp,
@@ -99,7 +108,11 @@ pub struct StoreOptions {
 /// Primary Ring-1 storage handle shared across the Falq workspace.
 pub struct Store {
     data_dir: Option<PathBuf>,
+    environment_id: String,
+    local_session_id: String,
+    local_subject: String,
     writer_tx: mpsc::Sender<WriterCmd>,
+    commit_tx: broadcast::Sender<DirtyScope>,
     readers: Arc<Vec<Mutex<Connection>>>,
     reader_idx: std::sync::atomic::AtomicUsize,
     pub hot_cache: Cache<String, Bytes>,
@@ -112,9 +125,28 @@ impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Store")
             .field("data_dir", &self.data_dir)
+            .field("environment_id", &self.environment_id)
             .field("readers", &self.readers.len())
             .finish()
     }
+}
+
+fn load_or_create_identity(conn: &Connection, key: &str, prefix: &str) -> Result<String, StoreError> {
+    if let Ok(existing) = conn.query_row(
+        "SELECT value FROM server_identity WHERE key = ?1",
+        rusqlite::params![key],
+        |row| row.get::<_, String>(0),
+    ) && !existing.trim().is_empty()
+    {
+        return Ok(existing);
+    }
+    let bytes: [u8; 6] = rand::random();
+    let generated = format!("{prefix}_{}", hex::encode(bytes));
+    conn.execute(
+        "INSERT OR REPLACE INTO server_identity (key, value) VALUES (?1, ?2)",
+        rusqlite::params![key, generated],
+    )?;
+    Ok(generated)
 }
 
 impl Store {
@@ -127,6 +159,7 @@ impl Store {
             let main_path = dir.join("falq.db");
             let cache_path = dir.join("cache.db");
 
+            let _ = verify_or_recover_db(&main_path)?;
             let w = open_main_writer(&main_path)?;
             let mut rs = Vec::with_capacity(read_conns);
             for _ in 0..read_conns {
@@ -154,12 +187,35 @@ impl Store {
             (w, vec![Mutex::new(r)], c)
         };
 
-        // Dedicated single-writer OS thread with Group Commit + per-op SAVEPOINT isolation.
+        let environment_id = load_or_create_identity(&writer_conn, "environment_id", "env")?;
+        let local_session_id = load_or_create_identity(&writer_conn, "local_session_id", "sess")?;
+        let local_subject = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| "owner".to_owned());
+
+        // Dedicated single-writer OS thread with Group Commit + per-op SAVEPOINT isolation
+        // and STRICTLY POST-COMMIT DirtyScope emission (never inside SQLite commit_hook).
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCmd>(1024);
+        let (commit_tx, _) = broadcast::channel::<DirtyScope>(1024);
+        let commit_tx_writer = commit_tx.clone();
         std::thread::Builder::new()
             .name("falq-sqlite-writer".to_owned())
             .spawn(move || {
                 let mut conn = writer_conn;
+                let dirty_tables: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+                let dt_update = Arc::clone(&dirty_tables);
+                let _ = conn.update_hook(Some(move |_action, _db: &str, table: &str, _rowid: i64| {
+                    if let Ok(mut guard) = dt_update.lock() {
+                        guard.insert(table.to_owned());
+                    }
+                }));
+                let dt_rollback = Arc::clone(&dirty_tables);
+                let _ = conn.rollback_hook(Some(move || {
+                    if let Ok(mut guard) = dt_rollback.lock() {
+                        guard.clear();
+                    }
+                }));
+
                 let mut batch = Vec::with_capacity(32);
                 while let Some(first) = writer_rx.blocking_recv() {
                     match first {
@@ -182,10 +238,19 @@ impl Store {
                         }
                     }
 
+                    if let Ok(mut guard) = dirty_tables.lock() {
+                        guard.clear();
+                    }
+                    let mut batch_scopes = BTreeSet::new();
+
                     if batch.len() == 1 {
                         if let Some(req) = batch.pop() {
-                            let res = run_single_tx(&mut conn, req.op);
+                            let res = run_single_tx(&mut conn, req.op, &mut batch_scopes);
+                            let committed = res.is_ok();
                             let _ = req.reply.send(res);
+                            if committed {
+                                emit_post_commit(&commit_tx_writer, &dirty_tables, batch_scopes);
+                            }
                         }
                     } else {
                         // Group Commit: one BEGIN IMMEDIATE ... COMMIT with SAVEPOINT per op so
@@ -202,9 +267,11 @@ impl Store {
                                 for (idx, req) in batch.drain(..).enumerate() {
                                     let sp = format!("sp_{idx}");
                                     let _ = conn.execute_batch(&format!("SAVEPOINT {sp}"));
-                                    let res = (req.op)(&mut conn);
+                                    let mut op_scopes = BTreeSet::new();
+                                    let res = (req.op)(&mut conn, &mut op_scopes);
                                     if res.is_ok() {
                                         let _ = conn.execute_batch(&format!("RELEASE SAVEPOINT {sp}"));
+                                        batch_scopes.extend(op_scopes);
                                     } else {
                                         let _ = conn.execute_batch(&format!(
                                             "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"
@@ -213,6 +280,7 @@ impl Store {
                                     replies.push((req.reply, res));
                                 }
                                 let commit_res = conn.execute_batch("COMMIT");
+                                let committed = commit_res.is_ok();
                                 for (reply, op_res) in replies {
                                     match (&commit_res, op_res) {
                                         (Ok(()), r) => {
@@ -222,6 +290,9 @@ impl Store {
                                             let _ = reply.send(Err(StoreError::Invalid(ce.to_string())));
                                         }
                                     }
+                                }
+                                if committed {
+                                    emit_post_commit(&commit_tx_writer, &dirty_tables, batch_scopes);
                                 }
                             }
                         }
@@ -246,7 +317,11 @@ impl Store {
 
         let store = Arc::new(Self {
             data_dir: opts.data_dir,
+            environment_id,
+            local_session_id,
+            local_subject,
             writer_tx,
+            commit_tx,
             readers: Arc::new(reader_conns),
             reader_idx: std::sync::atomic::AtomicUsize::new(0),
             hot_cache,
@@ -258,20 +333,47 @@ impl Store {
         Ok(store)
     }
 
-    /// Executes a write closure inside the Group-Commit SQLite writer thread.
-    pub async fn write<T, F>(&self, f: F) -> Result<T, StoreError>
+    /// Persistent machine `EnvironmentId` stored in SQLite `server_identity`.
+    #[must_use]
+    pub fn environment_id(&self) -> &str {
+        &self.environment_id
+    }
+
+    /// Persistent local browser session ID stored in SQLite `server_identity`.
+    #[must_use]
+    pub fn local_session_id(&self) -> &str {
+        &self.local_session_id
+    }
+
+    /// Local OS user subject for loopback sessions.
+    #[must_use]
+    pub fn local_subject(&self) -> &str {
+        &self.local_subject
+    }
+
+    /// Subscribes to post-commit [`DirtyScope`] notifications (emitted strictly after `COMMIT`).
+    #[must_use]
+    pub fn subscribe_commits(&self) -> broadcast::Receiver<DirtyScope> {
+        self.commit_tx.subscribe()
+    }
+
+    /// Executes a write transaction with explicit [`ScopeKey`] tagging via [`WriteTx`].
+    pub async fn write_tx<T, F>(&self, f: F) -> Result<T, StoreError>
     where
         T: Send + 'static,
-        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+        F: FnOnce(&mut WriteTx<'_>) -> Result<T, StoreError> + Send + 'static,
     {
         let (val_tx, val_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
-        let op: WriteOp = Box::new(move |conn| match f(conn) {
-            Ok(v) => {
-                let _ = val_tx.send(v);
-                Ok(())
+        let op: WriteOp = Box::new(move |conn, scopes| {
+            let mut tx = WriteTx::new(conn, scopes);
+            match f(&mut tx) {
+                Ok(v) => {
+                    let _ = val_tx.send(v);
+                    Ok(())
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
         });
         self.writer_tx
             .send(WriterCmd::Tx(WriteRequest { op, reply: done_tx }))
@@ -279,6 +381,15 @@ impl Store {
             .map_err(|_| StoreError::WriterClosed)?;
         done_rx.await.map_err(|_| StoreError::WriterClosed)??;
         val_rx.await.map_err(|_| StoreError::WriterClosed)
+    }
+
+    /// Executes a write closure inside the Group-Commit SQLite writer thread.
+    pub async fn write<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        self.write_tx(move |tx| f(tx.conn())).await
     }
 
     /// Executes a read-only query against one of the WAL reader connections on `spawn_blocking`.
@@ -615,24 +726,49 @@ impl Store {
     }
 }
 
+fn emit_post_commit(
+    tx: &broadcast::Sender<DirtyScope>,
+    dirty_tables: &Arc<Mutex<BTreeSet<String>>>,
+    scopes: BTreeSet<ScopeKey>,
+) {
+    let tables = dirty_tables
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let scope = DirtyScope {
+        tables,
+        scopes,
+        committed_at_ms: now_ms(),
+    };
+    if !scope.is_empty() {
+        let _ = tx.send(scope);
+    }
+}
+
 fn run_maintenance(conn: &Connection) -> Result<(i64, i64, i64), StoreError> {
     let (busy, log_frames, checkpointed): (i64, i64, i64) =
         conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
+    let _ = run_interruptible_vacuum(conn, DEFAULT_INCREMENTAL_VACUUM_PAGES, 2);
     conn.execute_batch("PRAGMA optimize;")?;
     Ok((busy, log_frames, checkpointed))
 }
 
-fn run_single_tx(conn: &mut Connection, op: WriteOp) -> Result<(), StoreError> {
+fn run_single_tx(
+    conn: &mut Connection,
+    op: WriteOp,
+    scopes: &mut BTreeSet<ScopeKey>,
+) -> Result<(), StoreError> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
-    match op(conn) {
+    match op(conn, scopes) {
         Ok(()) => {
             conn.execute_batch("COMMIT")?;
             Ok(())
         }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK");
+            scopes.clear();
             Err(e)
         }
     }
@@ -640,16 +776,17 @@ fn run_single_tx(conn: &mut Connection, op: WriteOp) -> Result<(), StoreError> {
 
 fn open_main_writer(path: &Path) -> Result<Connection, StoreError> {
     let conn = Connection::open(path)?;
-    conn.execute_batch(
+    conn.execute_batch(&format!(
         "PRAGMA busy_timeout = 5000;
          PRAGMA journal_mode = WAL;
+         PRAGMA journal_size_limit = {WAL_SIZE_CAP_BYTES};
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -16384;
          PRAGMA mmap_size = 134217728;
-         PRAGMA auto_vacuum = INCREMENTAL;",
-    )?;
+         PRAGMA auto_vacuum = INCREMENTAL;"
+    ))?;
     conn.execute_batch(MAIN_SCHEMA_SQL)?;
     Ok(conn)
 }
@@ -850,5 +987,82 @@ mod tests {
         .unwrap();
         let rescrubbed = reopened.vault.scrub(&format!("leaked={secret}"));
         assert_eq!(rescrubbed, "leaked=[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn post_commit_dirty_scope_is_immediately_visible_and_rollback_emits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreOptions {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut rx = store.subscribe_commits();
+
+        // 1. Committed write_tx emits both update_hook table and explicit ScopeKey, and reader sees row immediately.
+        store
+            .write_tx(|tx| {
+                tx.conn().execute(
+                    "INSERT OR REPLACE INTO server_identity (key, value) VALUES (?1, ?2)",
+                    rusqlite::params!["reactive_probe", "v1"],
+                )?;
+                tx.mark_scope(ScopeKey::Settings);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let dirty = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(dirty.touches_table("server_identity"));
+        assert!(dirty.touches_scope(&ScopeKey::Settings));
+
+        let read_back: String = store
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT value FROM server_identity WHERE key = 'reactive_probe'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(read_back, "v1");
+
+        // 2. Rolled-back transaction must NOT emit any DirtyScope.
+        let err: Result<(), StoreError> = store
+            .write_tx(|tx| {
+                tx.conn().execute(
+                    "INSERT OR REPLACE INTO server_identity (key, value) VALUES (?1, ?2)",
+                    rusqlite::params!["reactive_probe", "rolled_back"],
+                )?;
+                tx.mark_scope(ScopeKey::Shell);
+                Err(StoreError::Invalid("forced rollback".to_owned()))
+            })
+            .await;
+        assert!(err.is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn corrupt_sqlite_db_is_quarantined_and_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("falq.db");
+        std::fs::write(&db_path, b"not a valid sqlite3 header at all!").unwrap();
+
+        let report = verify_or_recover_db(&db_path).unwrap();
+        assert!(matches!(
+            report,
+            RecoveryReport::Recovered {
+                ref quarantine_path,
+                ..
+            } if quarantine_path.exists()
+        ));
+
+        // Fresh DB opens cleanly and passes quick_check.
+        assert_eq!(verify_or_recover_db(&db_path).unwrap(), RecoveryReport::Healthy);
     }
 }

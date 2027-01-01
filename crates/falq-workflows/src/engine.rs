@@ -331,15 +331,17 @@ impl WorkflowService {
             created,
             status,
         };
-        let _ = self.hub.publish(WORKFLOWS_CHANNEL, "started", &res);
+        let _ = self
+            .hub
+            .publish_topic(&falq_types::StreamTopic::Workflows, "started", &res);
         Ok(res)
     }
 
     /// `workflows.cancel`
     pub async fn cancel(&self, run_id: &str, reason: &str) -> Result<Vec<String>, WorkflowError> {
         let woken = self.kernel.cancel_run(run_id, reason).await?;
-        let _ = self.hub.publish(
-            WORKFLOWS_CHANNEL,
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::Workflows,
             "cancelled",
             &serde_json::json!({ "runId": run_id, "reason": reason }),
         );
@@ -353,8 +355,8 @@ impl WorkflowService {
         step_name: Option<&str>,
     ) -> Result<(), WorkflowError> {
         self.kernel.resume_paused_run(run_id, step_name).await?;
-        let _ = self.hub.publish(
-            WORKFLOWS_CHANNEL,
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::Workflows,
             "resumed",
             &serde_json::json!({ "runId": run_id, "stepName": step_name }),
         );
@@ -372,8 +374,8 @@ impl WorkflowService {
             };
             self.kernel.resolve_awakeable(&input.token, &res_json).await?
         };
-        let _ = self.hub.publish(
-            WORKFLOWS_CHANNEL,
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::Workflows,
             "responded",
             &serde_json::json!({ "runId": run_id, "token": input.token }),
         );
@@ -404,8 +406,11 @@ impl WorkflowService {
     /// `workflows.subscribe` — subscribes to live updates on `falq_realtime::Hub` channel `"workflows"`.
     #[must_use]
     pub fn subscribe(&self, cursor_epoch: Option<&str>, cursor_offset: Option<u64>) -> Subscription {
-        self.hub
-            .subscribe(WORKFLOWS_CHANNEL, cursor_epoch, cursor_offset)
+        self.hub.subscribe_topic(
+            &falq_types::StreamTopic::Workflows,
+            cursor_epoch,
+            cursor_offset,
+        )
     }
 
     /// Persists a validated `.toml` or `.json` workflow definition.
@@ -432,8 +437,8 @@ impl WorkflowService {
             return Err(WorkflowError::Validation(msg));
         }
         let stored = save_definition_row(&self.store, format, source, &def, now_ms()).await?;
-        let _ = self.hub.publish(
-            WORKFLOWS_CHANNEL,
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::Workflows,
             "definition_saved",
             &serde_json::json!({ "name": stored.name, "version": stored.version }),
         );
@@ -514,8 +519,8 @@ impl WorkflowService {
                     match self.kernel.sleep(run_id, &step.name, dur).await {
                         Ok(()) => {}
                         Err(DurableError::Suspended) => {
-                            let _ = self.hub.publish(
-                                WORKFLOWS_CHANNEL,
+                            let _ = self.hub.publish_topic(
+                                &falq_types::StreamTopic::Workflows,
                                 "suspended",
                                 &serde_json::json!({ "runId": run_id, "step": step.name }),
                             );
@@ -548,8 +553,8 @@ impl WorkflowService {
                         )
                         .await?;
                     if awk.status == "pending" {
-                        let _ = self.hub.publish(
-                            WORKFLOWS_CHANNEL,
+                        let _ = self.hub.publish_topic(
+                            &falq_types::StreamTopic::Workflows,
                             "awaiting",
                             &serde_json::json!({
                                 "runId": run_id,
@@ -639,8 +644,8 @@ impl WorkflowService {
         self.kernel
             .set_run_status(run_id, RunStatus::Completed, "completed")
             .await?;
-        let _ = self.hub.publish(
-            WORKFLOWS_CHANNEL,
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::Workflows,
             "completed",
             &serde_json::json!({ "runId": run_id }),
         );

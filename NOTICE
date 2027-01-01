@@ -1,15 +1,4 @@
-Falq — Third-Party & Upstream Notices
-======================================
+falq — Rust 2024 AI Agent OS & Control Plane
+Copyright (c) 2026 falq contributors.
 
-Falq includes a 100% Pure-Blood server (`apps/falq`, `apps/falq-node`, `pkg/*`) and
-on-device native core (`pkg/falq-core-cabi` -> `libfalq_core.so` / `.xcframework`),
-together with web and mobile clients under `web/`.
-
-Upstream attributions:
-- Portions of the web and mobile-nitro UI shells and client contracts under `web/`
-  are derived from T3 Code (https://github.com/pingdotgg/t3code), licensed under
-  the MIT License.
-- Mobile native rendering uses NitroUI (https://github.com/margelo/nitro-ui),
-  licensed under the MIT License.
-- Built with the Blood programming language and standard libraries
-  (https://github.com/blood-lang/blood).
+This repository includes pristine upstream frontend packages from `pingdotgg/t3code` in `web/` under their respective licenses.

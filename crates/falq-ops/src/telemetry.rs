@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::auth::now_ms;
 
 /// Realtime hub channel for host resource telemetry updates.
-pub const RESOURCE_TELEMETRY_CHANNEL: &str = "resource:telemetry";
+pub const RESOURCE_TELEMETRY_CHANNEL: &str = "resourceTelemetry";
 
 /// Host resource pressure classification matching T3 Code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS, ToSchema)]
@@ -185,7 +185,7 @@ pub struct ClientErrorReport {
 /// Host telemetry collector backed by `sysinfo`, Linux PSI, `Store::cache`, and `falq-realtime::Hub`.
 pub struct TelemetryService {
     store: Arc<Store>,
-    hub: Arc<Hub>,
+    _hub: Arc<Hub>,
     system: Mutex<System>,
 }
 
@@ -204,7 +204,7 @@ impl TelemetryService {
         sys.refresh_memory();
         Self {
             store,
-            hub,
+            _hub: hub,
             system: Mutex::new(sys),
         }
     }
@@ -266,9 +266,6 @@ impl TelemetryService {
             psi,
             pressure_level,
         };
-        let _ = self
-            .hub
-            .publish(RESOURCE_TELEMETRY_CHANNEL, "hostResources", &snap);
         Ok(snap)
     }
 

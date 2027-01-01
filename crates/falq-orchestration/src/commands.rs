@@ -148,6 +148,7 @@ pub enum OrchestrationCommand {
     #[serde(rename = "thread.guest-message.dismiss")]
     ThreadGuestMessageDismiss {
         thread_id: ThreadId,
+        #[serde(default, alias = "guestMessageId")]
         message_id: String,
     },
     #[serde(rename = "thread.unarchive")]
@@ -163,7 +164,10 @@ pub enum OrchestrationCommand {
     #[serde(rename = "thread.snooze")]
     ThreadSnooze {
         thread_id: ThreadId,
+        #[serde(default)]
         until_ms: i64,
+        #[serde(default)]
+        snoozed_until: Option<String>,
     },
     #[serde(rename = "thread.unsnooze")]
     ThreadUnsnooze { thread_id: ThreadId },
@@ -179,7 +183,12 @@ pub enum OrchestrationCommand {
     #[serde(rename = "thread.tag.set")]
     ThreadTagSet {
         thread_id: ThreadId,
+        #[serde(default)]
         tags: Vec<String>,
+        #[serde(default)]
+        tag: Option<String>,
+        #[serde(default)]
+        tagged: Option<bool>,
     },
     #[serde(rename = "thread.group.set")]
     ThreadGroupSet {
@@ -190,17 +199,26 @@ pub enum OrchestrationCommand {
     #[serde(rename = "thread.tool-overrides.set")]
     ThreadToolOverridesSet {
         thread_id: ThreadId,
+        #[serde(default)]
         overrides_json: String,
+        #[serde(default)]
+        tool_overrides: Option<serde_json::Value>,
     },
     #[serde(rename = "thread.pin.reorder")]
     ThreadPinReorder {
         thread_id: ThreadId,
+        #[serde(default)]
         order: i64,
+        #[serde(default)]
+        order_key: Option<String>,
     },
     #[serde(rename = "thread.active.reorder")]
     ThreadActiveReorder {
         thread_id: ThreadId,
+        #[serde(default)]
         order: i64,
+        #[serde(default)]
+        order_key: Option<String>,
     },
     #[serde(rename = "thread.visit")]
     ThreadVisit { thread_id: ThreadId },
@@ -217,6 +235,7 @@ pub enum OrchestrationCommand {
     #[serde(rename = "thread.pull-request.link")]
     ThreadPullRequestLink {
         thread_id: ThreadId,
+        #[serde(default, alias = "url")]
         pr_url: String,
         #[serde(default)]
         pr_state: Option<String>,
@@ -226,12 +245,15 @@ pub enum OrchestrationCommand {
     #[serde(rename = "thread.pull-request-link.sync")]
     ThreadPullRequestLinkSync {
         thread_id: ThreadId,
+        #[serde(default, alias = "url")]
         pr_url: String,
+        #[serde(default)]
         pr_state: String,
     },
     #[serde(rename = "thread.issue.link")]
     ThreadIssueLink {
         thread_id: ThreadId,
+        #[serde(default, alias = "url")]
         issue_url: String,
     },
     #[serde(rename = "thread.issue.unlink")]
@@ -239,6 +261,7 @@ pub enum OrchestrationCommand {
     #[serde(rename = "thread.pull-request.watch")]
     ThreadPullRequestWatch {
         thread_id: ThreadId,
+        #[serde(default, alias = "watching")]
         enabled: bool,
     },
     #[serde(rename = "thread.pull-request.sync")]
@@ -265,8 +288,12 @@ pub enum OrchestrationCommand {
     #[serde(rename = "thread.model-selection.set")]
     ThreadModelSelectionSet {
         thread_id: ThreadId,
+        #[serde(default)]
         provider_id: String,
+        #[serde(default)]
         model_id: String,
+        #[serde(default)]
+        model_selection: Option<serde_json::Value>,
     },
     #[serde(rename = "provider-session.detach")]
     ProviderSessionDetach {
@@ -293,19 +320,26 @@ pub enum OrchestrationCommand {
     #[serde(rename = "notification.delivery.accept")]
     NotificationDeliveryAccept {
         thread_id: ThreadId,
+        #[serde(default, alias = "messageId")]
         notification_id: String,
     },
     #[serde(rename = "prepared-run.progress")]
     PreparedRunProgress {
         thread_id: ThreadId,
         run_id: RunId,
+        #[serde(default)]
         detail: String,
+        #[serde(default)]
+        phase: Option<serde_json::Value>,
     },
     #[serde(rename = "prepared-run.fail")]
     PreparedRunFail {
         thread_id: ThreadId,
         run_id: RunId,
+        #[serde(default)]
         error: String,
+        #[serde(default)]
+        failure: Option<serde_json::Value>,
     },
     #[serde(rename = "prepared-run.retry")]
     PreparedRunRetry {
@@ -315,6 +349,7 @@ pub enum OrchestrationCommand {
     #[serde(rename = "subagent.stop")]
     SubagentStop {
         thread_id: ThreadId,
+        #[serde(alias = "subagentId")]
         child_thread_id: ThreadId,
     },
     #[serde(rename = "run.interrupt")]
@@ -328,6 +363,7 @@ pub enum OrchestrationCommand {
     #[serde(rename = "queued-message.promote-to-steer")]
     QueuedMessagePromoteToSteer {
         thread_id: ThreadId,
+        #[serde(alias = "queuedRunId")]
         turn_id: TurnId,
     },
     #[serde(rename = "queue.resume")]
@@ -335,23 +371,31 @@ pub enum OrchestrationCommand {
     #[serde(rename = "queued-run.start")]
     QueuedRunStart {
         thread_id: ThreadId,
+        #[serde(alias = "runId")]
         turn_id: TurnId,
     },
     #[serde(rename = "queued-run.reorder")]
     QueuedRunReorder {
         thread_id: ThreadId,
+        #[serde(alias = "runId")]
         turn_id: TurnId,
+        #[serde(default)]
         queue_order: i64,
+        #[serde(default)]
+        before_run_id: Option<String>,
     },
     #[serde(rename = "queued-run.cancel")]
     QueuedRunCancel {
         thread_id: ThreadId,
+        #[serde(alias = "runId")]
         turn_id: TurnId,
     },
     #[serde(rename = "queued-run.edit")]
     QueuedRunEdit {
         thread_id: ThreadId,
+        #[serde(alias = "runId")]
         turn_id: TurnId,
+        #[serde(default)]
         text: String,
     },
     #[serde(rename = "runtime-request.respond")]
@@ -375,19 +419,22 @@ pub enum OrchestrationCommand {
     #[serde(rename = "thread.fork")]
     ThreadFork {
         source_thread_id: ThreadId,
-        #[serde(default)]
+        #[serde(default, alias = "targetThreadId")]
         child_thread_id: Option<ThreadId>,
         #[serde(default)]
         from_run_id: Option<RunId>,
         #[serde(default)]
         title: Option<String>,
-        #[serde(default)]
+        #[serde(default, alias = "sideChat")]
         is_side_chat: bool,
     },
     #[serde(rename = "thread.merge_back")]
     ThreadMergeBack {
+        #[serde(alias = "targetThreadId")]
         parent_thread_id: ThreadId,
+        #[serde(alias = "sourceThreadId")]
         child_thread_id: ThreadId,
+        #[serde(default)]
         summary: String,
     },
     #[serde(rename = "delegated_task.request")]
@@ -395,10 +442,13 @@ pub enum OrchestrationCommand {
         parent_thread_id: ThreadId,
         #[serde(default)]
         child_thread_id: Option<ThreadId>,
-        role: String,
-        target: String,
-        prompt: String,
         #[serde(default)]
+        role: String,
+        #[serde(default)]
+        target: String,
+        #[serde(default, alias = "task")]
+        prompt: String,
+        #[serde(default, alias = "completionWake")]
         wake_policy: Option<String>,
         #[serde(default)]
         runtime_mode: Option<RuntimeMode>,
@@ -409,6 +459,7 @@ pub enum OrchestrationCommand {
     DelegatedTaskWakePolicy {
         parent_thread_id: ThreadId,
         task_id: String,
+        #[serde(default, alias = "completionWake")]
         wake_policy: String,
     },
     #[serde(rename = "delegated_task.completion-delivery.acknowledge")]
@@ -423,6 +474,7 @@ pub enum OrchestrationCommand {
     },
     #[serde(rename = "thread.created.record")]
     ThreadCreatedRecord {
+        #[serde(alias = "targetThreadId")]
         thread_id: ThreadId,
         #[serde(default)]
         title: Option<String>,
@@ -430,8 +482,12 @@ pub enum OrchestrationCommand {
     #[serde(rename = "provider.switch")]
     ProviderSwitch {
         thread_id: ThreadId,
+        #[serde(default)]
         provider_id: String,
+        #[serde(default)]
         model_id: String,
+        #[serde(default)]
+        model_selection: Option<serde_json::Value>,
     },
 }
 

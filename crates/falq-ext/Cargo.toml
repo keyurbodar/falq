@@ -12,17 +12,23 @@ workspace = true
 arc-swap.workspace = true
 bytes.workspace = true
 cap-std.workspace = true
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 eyeball-im.workspace = true
+falq-guard.workspace = true
 falq-realtime = { path = "../falq-realtime" }
 falq-store.workspace = true
 falq-types.workspace = true
 futures-util.workspace = true
+hex.workspace = true
+json5 = "0.4"
 notify-debouncer-mini = "0.5"
 papaya.workspace = true
+plist = "1"
 rusqlite.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sonic-rs.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

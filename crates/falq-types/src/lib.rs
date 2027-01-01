@@ -6,11 +6,13 @@ pub mod error;
 pub mod ids;
 pub mod ports;
 pub mod rpc;
+pub mod stream;
 
 pub use auth::{AuthScope, InteractionMode, RuntimeMode};
 pub use error::{DomainError, WireErrorBody};
 pub use ids::*;
 pub use rpc::RpcMethod;
+pub use stream::StreamTopic;
 
 #[cfg(test)]
 mod tests {

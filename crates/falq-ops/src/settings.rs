@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
 use falq_realtime::Hub;
 use falq_store::Store;
-use falq_types::{DomainError, RuntimeMode};
+use falq_types::{DomainError, RuntimeMode, StreamTopic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use ts_rs::TS;
@@ -18,7 +18,7 @@ use utoipa::ToSchema;
 use crate::auth::now_ms;
 
 /// Realtime hub channel for live settings and keybinding updates.
-pub const SERVER_CONFIG_CHANNEL: &str = "server:config";
+pub const SERVER_CONFIG_CHANNEL: &str = "serverConfig";
 
 /// Model selection reference stored in settings and project overrides.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, ToSchema)]
@@ -300,7 +300,7 @@ impl Default for ServerSettings {
             project_auto_pull_overrides: BTreeMap::new(),
             default_model_selection: None,
             fallback_model_selection: None,
-            default_runtime_mode: RuntimeMode::ApprovalRequired,
+            default_runtime_mode: RuntimeMode::FullAccess,
             project_settings_overrides: BTreeMap::new(),
             project_settings_folded: false,
             provider_display_names_migrated: false,
@@ -362,7 +362,11 @@ impl Default for ServerSettings {
             branch_name_prefix: "falq".to_owned(),
             branch_name_instructions: String::new(),
             remove_agent_credits_on_merge: false,
-            source_control_writing_style: serde_json::json!({}),
+            source_control_writing_style: serde_json::json!({
+                "mode": "repo_conventions",
+                "customInstructions": "",
+                "followChangeRequestTemplates": true,
+            }),
             source_control_writer_model_selection: None,
             review_guides_enabled: false,
             review_guide_model_selection: None,
@@ -756,7 +760,6 @@ impl SettingsService {
         if let Ok(mut guard) = self.state.write() {
             *guard = snap.clone();
         }
-        let _ = self.hub.publish(SERVER_CONFIG_CHANNEL, "settingsUpdated", &snap);
         Ok(snap)
     }
 
@@ -805,7 +808,9 @@ impl SettingsService {
 
         self.reload_from_store().await?;
         let snap = self.snapshot();
-        let _ = self.hub.publish(SERVER_CONFIG_CHANNEL, "policyUpdated", &snap);
+        let _ = self
+            .hub
+            .publish_topic(&StreamTopic::ServerConfig, "policyUpdated", &snap);
 
         Ok(snap.managed_policy.unwrap_or(ManagedPolicySummary {
             organization: doc.organization,

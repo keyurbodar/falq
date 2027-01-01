@@ -25,11 +25,11 @@ use crate::{RpcRequestBody, RpcResponseBody};
 struct FalqOpenApiDoc;
 
 /// Builds the canonical OpenAPI 3.1 specification document, automatically merging every
-/// `utoipa-axum` route declared in [`crate::rest::t3_rest_router`].
+/// `utoipa-axum` route declared in [`crate::rest::falq_rest_router`].
 #[must_use]
 pub fn build_openapi_doc() -> utoipa::openapi::OpenApi {
     let mut doc = FalqOpenApiDoc::openapi();
-    let (_, rest_api) = crate::rest::t3_rest_router().split_for_parts();
+    let (_, rest_api) = crate::rest::falq_rest_router().split_for_parts();
     doc.merge(rest_api);
     doc
 }

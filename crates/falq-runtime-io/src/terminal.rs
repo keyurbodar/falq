@@ -132,6 +132,7 @@ pub fn parse_osc7_cwd(raw_uri: &str) -> Option<String> {
 #[derive(Clone, Debug)]
 pub struct VtSafeRingBuffer {
     buf: Vec<u8>,
+    head: usize,
     max_bytes: usize,
     total_written: u64,
     truncated: bool,
@@ -141,24 +142,32 @@ impl VtSafeRingBuffer {
     /// Creates a new ring buffer capped at `max_bytes`.
     #[must_use]
     pub fn new(max_bytes: usize) -> Self {
+        let cap = max_bytes.max(1024);
         Self {
-            buf: Vec::new(),
-            max_bytes: max_bytes.max(1024),
+            buf: Vec::with_capacity(cap.min(64 * 1024)),
+            head: 0,
+            max_bytes: cap,
             total_written: 0,
             truncated: false,
         }
     }
 
-    /// Appends raw PTY output bytes and truncates safely if over capacity.
+    /// Appends raw PTY output bytes and truncates safely in amortized O(1) time.
     pub fn push(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
         self.total_written = self.total_written.saturating_add(data.len() as u64);
-        if self.buf.len() > self.max_bytes {
-            let target_drop = self.buf.len() - self.max_bytes;
-            let safe_cut = find_vt_safe_boundary(&self.buf, target_drop);
+        let live_len = self.buf.len().saturating_sub(self.head);
+        if live_len > self.max_bytes {
+            let target_drop = live_len - self.max_bytes;
+            let safe_cut = find_vt_safe_boundary(&self.buf[self.head..], target_drop);
             if safe_cut > 0 {
-                self.buf.drain(..safe_cut);
+                self.head += safe_cut;
                 self.truncated = true;
+            }
+            // Amortize compaction: only shift once dead prefix >= max_bytes.
+            if self.head >= self.max_bytes {
+                self.buf.drain(..self.head);
+                self.head = 0;
             }
         }
     }
@@ -166,19 +175,20 @@ impl VtSafeRingBuffer {
     /// Clears all buffered history while keeping `total_written` monotonic.
     pub fn clear(&mut self) {
         self.buf.clear();
+        self.head = 0;
         self.truncated = false;
     }
 
     /// Returns the retained history as lossy UTF-8.
     #[must_use]
     pub fn as_utf8_lossy(&self) -> String {
-        String::from_utf8_lossy(&self.buf).into_owned()
+        String::from_utf8_lossy(&self.buf[self.head..]).into_owned()
     }
 
     /// Returns the raw retained byte slice.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.buf
+        &self.buf[self.head..]
     }
 
     /// Returns whether older bytes have been dropped since creation/clear.
@@ -192,6 +202,47 @@ impl VtSafeRingBuffer {
     pub const fn total_written(&self) -> u64 {
         self.total_written
     }
+}
+
+/// Decodes `bytes` as UTF-8 while carrying over any incomplete trailing multi-byte
+/// UTF-8 sequence (1-3 bytes) into `tail` for the next chunk, preventing spurious U+FFFD.
+fn decode_utf8_streaming(bytes: &[u8], tail: &mut Vec<u8>) -> String {
+    let combined_owned;
+    let mut slice = if tail.is_empty() {
+        bytes
+    } else {
+        let mut buf = Vec::with_capacity(tail.len() + bytes.len());
+        buf.extend_from_slice(tail);
+        buf.extend_from_slice(bytes);
+        tail.clear();
+        combined_owned = buf;
+        &combined_owned
+    };
+
+    let mut out = String::with_capacity(slice.len());
+    loop {
+        match std::str::from_utf8(slice) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let (valid, rest) = slice.split_at(err.valid_up_to());
+                if let Ok(s) = std::str::from_utf8(valid) {
+                    out.push_str(s);
+                }
+                if let Some(invalid_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    slice = &rest[invalid_len..];
+                } else {
+                    // Incomplete multi-byte UTF-8 sequence at end of chunk: save for next batch.
+                    tail.extend_from_slice(rest);
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Finds the earliest index `>= min_offset` that is:
@@ -431,13 +482,146 @@ struct TerminalSession {
     session_generation: String,
     pid: Option<u32>,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    /// Non-blocking bounded channel to a dedicated per-PTY OS writer thread so `terminal.write`
+    /// returns in <5µs without ever blocking a Tokio worker thread (even under XOFF/Ctrl-S).
+    write_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     shared: Arc<Mutex<TerminalShared>>,
+    input_dedup: Mutex<crate::terminal_predict::InputDeduplicator>,
+}
+
+/// Wire-format event published on `StreamTopic::TerminalMetadata`, matching T3's
+/// `TerminalMetadataStreamEvent` (`upsert` / `remove`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum TerminalMetadataWireEvent {
+    Upsert {
+        terminal: TerminalMetadataWireSummary,
+    },
+    #[serde(rename_all = "camelCase")]
+    Remove {
+        thread_id: String,
+        terminal_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalMetadataWireSummary {
+    thread_id: String,
+    terminal_id: String,
+    label: String,
+    cwd: String,
+    worktree_path: Option<String>,
+    status: &'static str,
+    pid: Option<u32>,
+    exit_code: Option<i32>,
+    exit_signal: Option<i32>,
+    has_running_subprocess: bool,
+    updated_at: String,
+    cols: u16,
+    rows: u16,
+}
+
+fn t3_status_str(status: TerminalStatus) -> &'static str {
+    match status {
+        TerminalStatus::Running => "running",
+        TerminalStatus::Exited | TerminalStatus::Closed => "exited",
+    }
+}
+
+fn non_empty_or(value: &str, fallback: &str) -> String {
+    if value.is_empty() {
+        fallback.to_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
+fn truncate_utf16(value: &str, max_units: usize) -> String {
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in value.chars() {
+        let next = ch.len_utf16();
+        if units + next > max_units {
+            break;
+        }
+        out.push(ch);
+        units += next;
+    }
+    out
+}
+
+fn ms_u64_to_iso_utc(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let millis = ms % 1000;
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days (Unix epoch 1970-01-01 = day 0).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+fn build_metadata_upsert(
+    thread_id: &ThreadId,
+    terminal_id: &TerminalId,
+    pid: Option<u32>,
+    shared: &TerminalShared,
+) -> TerminalMetadataWireEvent {
+    let cwd = shared.vt.cwd.as_deref().unwrap_or("");
+    TerminalMetadataWireEvent::Upsert {
+        terminal: TerminalMetadataWireSummary {
+            thread_id: non_empty_or(thread_id.as_str(), "default"),
+            terminal_id: non_empty_or(terminal_id.as_str(), "default"),
+            label: truncate_utf16(shared.label.as_deref().unwrap_or(""), 128),
+            cwd: non_empty_or(cwd, "."),
+            worktree_path: None,
+            status: t3_status_str(shared.status),
+            pid: pid.filter(|&p| p > 0),
+            exit_code: shared.exit_code,
+            exit_signal: None,
+            has_running_subprocess: false,
+            updated_at: ms_u64_to_iso_utc(shared.updated_at_ms),
+            cols: shared.cols.clamp(1, 1000),
+            rows: shared.rows.clamp(1, 500),
+        },
+    }
+}
+
+fn build_metadata_remove(
+    thread_id: &ThreadId,
+    terminal_id: &TerminalId,
+) -> TerminalMetadataWireEvent {
+    TerminalMetadataWireEvent::Remove {
+        thread_id: non_empty_or(thread_id.as_str(), "default"),
+        terminal_id: non_empty_or(terminal_id.as_str(), "default"),
+    }
 }
 
 impl TerminalSession {
     fn snapshot(&self) -> Result<TerminalSnapshot, DomainError> {
+        self.snapshot_with_history(true)
+    }
+
+    fn summary(&self) -> Result<TerminalSnapshot, DomainError> {
+        self.snapshot_with_history(false)
+    }
+
+    fn snapshot_with_history(&self, include_history: bool) -> Result<TerminalSnapshot, DomainError> {
         let guard = self
             .shared
             .lock()
@@ -457,32 +641,28 @@ impl TerminalSession {
             alt_screen: guard.vt.alt_screen,
             bell_count: guard.vt.bell_count,
             query_reply_owner: guard.query_reply_owner.clone(),
-            history: guard.history.as_utf8_lossy(),
+            history: if include_history {
+                guard.history.as_utf8_lossy()
+            } else {
+                String::new()
+            },
             history_truncated: guard.history.was_truncated(),
             total_written_bytes: guard.history.total_written(),
             updated_at_ms: guard.updated_at_ms,
         })
     }
 
-    fn metadata_event(&self) -> Result<TerminalMetadataEvent, DomainError> {
+    fn metadata_upsert_event(&self) -> Result<TerminalMetadataWireEvent, DomainError> {
         let guard = self
             .shared
             .lock()
             .map_err(|_| DomainError::Internal("terminal state mutex poisoned".to_owned()))?;
-        Ok(TerminalMetadataEvent {
-            thread_id: self.thread_id.clone(),
-            terminal_id: self.terminal_id.clone(),
-            session_generation: self.session_generation.clone(),
-            pid: self.pid,
-            status: guard.status,
-            title: guard.vt.title.clone(),
-            cwd: guard.vt.cwd.clone().unwrap_or_default(),
-            alt_screen: guard.vt.alt_screen,
-            bell_count: guard.vt.bell_count,
-            exit_code: guard.exit_code,
-            query_reply_owner: guard.query_reply_owner.clone(),
-            updated_at_ms: guard.updated_at_ms,
-        })
+        Ok(build_metadata_upsert(
+            &self.thread_id,
+            &self.terminal_id,
+            self.pid,
+            &guard,
+        ))
     }
 
     fn check_expected_pid(&self, expected_pid: Option<u32>, op: &str) -> Result<(), DomainError> {
@@ -533,13 +713,18 @@ impl TerminalManager {
     /// Canonical realtime channel for a terminal's live output/events.
     #[must_use]
     pub fn stream_channel(thread_id: &str, terminal_id: &str) -> String {
-        format!("terminal:{thread_id}:{terminal_id}")
+        falq_types::StreamTopic::TerminalSession {
+            thread_id: thread_id.to_owned(),
+            terminal_id: terminal_id.to_owned(),
+        }
+        .channel_key()
+        .into_owned()
     }
 
     /// Canonical realtime channel for `subscribeTerminalMetadata`.
     #[must_use]
     pub fn metadata_channel() -> &'static str {
-        "terminal:metadata"
+        "terminalMetadata"
     }
 
     /// `terminal.open`: spawns a real OS PTY shell session using `portable-pty` and starts
@@ -632,15 +817,31 @@ impl TerminalManager {
             updated_at_ms: now_ms(),
         }));
 
+        let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
+        let mut writer = writer;
+        let _ = std::thread::Builder::new()
+            .name(format!(
+                "falq-pty-w-{}",
+                &terminal_id.as_str()[..terminal_id.len().min(8)]
+            ))
+            .spawn(move || {
+                while let Ok(bytes) = write_rx.recv() {
+                    if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+            });
+
         let session = Arc::new(TerminalSession {
             thread_id: input.thread_id.clone(),
             terminal_id: terminal_id.clone(),
-            session_generation: session_generation.clone(),
+            session_generation,
             pid,
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            write_tx,
             child: Mutex::new(child),
             shared: Arc::clone(&shared),
+            input_dedup: Mutex::new(crate::terminal_predict::InputDeduplicator::new()),
         });
 
         {
@@ -655,13 +856,96 @@ impl TerminalManager {
         let hub = Arc::clone(&self.hub);
         let thread_id_bg = input.thread_id.clone();
         let terminal_id_bg = terminal_id.clone();
-        let gen_bg = session_generation;
-        let stream_chan = Self::stream_channel(&thread_id_bg, &terminal_id_bg);
+
+        // Adaptive 4ms / 64 KiB output coalescer:
+        // - First chunk after idle flushes immediately (0ms interactive typing echo).
+        // - High-throughput bursts coalesce into 64 KiB / 4ms batches (250Hz cap)
+        //   with streaming UTF-8 boundary carryover (zero mid-glyph replacement chars).
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let hub_coalesce = Arc::clone(&hub);
+        let thread_id_coalesce = thread_id_bg.clone();
+        let terminal_id_coalesce = terminal_id_bg.clone();
+        let coalesce_topic = falq_types::StreamTopic::TerminalSession {
+            thread_id: thread_id_bg.to_string(),
+            terminal_id: terminal_id_bg.to_string(),
+        };
+        tokio::spawn(async move {
+            const COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(4);
+            const MAX_BATCH_BYTES: usize = 64 * 1024;
+
+            let mut pending: Vec<u8> = Vec::with_capacity(MAX_BATCH_BYTES);
+            let mut utf8_tail: Vec<u8> = Vec::with_capacity(4);
+            let mut last_flush = std::time::Instant::now()
+                .checked_sub(COALESCE_WINDOW)
+                .unwrap_or_else(std::time::Instant::now);
+
+            let flush_batch = |pending: &mut Vec<u8>, utf8_tail: &mut Vec<u8>| {
+                if pending.is_empty() {
+                    return;
+                }
+                let text = decode_utf8_streaming(pending, utf8_tail);
+                pending.clear();
+                if !text.is_empty() {
+                    let _ = hub_coalesce.publish_topic(
+                        &coalesce_topic,
+                        "output",
+                        &TerminalStreamEvent::Output {
+                            thread_id: thread_id_coalesce.clone(),
+                            terminal_id: terminal_id_coalesce.clone(),
+                            pid,
+                            data: text,
+                        },
+                    );
+                }
+            };
+
+            while let Some(first) = chunk_rx.recv().await {
+                pending.extend_from_slice(&first);
+                // Drain any already-queued chunks without waiting.
+                while pending.len() < MAX_BATCH_BYTES {
+                    match chunk_rx.try_recv() {
+                        Ok(more) => pending.extend_from_slice(&more),
+                        Err(_) => break,
+                    }
+                }
+                if last_flush.elapsed() >= COALESCE_WINDOW || pending.len() >= MAX_BATCH_BYTES {
+                    flush_batch(&mut pending, &mut utf8_tail);
+                    last_flush = std::time::Instant::now();
+                    continue;
+                }
+                let deadline = tokio::time::Instant::now()
+                    + COALESCE_WINDOW.saturating_sub(last_flush.elapsed());
+                while pending.len() < MAX_BATCH_BYTES {
+                    match tokio::time::timeout_at(deadline, chunk_rx.recv()).await {
+                        Ok(Some(more)) => pending.extend_from_slice(&more),
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                flush_batch(&mut pending, &mut utf8_tail);
+                last_flush = std::time::Instant::now();
+            }
+
+            if !utf8_tail.is_empty() {
+                let text = String::from_utf8_lossy(&utf8_tail).into_owned();
+                utf8_tail.clear();
+                let _ = hub_coalesce.publish_topic(
+                    &coalesce_topic,
+                    "output",
+                    &TerminalStreamEvent::Output {
+                        thread_id: thread_id_coalesce.clone(),
+                        terminal_id: terminal_id_coalesce.clone(),
+                        pid,
+                        data: text,
+                    },
+                );
+            }
+        });
+
         let spawn_res = std::thread::Builder::new()
             .name(format!("falq-pty-{}", &terminal_id_bg.as_str()[..terminal_id_bg.len().min(8)]))
             .spawn(move || {
                 let mut parser = vte::Parser::new();
-                let mut buf = [0u8; 8192];
+                let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
@@ -678,63 +962,46 @@ impl TerminalManager {
                                 guard.history.push(chunk);
                                 guard.updated_at_ms = now_ms();
                                 if dirty {
-                                    meta_event = Some(TerminalMetadataEvent {
-                                        thread_id: thread_id_bg.clone(),
-                                        terminal_id: terminal_id_bg.clone(),
-                                        session_generation: gen_bg.clone(),
+                                    meta_event = Some(build_metadata_upsert(
+                                        &thread_id_bg,
+                                        &terminal_id_bg,
                                         pid,
-                                        status: guard.status,
-                                        title: guard.vt.title.clone(),
-                                        cwd: guard.vt.cwd.clone().unwrap_or_default(),
-                                        alt_screen: guard.vt.alt_screen,
-                                        bell_count: guard.vt.bell_count,
-                                        exit_code: guard.exit_code,
-                                        query_reply_owner: guard.query_reply_owner.clone(),
-                                        updated_at_ms: guard.updated_at_ms,
-                                    });
+                                        &guard,
+                                    ));
                                 }
                             }
-                            let text = String::from_utf8_lossy(chunk).into_owned();
-                            let _ = hub.publish(
-                                &stream_chan,
-                                "output",
-                                &TerminalStreamEvent::Output {
-                                    thread_id: thread_id_bg.clone(),
-                                    terminal_id: terminal_id_bg.clone(),
-                                    pid,
-                                    data: text,
-                                },
-                            );
+                            let _ = chunk_tx.send(chunk.to_vec());
                             if let Some(meta) = meta_event {
-                                let _ = hub.publish(Self::metadata_channel(), "metadata", &meta);
+                                let _ = hub.publish_topic(
+                                    &falq_types::StreamTopic::TerminalMetadata,
+                                    "metadata",
+                                    &meta,
+                                );
                             }
                         }
                         Err(_) => break,
                     }
                 }
+                drop(chunk_tx);
                 let mut exit_meta = None;
                 if let Ok(mut guard) = shared.lock() {
                     if guard.status == TerminalStatus::Running {
                         guard.status = TerminalStatus::Exited;
                     }
                     guard.updated_at_ms = now_ms();
-                    exit_meta = Some(TerminalMetadataEvent {
-                        thread_id: thread_id_bg.clone(),
-                        terminal_id: terminal_id_bg.clone(),
-                        session_generation: gen_bg,
+                    exit_meta = Some(build_metadata_upsert(
+                        &thread_id_bg,
+                        &terminal_id_bg,
                         pid,
-                        status: guard.status,
-                        title: guard.vt.title.clone(),
-                        cwd: guard.vt.cwd.clone().unwrap_or_default(),
-                        alt_screen: guard.vt.alt_screen,
-                        bell_count: guard.vt.bell_count,
-                        exit_code: guard.exit_code,
-                        query_reply_owner: guard.query_reply_owner.clone(),
-                        updated_at_ms: guard.updated_at_ms,
-                    });
+                        &guard,
+                    ));
                 }
-                let _ = hub.publish(
-                    &stream_chan,
+                let exit_topic = falq_types::StreamTopic::TerminalSession {
+                    thread_id: thread_id_bg.to_string(),
+                    terminal_id: terminal_id_bg.to_string(),
+                };
+                let _ = hub.publish_topic(
+                    &exit_topic,
                     "exited",
                     &TerminalStreamEvent::Exited {
                         thread_id: thread_id_bg,
@@ -744,15 +1011,23 @@ impl TerminalManager {
                     },
                 );
                 if let Some(meta) = exit_meta {
-                    let _ = hub.publish(Self::metadata_channel(), "metadata", &meta);
+                    let _ = hub.publish_topic(
+                        &falq_types::StreamTopic::TerminalMetadata,
+                        "metadata",
+                        &meta,
+                    );
                 }
             });
         if let Err(e) = spawn_res {
             tracing::warn!(error = %e, "failed to spawn PTY reader thread");
         }
 
-        let meta = session.metadata_event()?;
-        let _ = self.hub.publish(Self::metadata_channel(), "metadata", &meta);
+        let meta = session.metadata_upsert_event()?;
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::TerminalMetadata,
+            "metadata",
+            &meta,
+        );
         session.snapshot()
     }
 
@@ -768,15 +1043,22 @@ impl TerminalManager {
             guard.updated_at_ms = now_ms();
             elected = true;
         }
-        let channel = Self::stream_channel(&input.thread_id, &input.terminal_id);
-        let subscription = self.hub.subscribe(
-            &channel,
+        let topic = falq_types::StreamTopic::TerminalSession {
+            thread_id: input.thread_id.to_string(),
+            terminal_id: input.terminal_id.to_string(),
+        };
+        let subscription = self.hub.subscribe_topic(
+            &topic,
             input.cursor_epoch.as_deref(),
             input.cursor_offset,
         );
         if elected {
-            let meta = session.metadata_event()?;
-            let _ = self.hub.publish(Self::metadata_channel(), "metadata", &meta);
+            let meta = session.metadata_upsert_event()?;
+            let _ = self.hub.publish_topic(
+                &falq_types::StreamTopic::TerminalMetadata,
+                "metadata",
+                &meta,
+            );
         }
         Ok(TerminalAttachHandle {
             snapshot: session.snapshot()?,
@@ -788,9 +1070,12 @@ impl TerminalManager {
     /// `terminal.observe`: read-only observation stream (never steals `query_reply_owner`).
     pub fn observe(&self, input: TerminalAttachInput) -> Result<TerminalAttachHandle, DomainError> {
         let session = self.get_session(&input.thread_id, &input.terminal_id)?;
-        let channel = Self::stream_channel(&input.thread_id, &input.terminal_id);
-        let subscription = self.hub.subscribe(
-            &channel,
+        let topic = falq_types::StreamTopic::TerminalSession {
+            thread_id: input.thread_id.to_string(),
+            terminal_id: input.terminal_id.to_string(),
+        };
+        let subscription = self.hub.subscribe_topic(
+            &topic,
             input.cursor_epoch.as_deref(),
             input.cursor_offset,
         );
@@ -818,24 +1103,89 @@ impl TerminalManager {
             released = true;
         }
         if released {
-            let meta = session.metadata_event()?;
-            let _ = self.hub.publish(Self::metadata_channel(), "metadata", &meta);
+            let meta = session.metadata_upsert_event()?;
+            let _ = self.hub.publish_topic(
+                &falq_types::StreamTopic::TerminalMetadata,
+                "metadata",
+                &meta,
+            );
         }
         Ok(())
     }
 
     /// `terminal.write`: writes UTF-8 bytes into the PTY with optional `expectedPid` CAS guard.
     pub fn write(&self, input: TerminalWriteInput) -> Result<(), DomainError> {
+        self.write_sequenced(input, None, None).map(|_| ())
+    }
+
+    /// Writes UTF-8 bytes into the PTY with optional `expectedPid` CAS guard and
+    /// `(client_id, input_seq)` deduplication.
+    ///
+    /// Returns `Ok(true)` when written to the PTY, or `Ok(false)` when dropped as a
+    /// duplicate/replayed input frame.
+    pub fn write_sequenced(
+        &self,
+        input: TerminalWriteInput,
+        client_id: Option<&str>,
+        input_seq: Option<u64>,
+    ) -> Result<bool, DomainError> {
         let session = self.get_session(&input.thread_id, &input.terminal_id)?;
         session.check_expected_pid(input.expected_pid, "terminal.write")?;
-        let mut writer = session
-            .writer
-            .lock()
-            .map_err(|_| DomainError::Internal("terminal writer mutex poisoned".to_owned()))?;
-        writer
-            .write_all(input.data.as_bytes())
-            .and_then(|()| writer.flush())
-            .map_err(|e| DomainError::Internal(format!("PTY write failed: {e}")))
+        if let (Some(cid), Some(seq)) = (client_id, input_seq) {
+            let mut dedup = session
+                .input_dedup
+                .lock()
+                .map_err(|_| DomainError::Internal("terminal dedup mutex poisoned".to_owned()))?;
+            if !dedup.accept(cid, seq) {
+                return Ok(false);
+            }
+        }
+        session
+            .write_tx
+            .try_send(input.data.into_bytes())
+            .map_err(|e| match e {
+                std::sync::mpsc::TrySendError::Full(_) => {
+                    DomainError::Internal("PTY write queue full (backpressure)".to_owned())
+                }
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    DomainError::Internal("PTY writer closed".to_owned())
+                }
+            })?;
+        Ok(true)
+    }
+
+    /// Zero-history summary for one terminal (avoids cloning up to 512 KiB of scrollback).
+    pub fn summary(
+        &self,
+        thread_id: &ThreadId,
+        terminal_id: &TerminalId,
+    ) -> Result<TerminalSnapshot, DomainError> {
+        let session = self.get_session(thread_id, terminal_id)?;
+        session.summary()
+    }
+
+    /// Zero-history summaries for all terminals (or those belonging to `thread_id`).
+    pub fn list_summaries(
+        &self,
+        thread_id: Option<&ThreadId>,
+    ) -> Result<Vec<TerminalSnapshot>, DomainError> {
+        let sessions: Vec<Arc<TerminalSession>> = {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| DomainError::Internal("terminal registry poisoned".to_owned()))?;
+            map.values()
+                .filter(|s| thread_id.is_none_or(|tid| &s.thread_id == tid))
+                .cloned()
+                .collect()
+        };
+        let mut out = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            if let Ok(sum) = s.summary() {
+                out.push(sum);
+            }
+        }
+        Ok(out)
     }
 
     /// `terminal.resize`: resizes the PTY grid with optional `expectedPid` CAS guard.
@@ -873,9 +1223,12 @@ impl TerminalManager {
             guard.history.clear();
             guard.updated_at_ms = now_ms();
         }
-        let channel = Self::stream_channel(&input.thread_id, &input.terminal_id);
-        let _ = self.hub.publish(
-            &channel,
+        let topic = falq_types::StreamTopic::TerminalSession {
+            thread_id: input.thread_id.to_string(),
+            terminal_id: input.terminal_id.to_string(),
+        };
+        let _ = self.hub.publish_topic(
+            &topic,
             "cleared",
             &TerminalStreamEvent::Cleared {
                 thread_id: input.thread_id,
@@ -905,8 +1258,12 @@ impl TerminalManager {
             guard.status = TerminalStatus::Closed;
             guard.updated_at_ms = now_ms();
         }
-        let meta = session.metadata_event()?;
-        let _ = self.hub.publish(Self::metadata_channel(), "metadata", &meta);
+        let remove = build_metadata_remove(&session.thread_id, &session.terminal_id);
+        let _ = self.hub.publish_topic(
+            &falq_types::StreamTopic::TerminalMetadata,
+            "metadata",
+            &remove,
+        );
         Ok(())
     }
 
@@ -948,8 +1305,11 @@ impl TerminalManager {
         cursor_epoch: Option<&str>,
         cursor_offset: Option<u64>,
     ) -> Subscription {
-        self.hub
-            .subscribe(Self::metadata_channel(), cursor_epoch, cursor_offset)
+        self.hub.subscribe_topic(
+            &falq_types::StreamTopic::TerminalMetadata,
+            cursor_epoch,
+            cursor_offset,
+        )
     }
 
     fn get_session(
@@ -976,4 +1336,181 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn sample_shared(status: TerminalStatus, label: Option<&str>) -> TerminalShared {
+        TerminalShared {
+            status,
+            exit_code: if status == TerminalStatus::Running {
+                None
+            } else {
+                Some(0)
+            },
+            cols: 120,
+            rows: 32,
+            label: label.map(str::to_owned),
+            vt: TerminalVtState {
+                title: Some("sh".to_owned()),
+                cwd: Some("/tmp".to_owned()),
+                alt_screen: false,
+                bell_count: 0,
+                last_bell_ms: None,
+            },
+            history: VtSafeRingBuffer::new(1024),
+            query_reply_owner: None,
+            updated_at_ms: 1_709_164_800_123,
+        }
+    }
+
+    #[test]
+    fn metadata_upsert_and_remove_match_t3_contract() {
+        let tid = ThreadId::from("thread-1");
+        let term = TerminalId::from("term-1");
+
+        let upsert = build_metadata_upsert(
+            &tid,
+            &term,
+            Some(42),
+            &sample_shared(TerminalStatus::Running, None),
+        );
+        let val = serde_json::to_value(&upsert).unwrap();
+        assert_eq!(val["type"], "upsert");
+        let t = &val["terminal"];
+        assert_eq!(t["threadId"], "thread-1");
+        assert_eq!(t["terminalId"], "term-1");
+        assert_eq!(t["label"], "");
+        assert_eq!(t["cwd"], "/tmp");
+        assert!(t["worktreePath"].is_null());
+        assert_eq!(t["status"], "running");
+        assert_eq!(t["pid"], 42);
+        assert!(t["exitCode"].is_null());
+        assert!(t["exitSignal"].is_null());
+        assert_eq!(t["hasRunningSubprocess"], false);
+        assert_eq!(t["updatedAt"], "2024-02-29T00:00:00.123Z");
+        assert_eq!(t["cols"], 120);
+        assert_eq!(t["rows"], 32);
+
+        // Closed maps to "exited" and pid 0 becomes null.
+        let closed = build_metadata_upsert(
+            &tid,
+            &term,
+            Some(0),
+            &sample_shared(TerminalStatus::Closed, Some("Main")),
+        );
+        let closed_val = serde_json::to_value(&closed).unwrap();
+        assert_eq!(closed_val["terminal"]["status"], "exited");
+        assert!(closed_val["terminal"]["pid"].is_null());
+        assert_eq!(closed_val["terminal"]["label"], "Main");
+        assert_eq!(closed_val["terminal"]["exitCode"], 0);
+
+        let remove = build_metadata_remove(&tid, &term);
+        let remove_val = serde_json::to_value(&remove).unwrap();
+        assert_eq!(
+            remove_val,
+            serde_json::json!({
+                "type": "remove",
+                "threadId": "thread-1",
+                "terminalId": "term-1",
+            })
+        );
+    }
+
+    #[test]
+    fn ms_u64_to_iso_utc_formats_epoch_and_leap_day() {
+        assert_eq!(ms_u64_to_iso_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            ms_u64_to_iso_utc(1_709_164_800_123),
+            "2024-02-29T00:00:00.123Z"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_terminal_metadata_stream_emits_upsert_and_remove() {
+        let hub = Hub::new();
+        let mgr = TerminalManager::new(hub);
+        let mut sub = mgr.subscribe_metadata(None, None);
+        let thread = ThreadId::generate();
+
+        let snap = mgr
+            .open(TerminalOpenInput {
+                thread_id: thread.clone(),
+                terminal_id: None,
+                cwd: Some("/tmp".to_owned()),
+                cols: Some(80),
+                rows: Some(24),
+                shell: Some("/bin/sh".to_owned()),
+                label: None,
+                env: HashMap::new(),
+            })
+            .unwrap();
+
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sub.rx.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let open_json: serde_json::Value = serde_json::from_slice(&first.data).unwrap();
+        assert_eq!(open_json["type"], "upsert");
+        assert_eq!(open_json["terminal"]["threadId"], thread.as_str());
+        assert_eq!(open_json["terminal"]["terminalId"], snap.terminal_id.as_str());
+        assert!(open_json["terminal"]["label"].is_string());
+        assert_eq!(open_json["terminal"]["status"], "running");
+        assert_eq!(open_json["terminal"]["cols"], 80);
+        assert_eq!(open_json["terminal"]["rows"], 24);
+        assert_eq!(open_json["terminal"]["hasRunningSubprocess"], false);
+
+        mgr.attach(TerminalAttachInput {
+            thread_id: thread.clone(),
+            terminal_id: snap.terminal_id.clone(),
+            viewer_id: "viewer-a".to_owned(),
+            cursor_epoch: None,
+            cursor_offset: None,
+        })
+        .unwrap();
+        mgr.release_query_reply_owner(&thread, &snap.terminal_id, "viewer-a")
+            .unwrap();
+        mgr.close(TerminalCloseInput {
+            thread_id: thread.clone(),
+            terminal_id: snap.terminal_id.clone(),
+            expected_pid: snap.pid,
+        })
+        .unwrap();
+
+        let mut seen_remove = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, sub.rx.recv()).await {
+                Ok(Ok(frame)) => {
+                    let ev: serde_json::Value = serde_json::from_slice(&frame.data).unwrap();
+                    match ev["type"].as_str() {
+                        Some("upsert") => {
+                            assert!(ev["terminal"].is_object());
+                            assert!(ev["terminal"]["threadId"].is_string());
+                            assert!(ev["terminal"]["label"].is_string());
+                        }
+                        Some("remove") => {
+                            assert_eq!(ev["threadId"], thread.as_str());
+                            assert_eq!(ev["terminalId"], snap.terminal_id.as_str());
+                            seen_remove = true;
+                            break;
+                        }
+                        other => assert_eq!(
+                            other,
+                            Some("upsert"),
+                            "unexpected TerminalMetadata event type"
+                        ),
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        assert!(seen_remove, "expected remove event on terminal close");
+    }
 }

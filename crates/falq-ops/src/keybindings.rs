@@ -6,13 +6,12 @@ use std::sync::{Arc, RwLock};
 
 use falq_realtime::Hub;
 use falq_store::Store;
-use falq_types::DomainError;
+use falq_types::{DomainError, StreamTopic};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use utoipa::ToSchema;
 
 use crate::auth::now_ms;
-use crate::settings::SERVER_CONFIG_CHANNEL;
 
 /// Hard maximum number of keybinding rules matching T3 `MAX_KEYBINDINGS_COUNT`.
 pub const MAX_KEYBINDINGS_COUNT: usize = 256;
@@ -751,7 +750,7 @@ impl KeybindingsService {
         };
         let _ = self
             .hub
-            .publish(SERVER_CONFIG_CHANNEL, "keybindingsUpdated", &snap);
+            .publish_topic(&StreamTopic::ServerConfig, "keybindingsUpdated", &snap);
         Ok(snap)
     }
 
@@ -782,7 +781,7 @@ impl KeybindingsService {
         };
         let _ = self
             .hub
-            .publish(SERVER_CONFIG_CHANNEL, "keybindingsUpdated", &snap);
+            .publish_topic(&StreamTopic::ServerConfig, "keybindingsUpdated", &snap);
         Ok(snap)
     }
 }

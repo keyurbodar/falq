@@ -11,4 +11,3 @@ Cargo.lock linguist-generated=true
 *.snap linguist-generated=true
 web/apps/web/deps/** linguist-vendored=true
 web/**/test/fixtures/** linguist-vendored=true
-apps/** linguist-vendored=true

@@ -38,10 +38,21 @@ The workspace is a compiler-enforced 4-layer DAG: lower tiers never depend on hi
 ## Taste
 
 - **Fix the cause before adding UI.** Prefer a better default, automatic discovery, or fixing the backend projection over adding settings, badges, or frontend workarounds.
-- **Trust the model and the type system.** Keep `#![forbid(unsafe_code)]`, return typed errors instead of panicking in production paths, and let `falq-wire` + `ts-rs` + `web/packages/contracts/src/` serve as the contract boundary.
 - **Keep `web/` clean.** Treat `web/apps/web/src/components/**` as upstream T3 Code unless a UI change is explicitly requested.
 - **Protect user state.** Never wipe `~/.falq/data` or terminate unrelated user sessions when restarting `falq`.
 - **Be honest about tradeoffs.** Right after a change, state plainly if anything gets slower, restarts a process, changes defaults, or was not exercised on a live path.
+
+## Rust Idioms, Crates & Generation
+
+Write idiomatic Rust — not TypeScript translated into Rust.
+
+- **Generate and derive; never hand-roll parallel layers.** Derive serialization, errors, and TypeScript bindings (`serde`, `thiserror`, `ts-rs` from `falq-wire`) instead of maintaining hand-written DTO mirrors or untyped `serde_json::Value` bags at RPC boundaries. Let the compiler and `falq-audit` catch drift at build time.
+- **Use battle-tested crates over custom plumbing.** Reach for the workspace's ecosystem crates rather than hand-rolling OS, protocol, or concurrency machinery:
+  - Transport & serialization: `axum`, `yawc` (WebSockets), `sonic-rs` (SIMD JSON), `quinn` + `rkyv` (node mesh), `ts-rs` (TS bindings).
+  - Process, streaming & concurrency: `process-wrap` (process-group supervision & `KillOnDrop`), `bytes` + `memchr` (zero-copy NDJSON framing), `agent-client-protocol` (ACP v1), `papaya` (lock-free maps), `arc-swap` (lock-free config/snapshot reads), `tokio-util` (`CancellationToken` / `TaskTracker`).
+  - Storage & watching: `rusqlite` (SQLite WAL), `notify` + `notify-debouncer-full`.
+- **Make illegal states unrepresentable.** Model domain states and wire topics with exhaustive enums and typed IDs (`falq-types`), keep `#![forbid(unsafe_code)]`, and return typed errors instead of `unwrap`, `expect`, or `panic!` in production paths.
+- **Prefer zero-copy and flat modules.** Borrow (`&str`, `&[u8]`, `Bytes`) on hot paths instead of cloning; avoid single-caller wrappers, Java-style trait hierarchies, or premature micro-crates until a second consumer genuinely needs one.
 
 ## Verification
 

@@ -1,9 +1,0 @@
-{
-  "id": "demo-midnight-oklch",
-  "name": "Demo Midnight (OKLCH)",
-  "dark": {
-    "background": "oklch(0.16 0.015 260)",
-    "foreground": "oklch(0.95 0.01 260)",
-    "accent": "oklch(0.68 0.18 255)"
-  }
-}

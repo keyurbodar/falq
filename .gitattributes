@@ -1,1 +1,14 @@
 * text=auto eol=lf
+
+# Register Rust & TypeScript as the primary languages for GitHub Linguist
+crates/**/*.rs linguist-detectable=true linguist-language=Rust
+web/**/*.ts linguist-detectable=true linguist-language=TypeScript
+web/**/*.tsx linguist-detectable=true linguist-language=TypeScript
+
+# Exclude generated, lock, fixture, and vendored files from language stats
+Cargo.lock linguist-generated=true
+*.gen.ts linguist-generated=true
+*.snap linguist-generated=true
+web/apps/web/deps/** linguist-vendored=true
+web/**/test/fixtures/** linguist-vendored=true
+apps/** linguist-vendored=true

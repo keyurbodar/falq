@@ -6,7 +6,6 @@ web/apps/web/dist/
 web/bun.lock
 *.md
 !README.md
-!AGENTS.md
 __pycache__/
 *.pyc
 *.db
